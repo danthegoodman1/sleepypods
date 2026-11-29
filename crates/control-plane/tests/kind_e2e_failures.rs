@@ -12,9 +12,9 @@ use control_plane::api::pb::{
     proxy_control_plane_client::ProxyControlPlaneClient, proxy_wake_instance_response,
     route_identity, template_text_part, ContainerPortTemplate, ContainerTemplate,
     CreateInstanceRequest, CreateRouteBindingRequest, CreateWorkloadClassVersionRequest,
-    HostPathVolumeSourceTemplate, HttpRouteIdentity, Instance, InstanceState as PbInstanceState,
-    ManifestTemplate, PersistentVolumeAccessMode, PersistentVolumeReclaimPolicy,
-    PersistentVolumeSourceTemplate, ProtocolRoute, ProxyWakeInstanceRequest,
+    DeleteInstanceRequest, HostPathVolumeSourceTemplate, HttpRouteIdentity, Instance,
+    InstanceState as PbInstanceState, ManifestTemplate, PersistentVolumeAccessMode,
+    PersistentVolumeReclaimPolicy, PersistentVolumeSourceTemplate, ProxyWakeInstanceRequest,
     RawKubernetesManifestTemplate, ReconcileMaterializationRequest, RouteHost, RouteHostKind,
     RouteIdentity, ServicePortTemplate, ServiceTemplate, SidecarTemplate, TemplateText,
     TemplateTextPart, VolumeTemplate, WorkloadClassVersionRef, WorkloadKind, WorkloadSleepPolicy,
@@ -55,8 +55,12 @@ const UNBOUND_INSTANCE_ID: &str = "failure-unbound";
 const UNBOUND_ROUTE_ID: &str = "failure-unbound-route";
 const UNBOUND_ROUTE_HOST: &str = "unbound.failure.sleepypods.test";
 const UNBOUND_WORKLOAD_NAME: &str = "failure-unbound-app";
-const UNBOUND_PV_NAME: &str = "failure-unbound-pv";
-const UNBOUND_FIRST_PVC_NAME: &str = "failure-unbound-a-pvc";
+const UNBOUND_PV_BASE: &str = "failure-unbound-pv";
+const UNBOUND_FIRST_PVC_BASE: &str = "failure-unbound-a-pvc";
+const UNBOUND_PV_NAME: &str = "failure-unbound-pv-69ac89bca4a0a94a";
+const UNBOUND_FIRST_PVC_NAME: &str = "failure-unbound-a-pvc-69ac89bca4a0a94a";
+/// Where a raw manifest reads the instance suffix the platform supplies.
+const SUFFIX: &str = "{suffix}";
 const UNBOUND_SECOND_PVC_NAME: &str = "failure-unbound-b-pvc";
 // Explicit test-owned stale reservation, never the UID of a live claim.
 const UNBOUND_PREVIOUS_CLAIM_UID: &str = "00000000-0000-4000-8000-000000000001";
@@ -88,7 +92,7 @@ async fn failure_paths_through_deployed_platform() -> TestResult<()> {
         .await?;
     invalid_volume_template_is_rejected_by_operator_api(&mut operator, kube.clone(), &config)
         .await?;
-    duplicate_volume_inventory_is_rejected_before_acceptance(&mut operator, kube.clone(), &config)
+    duplicate_volume_inventory_is_rejected_at_class_creation(&mut operator, kube.clone(), &config)
         .await?;
     wake_readiness_failure_is_bounded_and_rejects_stale_proxy_generation(
         &mut operator,
@@ -96,8 +100,7 @@ async fn failure_paths_through_deployed_platform() -> TestResult<()> {
         &config,
     )
     .await?;
-    missing_pvc_binding_fails_materialization_without_ready_backend(&mut operator, kube, &config)
-        .await?;
+    unbound_auxiliary_claim_leaves_the_wake_to_readiness(&mut operator, kube, &config).await?;
 
     Ok(())
 }
@@ -158,7 +161,6 @@ async fn bad_route_misses_without_materializing_unrelated_instance(
             volumes: Vec::new(),
             raw_objects: Vec::new(),
         },
-        "good",
     )
     .await?;
 
@@ -202,15 +204,12 @@ async fn invalid_volume_template_is_rejected_by_operator_api(
 ) -> TestResult<()> {
     let error = operator
         .create_workload_class_version(CreateWorkloadClassVersionRequest {
-            idempotency_key: "kind-e2e-failure-invalid-volume-class".to_owned(),
             class_id: INVALID_VOLUME_CLASS_ID.to_owned(),
             version: 1,
-            default_values: Default::default(),
             value_schema: Some(WorkloadValueSchema {
                 fields: Default::default(),
                 allow_extra: false,
             }),
-            template_generation: 1,
             template: Some(ManifestTemplate {
                 workload: Some(workload_template(
                     WorkloadKind::StatefulSet,
@@ -289,7 +288,6 @@ async fn wake_readiness_failure_is_bounded_and_rejects_stale_proxy_generation(
             volumes: Vec::new(),
             raw_objects: Vec::new(),
         },
-        "readiness",
     )
     .await?;
     let created = wait_for_instance_state(
@@ -377,14 +375,13 @@ async fn wake_readiness_failure_is_bounded_and_rejects_stale_proxy_generation(
     Ok(())
 }
 
-async fn duplicate_volume_inventory_is_rejected_before_acceptance(
+async fn duplicate_volume_inventory_is_rejected_at_class_creation(
     operator: &mut OperatorControlPlaneClient<Channel>,
     kube: Client,
     config: &E2eConfig,
 ) -> TestResult<()> {
-    create_class_instance_and_route(
-        operator,
-        ClassInstanceRoute {
+    let error = operator
+        .create_workload_class_version(workload_class_request(ClassInstanceRoute {
             class_id: DUPLICATE_VOLUME_CLASS_ID,
             instance_id: DUPLICATE_VOLUME_INSTANCE_ID,
             route_id: "failure-duplicate-volume-route",
@@ -395,39 +392,34 @@ async fn duplicate_volume_inventory_is_rejected_before_acceptance(
             workload_kind: WorkloadKind::StatefulSet,
             volumes: duplicate_pv_volume_templates(),
             raw_objects: Vec::new(),
-        },
-        "duplicate-volume",
-    )
-    .await?;
-    let created = get_instance(operator, DUPLICATE_VOLUME_INSTANCE_ID).await?;
-    assert_state(&created, PbInstanceState::Cold)?;
-    let mut proxy = connect_proxy(&config.workload_endpoint).await?;
-    let error = proxy
-        .wake_instance(ProxyWakeInstanceRequest {
-            instance_id: DUPLICATE_VOLUME_INSTANCE_ID.to_owned(),
-            expected_generation: created.generation,
-            backend_generation: None,
-        })
+        }))
         .await
-        .expect_err("duplicate rendered inventory must be rejected before wake acceptance");
-    if error.code() != Code::Internal
+        .expect_err("a class whose inventory cannot render is rejected at creation");
+    if error.code() != Code::InvalidArgument
         || !error
             .message()
             .contains("duplicate rendered Kubernetes object ref v1 PersistentVolume")
     {
         return Err(format!("expected duplicate PV render rejection, got {error}").into());
     }
-    let after = get_instance(operator, DUPLICATE_VOLUME_INSTANCE_ID).await?;
-    assert_state(&after, PbInstanceState::Cold)?;
-    if after.generation != created.generation {
-        return Err("invalid duplicate inventory advanced instance generation".into());
+    let error = operator
+        .create_instance(CreateInstanceRequest {
+            instance_id: DUPLICATE_VOLUME_INSTANCE_ID.to_owned(),
+            workload_class: Some(WorkloadClassVersionRef {
+                class_id: DUPLICATE_VOLUME_CLASS_ID.to_owned(),
+                version: 1,
+            }),
+            values: HashMap::new(),
+            routes: Vec::new(),
+        })
+        .await
+        .expect_err("a rejected class has no instances");
+    if error.code() != Code::NotFound {
+        return Err(format!("expected the rejected class to be absent, got {error}").into());
     }
     let status = operator
         .reconcile_materialization(ReconcileMaterializationRequest {
-            materialization_id: format!(
-                "{DUPLICATE_VOLUME_INSTANCE_ID}:kind-e2e-failures:{}",
-                config.namespace
-            ),
+            instance_id: DUPLICATE_VOLUME_INSTANCE_ID.to_owned(),
             status_only: true,
         })
         .await?
@@ -461,7 +453,11 @@ async fn duplicate_volume_inventory_is_rejected_before_acceptance(
         .await
 }
 
-async fn missing_pvc_binding_fails_materialization_without_ready_backend(
+/// The workload is created without waiting for a claim to bind, and the wake
+/// completes when its Pod is ready. An auxiliary claim the Pod does not mount,
+/// reserved to an earlier claim so that it never binds, holds nothing up, and
+/// deleting the instance still removes it with the rest of the inventory.
+async fn unbound_auxiliary_claim_leaves_the_wake_to_readiness(
     operator: &mut OperatorControlPlaneClient<Channel>,
     kube: Client,
     config: &E2eConfig,
@@ -480,7 +476,6 @@ async fn missing_pvc_binding_fails_materialization_without_ready_backend(
             volumes: Vec::new(),
             raw_objects: unbound_static_inventory(&config.namespace),
         },
-        "unbound",
     )
     .await?;
     let created = wait_for_instance_state(
@@ -510,46 +505,74 @@ async fn missing_pvc_binding_fails_materialization_without_ready_backend(
     {
         return Err(format!("accepted unbound wake must identify exactly the next Waking generation: Cold={}, accepted={accepted:?}", created.generation).into());
     }
-    // Observe a real Kubernetes Pending claim before terminal cleanup can remove it.
+    // Observe a real Kubernetes Pending claim with the binding refused.
     wait_for_stale_claim_inventory(
         kube.clone(),
         &config.namespace,
         accepted.instance_generation,
     )
     .await?;
-    assert_no_stateful_backend(kube.clone(), &config.namespace).await?;
 
-    // One request waits on the accepted wake; it must never receive a ready backend.
-    let failed_response = tokio::time::timeout(
+    let served = tokio::time::timeout(
         Duration::from_secs(60),
         http_get(config.frontline_addr, UNBOUND_ROUTE_HOST, "/"),
     )
     .await??;
-    if failed_response.status != 503 || failed_response.body.contains(APP_RESPONSE) {
+    if served.status != 200 || !served.body.contains(APP_RESPONSE) {
         return Err(format!(
-            "unbound PVC must return HTTP 503 without backend body, got {} {:?}",
-            failed_response.status, failed_response.body
+            "an unbound auxiliary claim must leave the wake to its Pod, got {} {:?}",
+            served.status, served.body
         )
         .into());
     }
-    let failed = wait_for_instance_state(
+    let running = wait_for_instance_state(
         operator,
         UNBOUND_INSTANCE_ID,
-        PbInstanceState::Failed,
+        PbInstanceState::Running,
         Duration::from_secs(30),
     )
     .await?;
-    if failed.generation < accepted.instance_generation
-        || started.elapsed() > Duration::from_secs(90)
-    {
-        return Err(
-            "accepted PVC binding failure did not reach Failed within the bounded gate".into(),
-        );
+    if started.elapsed() > Duration::from_secs(90) {
+        return Err("the wake waited on a claim its Pod does not mount".into());
     }
-    assert_no_stateful_backend(kube.clone(), &config.namespace).await?;
-    wait_for_unbound_inventory_cleanup(kube, &config.namespace).await?;
+    wait_for_stale_claim_inventory(
+        kube.clone(),
+        &config.namespace,
+        accepted.instance_generation,
+    )
+    .await?;
 
-    Ok(())
+    operator
+        .delete_instance(DeleteInstanceRequest {
+            instance_id: UNBOUND_INSTANCE_ID.to_owned(),
+            expected_generation: Some(running.generation),
+        })
+        .await?;
+    wait_for_unbound_inventory_cleanup(kube, &config.namespace).await?;
+    wait_for_instance_absent(operator, UNBOUND_INSTANCE_ID, Duration::from_secs(60)).await
+}
+
+async fn wait_for_instance_absent(
+    operator: &mut OperatorControlPlaneClient<Channel>,
+    instance_id: &str,
+    timeout: Duration,
+) -> TestResult<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match operator
+            .get_instance(control_plane::api::pb::GetInstanceRequest {
+                instance_id: instance_id.to_owned(),
+            })
+            .await
+        {
+            Err(status) if status.code() == Code::NotFound => return Ok(()),
+            Err(status) => return Err(status.into()),
+            Ok(_) if Instant::now() >= deadline => {
+                return Err(format!("instance {instance_id} was not deleted").into())
+            }
+            Ok(_) => sleep(Duration::from_secs(1)).await,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -566,70 +589,75 @@ struct ClassInstanceRoute<'a> {
     raw_objects: Vec<RawKubernetesManifestTemplate>,
 }
 
+fn workload_class_request(spec: ClassInstanceRoute<'_>) -> CreateWorkloadClassVersionRequest {
+    CreateWorkloadClassVersionRequest {
+        class_id: spec.class_id.to_owned(),
+        version: 1,
+        value_schema: Some(WorkloadValueSchema {
+            fields: Default::default(),
+            allow_extra: false,
+        }),
+        template: Some(ManifestTemplate {
+            workload: Some(workload_template(
+                spec.workload_kind,
+                spec.workload_name,
+                spec.app_image,
+            )),
+            sidecar: Some(SidecarTemplate {
+                name: "sleepypods-sidecar".to_owned(),
+                image: Some(literal_text(spec.sidecar_image)),
+                listen_port: SIDECAR_PORT,
+                mode: None,
+                app_protocol: Default::default(),
+            }),
+            service: Some(service_template(spec.workload_name)),
+            volumes: spec.volumes,
+            raw_objects: spec.raw_objects,
+        }),
+        sleep_policy: Some(sleep_policy()),
+        exclusivity_keys: vec![],
+    }
+}
+
 async fn create_class_instance_and_route(
     operator: &mut OperatorControlPlaneClient<Channel>,
     spec: ClassInstanceRoute<'_>,
-    idempotency_prefix: &str,
 ) -> TestResult<()> {
+    let (class_id, instance_id, route_id, route_host) = (
+        spec.class_id,
+        spec.instance_id,
+        spec.route_id,
+        spec.route_host,
+    );
     operator
-        .create_workload_class_version(CreateWorkloadClassVersionRequest {
-            idempotency_key: format!("kind-e2e-failure-{idempotency_prefix}-class"),
-            class_id: spec.class_id.to_owned(),
-            version: 1,
-            default_values: Default::default(),
-            value_schema: Some(WorkloadValueSchema {
-                fields: Default::default(),
-                allow_extra: false,
-            }),
-            template_generation: 1,
-            template: Some(ManifestTemplate {
-                workload: Some(workload_template(
-                    spec.workload_kind,
-                    spec.workload_name,
-                    spec.app_image,
-                )),
-                sidecar: Some(SidecarTemplate {
-                    name: "sleepypods-sidecar".to_owned(),
-                    image: Some(literal_text(spec.sidecar_image)),
-                    listen_port: SIDECAR_PORT,
-                    mode: None,
-                }),
-                service: Some(service_template(spec.workload_name)),
-                volumes: spec.volumes,
-                raw_objects: spec.raw_objects,
-            }),
-            sleep_policy: Some(sleep_policy()),
-            exclusivity_keys: vec![],
-        })
+        .create_workload_class_version(workload_class_request(spec))
         .await?;
 
     operator
         .create_instance(CreateInstanceRequest {
-            idempotency_key: format!("kind-e2e-failure-{idempotency_prefix}-instance"),
-            instance_id: spec.instance_id.to_owned(),
+            instance_id: instance_id.to_owned(),
             workload_class: Some(WorkloadClassVersionRef {
-                class_id: spec.class_id.to_owned(),
+                class_id: class_id.to_owned(),
                 version: 1,
             }),
             values: HashMap::new(),
+            routes: Vec::new(),
         })
         .await?;
 
     operator
         .create_route_binding(CreateRouteBindingRequest {
-            idempotency_key: format!("kind-e2e-failure-{idempotency_prefix}-route"),
-            route_binding_id: spec.route_id.to_owned(),
-            instance_id: spec.instance_id.to_owned(),
+            route_binding_id: route_id.to_owned(),
+            instance_id: instance_id.to_owned(),
             identity: Some(RouteIdentity {
                 kind: Some(route_identity::Kind::Http(HttpRouteIdentity {
                     host: Some(RouteHost {
                         kind: RouteHostKind::Exact as i32,
-                        host: spec.route_host.to_owned(),
+                        host: route_host.to_owned(),
                     }),
                     path_prefix: None,
                 })),
             }),
-            protocol: ProtocolRoute::Http as i32,
         })
         .await?;
 
@@ -1006,33 +1034,18 @@ fn assert_inventory_ownership_for_accepted_wake(
     Ok(())
 }
 
-async fn assert_no_stateful_backend(kube: Client, namespace: &str) -> TestResult<()> {
-    let selector = ListParams::default().labels(&instance_selector(UNBOUND_INSTANCE_ID));
-    assert_no_labeled_objects(
-        "StatefulSet",
-        UNBOUND_INSTANCE_ID,
-        Api::<StatefulSet>::namespaced(kube.clone(), namespace)
-            .list(&selector)
-            .await?,
-    )?;
-    assert_no_labeled_objects(
-        "Service",
-        UNBOUND_INSTANCE_ID,
-        Api::<Service>::namespaced(kube, namespace)
-            .list(&selector)
-            .await?,
-    )?;
-    Ok(())
-}
-
 async fn wait_for_unbound_inventory_cleanup(kube: Client, namespace: &str) -> TestResult<()> {
     let pvs: Api<PersistentVolume> = Api::all(kube.clone());
-    let pvcs: Api<PersistentVolumeClaim> = Api::namespaced(kube, namespace);
+    let pvcs: Api<PersistentVolumeClaim> = Api::namespaced(kube.clone(), namespace);
+    let stateful_sets: Api<StatefulSet> = Api::namespaced(kube.clone(), namespace);
+    let services: Api<Service> = Api::namespaced(kube, namespace);
     let selector = ListParams::default().labels(&instance_selector(UNBOUND_INSTANCE_ID));
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if pvs.list(&selector).await?.items.is_empty()
             && pvcs.list(&selector).await?.items.is_empty()
+            && stateful_sets.list(&selector).await?.items.is_empty()
+            && services.list(&selector).await?.items.is_empty()
         {
             return Ok(());
         }
@@ -1087,6 +1100,7 @@ fn workload_template(kind: WorkloadKind, name: &str, image: &str) -> WorkloadTem
             }],
             env: Vec::new(),
         }),
+        termination_grace_period_seconds: None,
     }
 }
 
@@ -1096,6 +1110,7 @@ fn sidecar_template(config: &E2eConfig) -> SidecarTemplate {
         image: Some(literal_text(&config.sidecar_image)),
         listen_port: SIDECAR_PORT,
         mode: None,
+        app_protocol: Default::default(),
     }
 }
 
@@ -1124,32 +1139,66 @@ fn unbound_static_inventory(namespace: &str) -> Vec<RawKubernetesManifestTemplat
     // prebindings without that check. Reserve this task-owned Retain PV to an
     // explicit prior claim incarnation, keeping exact recorded names and equal
     // capacities. The current claim must stay Pending until the wake deadline.
+    let pv_name = format!("{UNBOUND_PV_BASE}-{SUFFIX}");
+    let pvc_name = format!("{UNBOUND_FIRST_PVC_BASE}-{SUFFIX}");
     [
         json!({
             "apiVersion": "v1", "kind": "PersistentVolume",
-            "metadata": { "name": UNBOUND_PV_NAME },
+            "metadata": { "name": pv_name },
             "spec": {
                 "capacity": { "storage": "1Mi" },
                 "accessModes": ["ReadWriteOnce"],
                 "volumeMode": "Filesystem", "storageClassName": "sleepypods-kind-static",
                 "persistentVolumeReclaimPolicy": "Retain",
-                "claimRef": { "namespace": namespace, "name": UNBOUND_FIRST_PVC_NAME, "uid": UNBOUND_PREVIOUS_CLAIM_UID },
+                "claimRef": { "namespace": namespace, "name": pvc_name, "uid": UNBOUND_PREVIOUS_CLAIM_UID },
                 "hostPath": { "path": "/tmp/sleepypods-kind-e2e-failures/unbound", "type": "DirectoryOrCreate" }
             }
         }),
         json!({
             "apiVersion": "v1", "kind": "PersistentVolumeClaim",
-            "metadata": { "name": UNBOUND_FIRST_PVC_NAME, "namespace": namespace },
+            "metadata": { "name": pvc_name, "namespace": namespace },
             "spec": {
                 "accessModes": ["ReadWriteOnce"],
                 "volumeMode": "Filesystem", "storageClassName": "sleepypods-kind-static",
-                "volumeName": UNBOUND_PV_NAME,
+                "volumeName": pv_name,
                 "resources": { "requests": { "storage": "1Mi" } }
             }
         }),
     ].into_iter().map(|value| RawKubernetesManifestTemplate {
-        manifest: Some(literal_text(&value.to_string())),
+        manifest: Some(suffixed_text(&value.to_string())),
     }).collect()
+}
+
+/// Template text that reads the instance suffix wherever `value` has `SUFFIX`.
+fn suffixed_text(value: &str) -> TemplateText {
+    let mut pieces = value.split(SUFFIX);
+    let literal = |text: &str| TemplateTextPart {
+        kind: Some(template_text_part::Kind::Literal(text.to_owned())),
+    };
+    let mut parts = vec![literal(pieces.next().unwrap_or_default())];
+    for piece in pieces {
+        parts.push(TemplateTextPart {
+            kind: Some(template_text_part::Kind::InstanceValue(
+                control_plane::manifest::INSTANCE_SUFFIX_VALUE.to_owned(),
+            )),
+        });
+        parts.push(literal(piece));
+    }
+    TemplateText { parts }
+}
+
+#[test]
+fn unbound_names_are_the_instance_scoped_names() {
+    let instance_id = control_plane::InstanceId::new(UNBOUND_INSTANCE_ID).unwrap();
+    for (constant, base) in [
+        (UNBOUND_PV_NAME, UNBOUND_PV_BASE),
+        (UNBOUND_FIRST_PVC_NAME, UNBOUND_FIRST_PVC_BASE),
+    ] {
+        assert_eq!(
+            constant,
+            control_plane::render_instance_scoped_name(base, &instance_id)
+        );
+    }
 }
 
 // Run the same raw inventory through the real renderer without requiring a cluster.
@@ -1161,15 +1210,23 @@ fn unbound_inventory_passes_real_render_validation() -> TestResult<()> {
     let raw_objects = unbound_static_inventory(namespace)
         .into_iter()
         .map(|raw| {
-            let text = raw.manifest.expect("fixture raw manifest exists");
-            let [TemplateTextPart {
-                kind: Some(template_text_part::Kind::Literal(text)),
-            }] = text.parts.as_slice()
-            else {
-                panic!("fixture raw manifest is literal");
-            };
+            let parts: Vec<domain::TemplateTextPart> = raw
+                .manifest
+                .expect("fixture raw manifest exists")
+                .parts
+                .into_iter()
+                .map(|part| match part.kind {
+                    Some(template_text_part::Kind::Literal(text)) => {
+                        domain::TemplateTextPart::literal(text)
+                    }
+                    Some(template_text_part::Kind::InstanceValue(name)) => {
+                        domain::TemplateTextPart::instance_value(name)
+                    }
+                    other => panic!("unexpected fixture text part {other:?}"),
+                })
+                .collect();
             domain::manifest::RawKubernetesManifestTemplate {
-                manifest: domain::TemplateText::literal(text),
+                manifest: domain::TemplateText::from_parts(parts),
             }
         })
         .collect();
@@ -1187,12 +1244,14 @@ fn unbound_inventory_passes_real_render_validation() -> TestResult<()> {
                 }],
                 env: Vec::new(),
             },
+            termination_grace_period_seconds: None,
         },
         sidecar: domain::SidecarTemplate {
             name: "sleepypods-sidecar".into(),
             image: domain::TemplateText::literal("fixture-sidecar"),
             listen_port: SIDECAR_PORT as u16,
             mode: None,
+            app_protocol: Default::default(),
         },
         service: Some(domain::ServiceTemplate {
             name: domain::TemplateText::literal(UNBOUND_WORKLOAD_NAME),
@@ -1233,7 +1292,6 @@ fn unbound_inventory_passes_real_render_validation() -> TestResult<()> {
             drain_grace_timeout_ms: 500,
         },
         namespace,
-        template_generation: Some(domain::Generation::new(1)),
     })?;
     // The projection plan adds the same final managed-by/ownership stamps used
     // by the production reconciler; the pure renderer alone does not add them.

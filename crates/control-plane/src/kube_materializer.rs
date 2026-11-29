@@ -4,8 +4,6 @@ mod conditional_tests;
 mod idle_membership;
 
 use std::{
-    error::Error,
-    fmt,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -17,17 +15,18 @@ use k8s_openapi::api::{
 use kube::{
     api::{
         Api, ApiResource, DeleteParams, DynamicObject, ListParams, Patch, PatchParams, PostParams,
-        Preconditions,
+        Preconditions, WatchEvent, WatchParams,
     },
     Client, Error as KubeError,
 };
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::timeout;
+use tonic::codegen::tokio_stream::StreamExt;
 
 use crate::{
     manifest::KubernetesObject,
     materialization::{BackendAddress, BackendEndpoint, RenderedObjectRef},
     materializer::{
-        rendered_object_ref, KubernetesClientError, KubernetesClientFuture, KubernetesClientResult,
+        is_workload_ref, KubernetesClientError, KubernetesClientFuture, KubernetesClientResult,
         KubernetesMaterializerClient,
     },
     projection::{LiveObjectMetadata, ProjectionObjectInspection, ProjectionReadinessInspection},
@@ -36,6 +35,10 @@ use crate::{
 const DEFAULT_FIELD_MANAGER: &str = "sleepypods-control-plane";
 const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 const BACKEND_SCHEME_ANNOTATION: &str = "sleepypods.io/backend-scheme";
+/// The API server ends each readiness watch after this long, which bounds how
+/// long a replaced Service goes unread.
+const WATCH_ROUND_SECONDS: u32 = 30;
+const WATCH_ROUND_PAUSE: Duration = Duration::from_millis(200);
 
 #[derive(Clone)]
 pub struct KubeMaterializerClient {
@@ -44,18 +47,13 @@ pub struct KubeMaterializerClient {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KubeMaterializerClientConfig {
-    pub field_manager: String,
-    pub backend_scheme: String,
-    pub delete_timeout: Duration,
-    pub pvc_bound_timeout: Duration,
-    pub readiness_timeout: Duration,
-    pub poll_interval: Duration,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InvalidKubeMaterializerClientConfig {
-    field: &'static str,
+pub(crate) struct KubeMaterializerClientConfig {
+    pub(crate) field_manager: String,
+    pub(crate) backend_scheme: String,
+    /// Bounds one mutation or short read.
+    pub(crate) request_timeout: Duration,
+    /// Bounds one wait for a ready endpoint.
+    pub(crate) readiness_timeout: Duration,
 }
 
 impl KubeMaterializerClient {
@@ -66,12 +64,9 @@ impl KubeMaterializerClient {
         }
     }
 
-    pub fn with_config(
-        client: Client,
-        config: KubeMaterializerClientConfig,
-    ) -> Result<Self, InvalidKubeMaterializerClientConfig> {
-        config.validate()?;
-        Ok(Self { client, config })
+    #[cfg(test)]
+    pub(crate) fn with_config(client: Client, config: KubeMaterializerClientConfig) -> Self {
+        Self { client, config }
     }
 
     pub async fn try_default() -> Result<Self, KubernetesClientError> {
@@ -79,10 +74,6 @@ impl KubeMaterializerClient {
             .await
             .map(Self::new)
             .map_err(kube_error)
-    }
-
-    pub fn config(&self) -> &KubeMaterializerClientConfig {
-        &self.config
     }
 
     fn dynamic_api(
@@ -95,6 +86,67 @@ impl KubeMaterializerClient {
         } else {
             Api::namespaced_with(self.client.clone(), &object.namespace, &resource)
         })
+    }
+}
+
+impl KubeMaterializerClient {
+    /// Returns the Service's backend, with the ready endpoint's Pod address,
+    /// once an EndpointSlice the Service owns has a ready endpoint. Each round
+    /// reads the Service and its slices, then follows the slices by watch from
+    /// that list's resourceVersion. A round ends when the watch does, so a
+    /// replaced Service or an expired resourceVersion is read again.
+    async fn watch_for_ready_endpoint(
+        &self,
+        service_ref: &RenderedObjectRef,
+    ) -> KubernetesClientResult<BackendEndpoint> {
+        let services: Api<Service> = Api::namespaced(self.client.clone(), &service_ref.namespace);
+        let endpoint_slices: Api<EndpointSlice> =
+            Api::namespaced(self.client.clone(), &service_ref.namespace);
+        let selector = format!("{SERVICE_NAME_LABEL}={}", service_ref.name);
+        loop {
+            let service = services.get(&service_ref.name).await.map_err(kube_error)?;
+            let listed = endpoint_slices
+                .list(&ListParams::default().labels(&selector))
+                .await
+                .map_err(kube_error)?;
+            let version = listed.metadata.resource_version.unwrap_or_default();
+            let mut slices = listed.items;
+            if let Some(backend) = ready_backend(&service, &slices, &self.config)? {
+                return Ok(backend);
+            }
+            let watch = endpoint_slices
+                .watch(
+                    &WatchParams::default()
+                        .labels(&selector)
+                        .timeout(WATCH_ROUND_SECONDS),
+                    &version,
+                )
+                .await
+                .map_err(kube_error)?;
+            let mut watch = std::pin::pin!(watch);
+            while let Some(event) = watch.next().await {
+                match event {
+                    Ok(WatchEvent::Added(slice) | WatchEvent::Modified(slice)) => {
+                        match slices
+                            .iter_mut()
+                            .find(|known| known.metadata.name == slice.metadata.name)
+                        {
+                            Some(known) => *known = slice,
+                            None => slices.push(slice),
+                        }
+                        if let Some(backend) = ready_backend(&service, &slices, &self.config)? {
+                            return Ok(backend);
+                        }
+                    }
+                    Ok(WatchEvent::Bookmark(_)) => {}
+                    // A deleted slice, an expired version or a broken stream:
+                    // read the current state again.
+                    Ok(WatchEvent::Deleted(_) | WatchEvent::Error(_)) | Err(_) => break,
+                }
+            }
+            // An API server that ends watches early is read at this pace.
+            tokio::time::sleep(WATCH_ROUND_PAUSE).await;
+        }
     }
 }
 
@@ -120,12 +172,15 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
         precondition: Option<&'a crate::projection::LiveObjectIdentity>,
     ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
         Box::pin(async move {
-            let object_ref = rendered_object_ref(object);
+            let object_ref = object.object_ref();
             let api = self.dynamic_api(&object_ref)?;
             let mut body = object.to_kubernetes_json();
             let operation = async {
                 match precondition {
                     None => {
+                        if is_workload_ref(&object_ref) {
+                            body["spec"]["replicas"] = 0.into();
+                        }
                         let object: DynamicObject = serde_json::from_value(body)
                             .map_err(|error| KubernetesClientError::new(error.to_string()))?;
                         api.create(
@@ -155,11 +210,51 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
                     }
                 }
             };
-            timeout(self.config.delete_timeout, operation)
+            timeout(self.config.request_timeout, operation)
                 .await
                 .map_err(|_| {
-                    KubernetesClientError::uncertain(
-                        "Kubernetes mutation timed out; effect outcome is unknown",
+                    KubernetesClientError::stale(
+                        "Kubernetes mutation timed out; its outcome is unknown",
+                    )
+                })?
+        })
+    }
+
+    fn activate_workload<'a>(
+        &'a self,
+        object: &'a KubernetesObject,
+        identity: &'a crate::projection::LiveObjectIdentity,
+    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+        Box::pin(async move {
+            validate_identity(identity)?;
+            let object_ref = object.object_ref();
+            let api = self.dynamic_api(&object_ref)?;
+            let body = serde_json::json!({
+                "metadata": { "uid": identity.uid },
+                "spec": { "replicas": object.to_kubernetes_json()["spec"]["replicas"] },
+            });
+            let params = PatchParams {
+                field_manager: Some(self.config.field_manager.clone()),
+                ..PatchParams::default()
+            };
+            let operation = async {
+                api.patch(&object_ref.name, &params, &Patch::Merge(&body))
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| match &error {
+                        // The API server refuses a UID that differs from the
+                        // live object's as an invalid change to metadata.
+                        KubeError::Api(status) if status.code == 422 => {
+                            KubernetesClientError::stale(error.to_string())
+                        }
+                        _ => mutation_error(error),
+                    })
+            };
+            timeout(self.config.request_timeout, operation)
+                .await
+                .map_err(|_| {
+                    KubernetesClientError::stale(
+                        "Kubernetes mutation timed out; its outcome is unknown",
                     )
                 })?
         })
@@ -174,7 +269,7 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
             validate_identity(precondition)?;
             let api = self.dynamic_api(object)?;
             if object.kind == "PersistentVolume" {
-                let live = match timeout(self.config.delete_timeout, api.get(&object.name))
+                let live = match timeout(self.config.request_timeout, api.get(&object.name))
                     .await
                     .map_err(|_| {
                         KubernetesClientError::transient("PV retention inspection timed out")
@@ -208,14 +303,12 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
                 ..DeleteParams::foreground()
             };
             match timeout(
-                self.config.delete_timeout,
+                self.config.request_timeout,
                 api.delete(&object.name, &params),
             )
             .await
             .map_err(|_| {
-                KubernetesClientError::uncertain(
-                    "Kubernetes delete timed out; effect outcome is unknown",
-                )
+                KubernetesClientError::stale("Kubernetes delete timed out; its outcome is unknown")
             })? {
                 Ok(_) => Ok(()),
                 Err(error) if is_not_found(&error) => Ok(()),
@@ -224,76 +317,23 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
         })
     }
 
-    fn wait_for_pvc_bound<'a>(
-        &'a self,
-        namespace: &'a str,
-        name: &'a str,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
-        Box::pin(async move {
-            timeout(self.config.pvc_bound_timeout, async move {
-            let pvcs: Api<PersistentVolumeClaim> = Api::namespaced(self.client.clone(), namespace);
-            let deadline = Instant::now() + self.config.pvc_bound_timeout;
-
-            loop {
-                let pvc = pvcs.get(name).await.map_err(kube_error)?;
-                if pvc_phase_is_bound(&pvc) {
-                    return Ok(());
-                }
-
-                sleep_until_next_poll(
-                    deadline,
-                    self.config.poll_interval,
-                    format!("timed out waiting for PersistentVolumeClaim {namespace}/{name} to become Bound"),
-                )
-                .await?;
-            }
-            }).await.map_err(|_| KubernetesClientError::transient("Kubernetes read/wait timed out"))?
-        })
-    }
-
     fn wait_for_readiness<'a>(
         &'a self,
         objects: &'a [RenderedObjectRef],
     ) -> KubernetesClientFuture<'a, KubernetesClientResult<BackendEndpoint>> {
         Box::pin(async move {
-            timeout(self.config.readiness_timeout, async move {
-                let service_ref = rendered_service_ref(objects)?;
-                let services: Api<Service> =
-                    Api::namespaced(self.client.clone(), &service_ref.namespace);
-                let endpoint_slices: Api<EndpointSlice> =
-                    Api::namespaced(self.client.clone(), &service_ref.namespace);
-                let deadline = Instant::now() + self.config.readiness_timeout;
-
-                loop {
-                    let service = services.get(&service_ref.name).await.map_err(kube_error)?;
-                    let selector = format!("{SERVICE_NAME_LABEL}={}", service_ref.name);
-                    let slices = endpoint_slices
-                        .list(&ListParams::default().labels(&selector))
-                        .await
-                        .map_err(kube_error)?;
-                    let address = ready_backend_address(&service, &slices.items);
-                    let backend = backend_endpoint_for_service(&service, &self.config, address)?;
-
-                    if slices
-                        .iter()
-                        .any(|slice| endpoint_slice_has_ready_endpoint(&service, slice))
-                    {
-                        return Ok(backend);
-                    }
-
-                    sleep_until_next_poll(
-                        deadline,
-                        self.config.poll_interval,
-                        format!(
-                            "timed out waiting for ready EndpointSlice endpoints for Service {}/{}",
-                            service_ref.namespace, service_ref.name
-                        ),
-                    )
-                    .await?;
-                }
-            })
+            let service_ref = rendered_service_ref(objects)?;
+            timeout(
+                self.config.readiness_timeout,
+                self.watch_for_ready_endpoint(service_ref),
+            )
             .await
-            .map_err(|_| KubernetesClientError::transient("Kubernetes read/wait timed out"))?
+            .map_err(|_| {
+                KubernetesClientError::transient(format!(
+                    "timed out waiting for a ready endpoint of Service {}/{}",
+                    service_ref.namespace, service_ref.name
+                ))
+            })?
         })
     }
 
@@ -303,7 +343,7 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
     ) -> KubernetesClientFuture<'a, KubernetesClientResult<ProjectionObjectInspection>> {
         Box::pin(async move {
             let api = self.dynamic_api(object)?;
-            match timeout(self.config.delete_timeout, api.get(&object.name))
+            match timeout(self.config.request_timeout, api.get(&object.name))
                 .await
                 .map_err(|_| KubernetesClientError::transient("Kubernetes inspection timed out"))?
             {
@@ -339,7 +379,7 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
         objects: &'a [RenderedObjectRef],
     ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
         Box::pin(async move {
-            timeout(self.config.delete_timeout, async {
+            timeout(self.config.request_timeout, async {
                 let pvs: Api<k8s_openapi::api::core::v1::PersistentVolume> =
                     Api::all(self.client.clone());
                 for object in objects
@@ -399,7 +439,7 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
         instance_id: &'a str,
     ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
         Box::pin(async move {
-            timeout(self.config.delete_timeout, async {
+            timeout(self.config.request_timeout, async {
                 let namespaces = objects
                     .iter()
                     .map(|object| object.namespace.as_str())
@@ -449,7 +489,7 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
         objects: &'a [RenderedObjectRef],
     ) -> KubernetesClientFuture<'a, KubernetesClientResult<ProjectionReadinessInspection>> {
         Box::pin(async move {
-            timeout(self.config.delete_timeout, async move {
+            timeout(self.config.request_timeout, async move {
                 let service_ref = match rendered_service_ref(objects) {
                     Ok(service_ref) => service_ref,
                     Err(_) => return Ok(ProjectionReadinessInspection::NotObserved),
@@ -487,67 +527,11 @@ impl Default for KubeMaterializerClientConfig {
         Self {
             field_manager: DEFAULT_FIELD_MANAGER.to_owned(),
             backend_scheme: "http".to_owned(),
-            delete_timeout: Duration::from_secs(10),
-            pvc_bound_timeout: Duration::from_secs(120),
+            request_timeout: Duration::from_secs(10),
             readiness_timeout: Duration::from_secs(120),
-            poll_interval: Duration::from_secs(2),
         }
     }
 }
-
-impl KubeMaterializerClientConfig {
-    pub fn validate(&self) -> Result<(), InvalidKubeMaterializerClientConfig> {
-        if self.field_manager.trim().is_empty() {
-            return Err(InvalidKubeMaterializerClientConfig {
-                field: "field_manager",
-            });
-        }
-        if !is_valid_uri_scheme(&self.backend_scheme) {
-            return Err(InvalidKubeMaterializerClientConfig {
-                field: "backend_scheme",
-            });
-        }
-        if self.delete_timeout.is_zero() {
-            return Err(InvalidKubeMaterializerClientConfig {
-                field: "delete_timeout",
-            });
-        }
-        if self.pvc_bound_timeout.is_zero() {
-            return Err(InvalidKubeMaterializerClientConfig {
-                field: "pvc_bound_timeout",
-            });
-        }
-        if self.readiness_timeout.is_zero() {
-            return Err(InvalidKubeMaterializerClientConfig {
-                field: "readiness_timeout",
-            });
-        }
-        if self.poll_interval.is_zero() {
-            return Err(InvalidKubeMaterializerClientConfig {
-                field: "poll_interval",
-            });
-        }
-        Ok(())
-    }
-}
-
-impl InvalidKubeMaterializerClientConfig {
-    pub fn field(&self) -> &'static str {
-        self.field
-    }
-}
-
-impl fmt::Display for InvalidKubeMaterializerClientConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Kubernetes materializer config {} is invalid",
-            self.field
-        )
-    }
-}
-
-impl Error for InvalidKubeMaterializerClientConfig {}
 
 fn api_resource_for_ref(object: &RenderedObjectRef) -> KubernetesClientResult<ApiResource> {
     let (group, version) = split_api_version(&object.api_version);
@@ -596,8 +580,20 @@ fn backend_endpoint_for_service(
             KubernetesClientError::new("live Service is missing metadata.namespace")
         })?;
     let port = service_port(service)?;
+    // The ClusterIP is fixed for the Service's life, so a proxy connects
+    // without a DNS lookup. A headless Service has only its DNS name.
+    let host = match service
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.cluster_ip.as_deref())
+        .and_then(|ip| ip.parse::<IpAddr>().ok())
+    {
+        Some(IpAddr::V4(ip)) => ip.to_string(),
+        Some(IpAddr::V6(ip)) => format!("[{ip}]"),
+        None => format!("{name}.{namespace}.svc.cluster.local"),
+    };
 
-    let uri = format!("{backend_scheme}://{name}.{namespace}.svc.cluster.local:{port}");
+    let uri = format!("{backend_scheme}://{host}:{port}");
     match address {
         Some(address) => BackendEndpoint::with_address(uri, address),
         None => BackendEndpoint::new(uri),
@@ -634,8 +630,22 @@ fn backend_scheme_for_service<'a>(
     Ok(&config.backend_scheme)
 }
 
+fn endpoint_is_ready(endpoint: &Endpoint) -> bool {
+    !endpoint.addresses.is_empty()
+        && endpoint
+            .conditions
+            .as_ref()
+            .and_then(|conditions| conditions.terminating)
+            != Some(true)
+        && endpoint
+            .conditions
+            .as_ref()
+            .and_then(|conditions| conditions.ready)
+            .unwrap_or(true)
+}
+
 fn endpoint_slice_has_ready_endpoint(service: &Service, slice: &EndpointSlice) -> bool {
-    slice_belongs_to_service(service, slice) && first_ready_endpoint(slice).is_some()
+    slice_belongs_to_service(service, slice) && slice.endpoints.iter().any(endpoint_is_ready)
 }
 
 fn slice_belongs_to_service(service: &Service, slice: &EndpointSlice) -> bool {
@@ -647,9 +657,9 @@ fn slice_belongs_to_service(service: &Service, slice: &EndpointSlice) -> bool {
     else {
         return false;
     };
-    if service.metadata.deletion_timestamp.is_some()
-        || slice.metadata.deletion_timestamp.is_some()
-        || !slice
+    service.metadata.deletion_timestamp.is_none()
+        && slice.metadata.deletion_timestamp.is_none()
+        && slice
             .metadata
             .owner_references
             .as_ref()
@@ -662,39 +672,39 @@ fn slice_belongs_to_service(service: &Service, slice: &EndpointSlice) -> bool {
                         && owner.controller == Some(true)
                 })
             })
-    {
-        return false;
-    }
-    true
 }
 
-fn first_ready_endpoint(slice: &EndpointSlice) -> Option<&Endpoint> {
-    slice.endpoints.iter().find(|endpoint| {
-        !endpoint.addresses.is_empty()
-            && endpoint
-                .conditions
-                .as_ref()
-                .and_then(|conditions| conditions.terminating)
-                != Some(true)
-            && endpoint
-                .conditions
-                .as_ref()
-                .and_then(|conditions| conditions.ready)
-                .unwrap_or(true)
-    })
+/// The Service's backend once a slice the Service owns has a ready endpoint,
+/// with a ready endpoint's Pod address when one has an IP and a port; `None`
+/// while no endpoint is ready.
+fn ready_backend(
+    service: &Service,
+    slices: &[EndpointSlice],
+    config: &KubeMaterializerClientConfig,
+) -> KubernetesClientResult<Option<BackendEndpoint>> {
+    let backend =
+        backend_endpoint_for_service(service, config, ready_backend_address(service, slices))?;
+    Ok(slices
+        .iter()
+        .any(|slice| endpoint_slice_has_ready_endpoint(service, slice))
+        .then_some(backend))
 }
 
-/// The address a ready endpoint was observed at, for callers that can route to
-/// it without resolving the Service name. A dual-stack Service presents one
-/// slice per address family, so the lowest (address type, slice name) pair wins
-/// and repeated reads of an unchanged Service agree.
+/// The Pod address of a ready endpoint: its IP on the slice port that backs
+/// the Service's first port, which is the sidecar's listen port. A dual-stack
+/// Service presents one slice per address family, so the lowest (address
+/// type, slice name) pair wins and repeated reads of an unchanged Service
+/// agree.
 fn ready_backend_address(service: &Service, slices: &[EndpointSlice]) -> Option<BackendAddress> {
     let mut candidates: Vec<(&str, &str, BackendAddress)> = slices
         .iter()
         .filter(|slice| slice_belongs_to_service(service, slice))
         .filter_map(|slice| {
-            let port = endpoint_slice_port(slice)?;
-            let ip = first_ready_endpoint(slice)?
+            let port = endpoint_slice_port(service, slice)?;
+            let ip = slice
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint_is_ready(endpoint))?
                 .addresses
                 .first()?
                 .parse::<IpAddr>()
@@ -713,12 +723,23 @@ fn ready_backend_address(service: &Service, slices: &[EndpointSlice]) -> Option<
     candidates.first().map(|(_, _, address)| *address)
 }
 
-fn endpoint_slice_port(slice: &EndpointSlice) -> Option<u16> {
-    slice
-        .ports
-        .as_ref()?
+/// The slice port named like the Service's first port, or the slice's only
+/// port.
+fn endpoint_slice_port(service: &Service, slice: &EndpointSlice) -> Option<u16> {
+    let service_port = service.spec.as_ref()?.ports.as_ref()?.first()?;
+    let ports = slice.ports.as_ref()?;
+    let port = ports
         .iter()
-        .find_map(|port| u16::try_from(port.port?).ok().filter(|port| *port != 0))
+        .find(|port| {
+            port.name.as_deref().unwrap_or_default()
+                == service_port.name.as_deref().unwrap_or_default()
+        })
+        .or(match ports.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        })?
+        .port?;
+    u16::try_from(port).ok()
 }
 
 fn readiness_inspection_for_service(
@@ -726,25 +747,15 @@ fn readiness_inspection_for_service(
     slices: &[EndpointSlice],
     config: &KubeMaterializerClientConfig,
 ) -> KubernetesClientResult<ProjectionReadinessInspection> {
-    let address = ready_backend_address(service, slices);
-    let backend = match backend_endpoint_for_service(service, config, address) {
-        Ok(backend) => backend,
-        Err(_) => {
-            return Ok(ProjectionReadinessInspection::Unready {
-                reason: "backend_endpoint_invalid".to_owned(),
-            });
-        }
-    };
-    if slices
-        .iter()
-        .any(|slice| endpoint_slice_has_ready_endpoint(service, slice))
-    {
-        Ok(ProjectionReadinessInspection::Ready(backend))
-    } else {
-        Ok(ProjectionReadinessInspection::Unready {
+    Ok(match ready_backend(service, slices, config) {
+        Ok(Some(backend)) => ProjectionReadinessInspection::Ready(backend),
+        Ok(None) => ProjectionReadinessInspection::Unready {
             reason: "no_ready_endpoints".to_owned(),
-        })
-    }
+        },
+        Err(_) => ProjectionReadinessInspection::Unready {
+            reason: "backend_endpoint_invalid".to_owned(),
+        },
+    })
 }
 
 fn is_valid_uri_scheme(scheme: &str) -> bool {
@@ -788,31 +799,11 @@ fn service_port(service: &Service) -> KubernetesClientResult<i32> {
     Ok(port)
 }
 
-fn pvc_phase_is_bound(pvc: &PersistentVolumeClaim) -> bool {
-    pvc.status
-        .as_ref()
-        .and_then(|status| status.phase.as_deref())
-        == Some("Bound")
-}
-
-async fn sleep_until_next_poll(
-    deadline: Instant,
-    poll_interval: Duration,
-    timeout_message: String,
-) -> KubernetesClientResult<()> {
-    let now = Instant::now();
-    if now >= deadline {
-        return Err(KubernetesClientError::new(timeout_message));
-    }
-
-    sleep(poll_interval.min(deadline - now)).await;
-    Ok(())
-}
-
 fn is_not_found(error: &KubeError) -> bool {
     matches!(error, KubeError::Api(status) if status.is_not_found())
 }
 
+/// Classifies a failed read.
 fn kube_error(error: KubeError) -> KubernetesClientError {
     let message = error.to_string();
     if is_transient_kube_error(&error) {
@@ -825,7 +816,7 @@ fn kube_error(error: KubeError) -> KubernetesClientError {
 fn is_transient_kube_error(error: &KubeError) -> bool {
     match error {
         KubeError::Api(status) => {
-            status.is_conflict() || status.code == 429 || (500..=599).contains(&status.code)
+            status.code == 409 || status.code == 429 || (500..=599).contains(&status.code)
         }
         KubeError::HyperError(_) | KubeError::Service(_) | KubeError::ReadEvents(_) => true,
         _ => false,
@@ -843,19 +834,29 @@ fn validate_identity(
     Ok(())
 }
 
+/// Classifies a failed mutation. A 409 means the object exists or changed
+/// since it was inspected. A 5xx or a broken connection leaves the outcome
+/// unknown. Either way the caller inspects the object and decides again; every
+/// request it may send is conditional or creates nothing that runs.
 fn mutation_error(error: KubeError) -> KubernetesClientError {
     match &error {
-        KubeError::Api(status) if status.code < 500 => kube_error(error),
-        KubeError::BuildRequest(_) | KubeError::HttpError(_) | KubeError::Auth(_) => {
-            KubernetesClientError::new(error.to_string())
+        KubeError::Api(status) if status.code == 429 => {
+            KubernetesClientError::transient(error.to_string())
         }
-        _ => KubernetesClientError::uncertain(error.to_string()),
+        KubeError::Api(status) if status.code == 409 || status.code >= 500 => {
+            KubernetesClientError::stale(error.to_string())
+        }
+        KubeError::Api(_)
+        | KubeError::BuildRequest(_)
+        | KubeError::HttpError(_)
+        | KubeError::Auth(_) => KubernetesClientError::new(error.to_string()),
+        _ => KubernetesClientError::stale(error.to_string()),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, time::Duration};
+    use std::collections::BTreeMap;
 
     use k8s_openapi::{
         api::{
@@ -873,8 +874,9 @@ mod tests {
 
     use super::{
         api_resource_for_ref, backend_endpoint_for_service, endpoint_slice_has_ready_endpoint,
-        is_not_found, is_valid_uri_scheme, kube_error, readiness_inspection_for_service,
-        ready_backend_address, rendered_service_ref, KubeMaterializerClientConfig,
+        is_not_found, is_valid_uri_scheme, kube_error, mutation_error,
+        readiness_inspection_for_service, ready_backend_address, rendered_service_ref,
+        KubeMaterializerClientConfig,
     };
 
     #[test]
@@ -930,7 +932,7 @@ mod tests {
             .expect_err("PV is cluster scoped");
 
         assert!(error
-            .message()
+            .to_string()
             .contains("unsupported rendered Kubernetes object"));
     }
 
@@ -1051,34 +1053,32 @@ mod tests {
     }
 
     #[test]
-    fn validates_timeout_configuration() {
-        let config = KubeMaterializerClientConfig {
-            poll_interval: Duration::ZERO,
-            ..KubeMaterializerClientConfig::default()
-        };
+    fn backend_uri_uses_the_service_cluster_ip() {
+        let config = KubeMaterializerClientConfig::default();
+        for (cluster_ip, expected) in [
+            (Some("10.96.0.10"), "http://10.96.0.10:80"),
+            (Some("fd00::10"), "http://[fd00::10]:80"),
+            // A headless Service and one not yet allocated have only a name.
+            (Some("None"), "http://api.apps.svc.cluster.local:80"),
+            (None, "http://api.apps.svc.cluster.local:80"),
+        ] {
+            let mut service = service("api", "apps", [80]);
+            service.spec.as_mut().unwrap().cluster_ip = cluster_ip.map(str::to_owned);
 
-        let error = config.validate().expect_err("zero poll interval rejected");
+            let backend = backend_endpoint_for_service(&service, &config, None)
+                .expect("service backend endpoint");
 
-        assert_eq!(error.field(), "poll_interval");
+            assert_eq!(backend.uri(), expected);
+        }
     }
 
     #[test]
-    fn validates_backend_scheme_configuration() {
-        assert!(is_valid_uri_scheme("http"));
-        assert!(is_valid_uri_scheme("tcp"));
-        assert!(is_valid_uri_scheme("h2c+unix"));
-
-        for backend_scheme in ["", " ", "1http", "http://", "tcp:"] {
-            let config = KubeMaterializerClientConfig {
-                backend_scheme: backend_scheme.to_owned(),
-                ..KubeMaterializerClientConfig::default()
-            };
-
-            let error = config
-                .validate()
-                .expect_err("invalid backend scheme rejected");
-
-            assert_eq!(error.field(), "backend_scheme");
+    fn accepts_uri_schemes() {
+        for scheme in ["http", "tcp", "h2c+unix"] {
+            assert!(is_valid_uri_scheme(scheme));
+        }
+        for scheme in ["", " ", "1http", "http://", "tcp:"] {
+            assert!(!is_valid_uri_scheme(scheme));
         }
     }
 
@@ -1103,7 +1103,7 @@ mod tests {
         })));
 
         assert!(error.is_retryable());
-        assert!(error.message().contains("resource version conflict"));
+        assert!(error.to_string().contains("resource version conflict"));
     }
 
     #[test]
@@ -1116,7 +1116,33 @@ mod tests {
         })));
 
         assert!(!error.is_retryable());
-        assert!(error.message().contains("manifest is invalid"));
+        assert!(error.to_string().contains("manifest is invalid"));
+    }
+
+    #[test]
+    fn mutation_failures_say_whether_to_resend_inspect_or_stop() {
+        let api = |code: u16, reason: &str| {
+            mutation_error(KubeError::Api(Box::new(Status {
+                code,
+                reason: reason.to_owned(),
+                ..Status::default()
+            })))
+        };
+
+        // The object exists or changed, or the outcome is unknown: inspect it.
+        for stale in [
+            api(409, "AlreadyExists"),
+            api(409, "Conflict"),
+            api(500, "InternalError"),
+            api(503, "ServiceUnavailable"),
+            api(504, "Timeout"),
+        ] {
+            assert!(!stale.is_retryable() && !stale.is_permanent(), "{stale}");
+        }
+        assert!(api(429, "TooManyRequests").is_retryable());
+        for permanent in [api(422, "Invalid"), api(403, "Forbidden")] {
+            assert!(permanent.is_permanent(), "{permanent}");
+        }
     }
 
     #[test]

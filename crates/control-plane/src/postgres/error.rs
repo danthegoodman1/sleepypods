@@ -4,11 +4,6 @@ use crate::store::StoreError;
 
 pub(crate) fn map_postgres_error(error: tokio_postgres::Error) -> StoreError {
     if let Some(db_error) = error.as_db_error() {
-        if db_error.message() == "instance_id_retired" {
-            return StoreError::invalid_argument(
-                "instance ID was deleted before incarnation fencing; use a new instance ID",
-            );
-        }
         if db_error.code().code() == "P0001" {
             if db_error.message() == "rendered_object_ref_collision" {
                 return StoreError::invalid_argument(
@@ -46,9 +41,10 @@ pub(crate) fn map_postgres_error(error: tokio_postgres::Error) -> StoreError {
             SqlState::FOREIGN_KEY_VIOLATION => StoreError::NotFound {
                 resource: "referenced resource",
             },
-            SqlState::CHECK_VIOLATION => {
-                StoreError::invalid_argument(format!("Postgres check constraint failed: {error}"))
-            }
+            SqlState::CHECK_VIOLATION => StoreError::invalid_argument(format!(
+                "request violates stored constraint {}",
+                db_error.constraint().unwrap_or("unknown")
+            )),
             _ => StoreError::internal(format!(
                 "Postgres query failed: code={} message={}",
                 db_error.code().code(),
@@ -57,8 +53,11 @@ pub(crate) fn map_postgres_error(error: tokio_postgres::Error) -> StoreError {
         };
     }
 
-    if error.is_closed() {
-        StoreError::unavailable(format!("Postgres connection closed: {error}"))
+    // A closed connection and an I/O error on an open one both say the server
+    // was not reached or did not answer; another attempt can succeed.
+    let io = std::error::Error::source(&error).is_some_and(|source| source.is::<std::io::Error>());
+    if error.is_closed() || io {
+        StoreError::unavailable(format!("Postgres connection failed: {error}"))
     } else {
         StoreError::internal(format!("Postgres query failed: {error}"))
     }
@@ -72,7 +71,6 @@ fn unique_violation_resource(constraint: Option<&str>) -> &'static str {
         Some("http01_challenges_pkey") => "HTTP-01 challenge",
         Some("materializations_pkey")
         | Some("materializations_instance_id_cluster_id_namespace_key") => "materialization",
-        Some("idempotency_records_pkey") => "idempotency record",
         _ => "Postgres record",
     }
 }

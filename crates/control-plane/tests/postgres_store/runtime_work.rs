@@ -1,5 +1,5 @@
 use super::*;
-use control_plane::{api::RouteSubscriptionBroker, RetryingControlPlaneStore};
+use control_plane::api::RouteSubscriptionBroker;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -15,7 +15,7 @@ async fn postgres_runtime_ordered_notifications_and_retention() -> TestResult {
         .await?;
     let config = PostgresStoreConfig::new(connection_url_with_search_path(&base, &schema))?;
     let pg = PostgresStore::connect(&config).await?;
-    let result = ordered_notifications(pg, &config, &admin).await;
+    let result = ordered_notifications(pg, &config).await;
     admin
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await?;
@@ -23,22 +23,17 @@ async fn postgres_runtime_ordered_notifications_and_retention() -> TestResult {
     result
 }
 
-async fn ordered_notifications(
-    pg: PostgresStore,
-    config: &PostgresStoreConfig,
-    admin: &tokio_postgres::Client,
-) -> TestResult {
+async fn ordered_notifications(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResult {
     let class = workload_class("runtime-events", 1);
     pg.create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone()))
         .await?;
-    let store = Arc::new(RetryingControlPlaneStore::with_default_policy(Arc::new(pg)));
+    let store = Arc::new(pg);
     for id in ["order-a", "order-b"] {
         store
             .create_instance(create_instance_request(
                 id,
-                id,
                 class.reference.clone(),
-                vec![http_route(&format!("{id}.example.test"), None)],
+                vec![http_identity(&format!("{id}.example.test"), None)],
             ))
             .await?;
     }
@@ -50,42 +45,45 @@ async fn ordered_notifications(
         "bundled instance and route writes both persist intent"
     );
     let cursor = initial.cursor;
+    let instances = |changes: &control_plane::runtime_work::DurableRouteChanges| {
+        changes
+            .events
+            .iter()
+            .map(|event| event["instance_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    // A transaction that has written and not committed holds nothing another
+    // writer waits on. The later writer commits first and takes the earlier
+    // revision; the open transaction numbers its change when it commits.
     let (mut first, connection) = tokio_postgres::connect(config.connection_url(), NoTls).await?;
     let first_task = tokio::spawn(connection);
     let tx = first.transaction().await?;
     tx.execute("UPDATE instances SET state = 'waking', generation = generation + 1 WHERE instance_id = 'order-a'", &[]).await?;
     let (second, connection) = tokio_postgres::connect(config.connection_url(), NoTls).await?;
     let second_task = tokio::spawn(connection);
-    let contender = tokio::spawn(async move {
-        second.execute("/* runtime-second-commit */ UPDATE instances SET state = 'waking', generation = generation + 1 WHERE instance_id = 'order-b'", &[]).await
-    });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let blocked: bool = admin.query_one("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%runtime-second-commit%' AND pid <> pg_backend_pid())", &[]).await.unwrap().get(0);
-            if blocked { break; }
-            tokio::task::yield_now().await;
-        }
-    }).await?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        second.execute("UPDATE instances SET state = 'waking', generation = generation + 1 WHERE instance_id = 'order-b'", &[]),
+    )
+    .await
+    .map_err(|_| "an open lifecycle transaction stalled another writer")??;
+    let visible = store.load_route_changes(cursor, 1024).await?;
     assert_eq!(
-        store.load_route_changes(cursor, 1024).await?.cursor,
-        cursor,
-        "uncommitted revision ranges are invisible"
+        instances(&visible),
+        ["order-b"],
+        "an uncommitted change is invisible"
     );
     tx.commit().await?;
-    contender.await??;
-    let committed = store.load_route_changes(cursor, 1024).await?;
+    let committed = store.load_route_changes(visible.cursor, 1024).await?;
     assert_eq!(
-        committed
-            .events
-            .iter()
-            .map(|event| event["instance_id"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["order-a", "order-b"]
+        instances(&committed),
+        ["order-a"],
+        "a reader caught up before a commit receives it"
     );
     assert_eq!(
         committed.cursor,
         cursor + 2,
-        "later transaction cannot publish an overtaking revision"
+        "revisions follow commit order"
     );
     let tx = first.transaction().await?;
     tx.execute("UPDATE instances SET state = 'failed', generation = generation + 1 WHERE instance_id = 'order-a'", &[]).await?;
@@ -96,8 +94,25 @@ async fn ordered_notifications(
         "rollback removes both state and intent"
     );
 
-    // Each dispatcher anchors on the revision current when it starts, so neither
+    // The store pushes: a commit wakes the signal with no poll involved. The
+    // first wake is the listener reporting that its connection is ready.
+    let changed = store.route_change_signal();
+    tokio::time::timeout(Duration::from_secs(5), changed.notified()).await?;
+    first.execute("UPDATE instances SET state = 'waking', generation = generation + 1 WHERE instance_id = 'order-b'", &[]).await?;
+    tokio::time::timeout(Duration::from_secs(5), changed.notified()).await?;
+    let tx = first.transaction().await?;
+    tx.execute("UPDATE instances SET state = 'failed', generation = generation + 1 WHERE instance_id = 'order-b'", &[]).await?;
+    tx.rollback().await?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), changed.notified())
+            .await
+            .is_err(),
+        "a rolled-back change wakes nobody"
+    );
+
+    // Each dispatcher starts from the revision its caller loaded, so neither
     // replays the history already committed above.
+    let anchor = store.load_route_change_revision().await?;
     let left = RouteSubscriptionBroker::new();
     let right = RouteSubscriptionBroker::new();
     let mut left_events = left.subscribe();
@@ -106,16 +121,18 @@ async fn ordered_notifications(
     let a = tokio::spawn(control_plane::runtime::dispatch_route_changes(
         store.clone(),
         left,
+        anchor,
         receiver.clone(),
     ));
     let b = tokio::spawn(control_plane::runtime::dispatch_route_changes(
         store.clone(),
         right,
+        anchor,
         receiver,
     ));
 
-    // Both must anchor before the change below, or the assertion that they
-    // deliver it would also pass on a dispatcher that simply replayed history.
+    // Neither publishes anything before the change below, or the assertion that
+    // they deliver it would also pass on a dispatcher that simply replayed history.
     for events in [&mut left_events, &mut right_events] {
         assert!(
             tokio::time::timeout(Duration::from_millis(750), events.recv())
@@ -163,7 +180,7 @@ async fn ordered_notifications(
     // Statement ranges preserve payload count without repeated counter-row updates.
     let baseline = store.load_route_change_revision().await?;
     let started = std::time::Instant::now();
-    first.execute("INSERT INTO route_bindings(route_binding_id,instance_id,identity_key,identity_kind,host_kind,host,path_prefix,protocol) SELECT 'bulk-' || n, 'order-a', 'bulk-key-' || n, 'http', 'exact', 'bulk-' || n || '.example.test', NULL, 'http' FROM generate_series(1,100003) n", &[]).await?;
+    first.execute("INSERT INTO route_bindings(route_binding_id,instance_id,identity_key,identity_kind,host_kind,host,path_prefix) SELECT 'bulk-' || n, 'order-a', 'bulk-key-' || n, 'http', 'exact', 'bulk-' || n || '.example.test', NULL FROM generate_series(1,100003) n", &[]).await?;
     assert_eq!(store.load_route_change_revision().await?, baseline + 100003);
     assert_eq!(
         first
@@ -265,7 +282,7 @@ impl control_plane::KubernetesMaterializerClient for SchedulerKubernetes {
                 Some("transient") => Err(control_plane::KubernetesClientError::transient(
                     "temporarily unavailable",
                 )),
-                Some("uncertain") => Err(control_plane::KubernetesClientError::uncertain(
+                Some("stale") => Err(control_plane::KubernetesClientError::stale(
                     "request reply lost",
                 )),
                 _ => self.inner.apply_object(object, condition).await,
@@ -278,13 +295,6 @@ impl control_plane::KubernetesMaterializerClient for SchedulerKubernetes {
         condition: &'a control_plane::projection::LiveObjectIdentity,
     ) -> control_plane::KubernetesClientFuture<'a, control_plane::KubernetesClientResult<()>> {
         self.inner.delete_object(object, condition)
-    }
-    fn wait_for_pvc_bound<'a>(
-        &'a self,
-        namespace: &'a str,
-        name: &'a str,
-    ) -> control_plane::KubernetesClientFuture<'a, control_plane::KubernetesClientResult<()>> {
-        self.inner.wait_for_pvc_bound(namespace, name)
     }
     fn wait_for_readiness<'a>(
         &'a self,
@@ -377,7 +387,7 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
     let class = workload_class("runtime-scheduler", 1);
     pg.create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone()))
         .await?;
-    let store = Arc::new(RetryingControlPlaneStore::with_default_policy(Arc::new(pg)));
+    let store = Arc::new(pg);
     let (raw, connection) = tokio_postgres::connect(config.connection_url(), NoTls).await?;
     let raw_task = tokio::spawn(connection);
     let client = SchedulerKubernetes::default();
@@ -390,8 +400,8 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
             target,
             MaterializationReconcilerConfig {
                 interval: Duration::from_millis(20),
-                concurrency_limit: 2,
-                batch_size: 2,
+                wake_limit: 2,
+                cleanup_limit: 2,
                 ..Default::default()
             },
             sleepypods_observability::recorder::ObservabilityRecorder::noop(),
@@ -403,12 +413,7 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
         let materializer = materializer.clone();
         async move {
             let cold = store
-                .create_instance(create_instance_request(
-                    &format!("create-{id}"),
-                    &id,
-                    class,
-                    vec![],
-                ))
+                .create_instance(create_instance_request(&id, class, vec![]))
                 .await?
                 .instance;
             StoreBackedProxyApi::new(store.clone(), materializer, target.clone())
@@ -428,8 +433,23 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
             )
         }
     };
+    let instance_state = |id: InstanceId| {
+        let store = store.clone();
+        async move {
+            store
+                .get_instance(GetInstanceRequest::new(id))
+                .await
+                .ok()
+                .flatten()
+                .map(|instance| instance.state)
+        }
+    };
     let healthy = accept("healthy-delete".into(), target.clone()).await?;
-    driver(target.clone()).run_once().await;
+    transport_support::reconcile_until(driver(target.clone()), || {
+        let state = instance_state(healthy.instance_id.clone());
+        async move { state.await == Some(InstanceState::Running) }
+    })
+    .await;
     let ready = store
         .get_instance(GetInstanceRequest::new(healthy.instance_id.clone()))
         .await?
@@ -471,13 +491,6 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
     shutdown.send_replace(true);
     running.await??;
     assert_eq!(
-        raw.query_one("SELECT count(*) FROM materialization_effects", &[])
-            .await?
-            .get::<_, i64>(0),
-        0,
-        "readiness cancellation is not quarantined"
-    );
-    assert_eq!(
         raw.query_one(
             "SELECT count(*) FROM materializations WHERE reconcile_owner IS NOT NULL",
             &[]
@@ -485,19 +498,39 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
         .await?
         .get::<_, i64>(0),
         0,
-        "shutdown releases definite read-only attempts"
+        "shutdown releases every attempt it stops"
     );
 
-    for behavior in ["permanent", "transient", "uncertain"] {
+    // A permanent apply failure ends the wake. A failure that passes, and one
+    // whose outcome is unknown, are both retried after a backoff.
+    for (behavior, kind) in [
+        ("permanent", "permanent"),
+        ("transient", "transient"),
+        ("stale", "transient"),
+    ] {
         let id = format!("failure-{behavior}");
         client.behavior.lock().unwrap().insert(id.clone(), behavior);
         let isolated = MaterializationTarget::new(format!("failure-{behavior}"), "apps")?;
         let pending = accept(id.clone(), isolated.clone()).await?;
-        driver(isolated.clone()).run_once().await;
-        if behavior == "uncertain" {
-            // Model an ambiguous conditional update's stored observation for the API mapping gate.
-            raw.execute("UPDATE materialization_effects SET expected_uid = 'observed-uid', expected_resource_version = 'observed-rv' WHERE materialization_id = $1", &[&pending.id.as_str()]).await?;
-        }
+        // The failed wake's cleanup runs at once, with no operator and no
+        // rescheduling by the test.
+        transport_support::reconcile_until(driver(isolated.clone()), || async {
+            let Ok(Some(status)) = store
+                .load_materialization_work_status(pending.id.clone())
+                .await
+            else {
+                return false;
+            };
+            let state = store
+                .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
+                .await
+                .ok()
+                .flatten()
+                .map(|record| record.state);
+            status.failure_kind.as_deref() == Some(kind)
+                && (behavior != "permanent" || state == Some(MaterializationState::Deleted))
+        })
+        .await;
         let status = store
             .load_materialization_work_status(pending.id.clone())
             .await?
@@ -508,13 +541,13 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
             isolated.clone(),
         )
         .reconcile_materialization(tonic::Request::new(pb::ReconcileMaterializationRequest {
-            materialization_id: pending.id.as_str().into(),
+            instance_id: pending.instance_id.as_str().into(),
             status_only: true,
         }))
         .await?
         .into_inner();
         assert!(diagnostics.found && !diagnostics.attempted);
-        assert_eq!(diagnostics.failure_kind, behavior);
+        assert_eq!(diagnostics.failure_kind, kind);
         assert_eq!(diagnostics.failure_message, status.failure_message);
         assert_eq!(
             diagnostics.operation_deadline_unix_millis,
@@ -525,65 +558,22 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
             status.next_attempt_at_unix_millis
         );
         assert_eq!(diagnostics.failure_count, status.failure_count);
-        if let Some(effect) = &status.uncertain_effect {
-            let exposed = diagnostics.uncertain_effect.unwrap();
-            assert_eq!(exposed.owner, effect.owner);
-            assert_eq!(exposed.lease_attempt, effect.attempt);
-            assert_eq!(exposed.instance_generation, effect.generation.get());
-            assert_eq!(exposed.effect_id, effect.effect_id);
-            assert_eq!(exposed.object.unwrap().name, effect.object.name);
-            assert_eq!(exposed.expected_uid, "observed-uid");
-            assert_eq!(exposed.expected_resource_version, "observed-rv");
-        }
 
-        assert_eq!(status.failure_kind.as_deref(), Some(behavior));
-        assert_eq!(status.failure_count, 1);
-        assert!(
-            status.next_attempt_at_unix_millis
-                > SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64
-        );
-        assert_eq!(status.uncertain_effect.is_some(), behavior == "uncertain");
         if behavior == "permanent" {
-            assert_eq!(
-                store
-                    .get_instance(GetInstanceRequest::new(pending.instance_id.clone()))
-                    .await?
-                    .unwrap()
-                    .state,
-                InstanceState::Failed
-            );
-            let cleanup = store
-                .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
-                .await?
-                .unwrap();
-            assert_eq!(cleanup.state, MaterializationState::Deleting);
-            assert_eq!(
-                cleanup.rendered_objects, pending.rendered_objects,
-                "terminalization retains cleanup inventory"
-            );
-            client.behavior.lock().unwrap().remove(&id);
-            raw.execute("UPDATE materializations SET next_attempt_at_unix_millis = 0 WHERE materialization_id = $1", &[&pending.id.as_str()]).await?;
-            driver(isolated.clone()).run_once().await;
-            let final_status = store
-                .load_materialization_work_status(pending.id.clone())
-                .await?
-                .unwrap();
             assert!(
-                final_status.wake_failure_message.contains("forbidden"),
-                "wake reason survives safe cleanup"
+                status.wake_failure_message.contains("forbidden"),
+                "wake reason survives cleanup"
             );
             assert_eq!(
-                store
-                    .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
-                    .await?
-                    .unwrap()
-                    .state,
-                MaterializationState::Deleted
+                status.failure_count, 0,
+                "the failed wake's cleanup starts with a fresh backoff"
             );
             let failed = store
                 .get_instance(GetInstanceRequest::new(pending.instance_id.clone()))
                 .await?
                 .unwrap();
+            assert_eq!(failed.state, InstanceState::Failed);
+            client.behavior.lock().unwrap().remove(&id);
             StoreBackedProxyApi::new(store.clone(), materializer.clone(), isolated)
                 .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
                     instance_id: id,
@@ -591,18 +581,24 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
                     backend_generation: None,
                 }))
                 .await?;
-        } else if behavior == "transient" {
+            continue;
+        }
+        assert_eq!(status.failure_count, 1);
+        assert!(
+            status.next_attempt_at_unix_millis
+                > SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64
+        );
+        if behavior == "transient" {
             raw.execute("UPDATE materializations SET next_attempt_at_unix_millis = 0 WHERE materialization_id = $1", &[&pending.id.as_str()]).await?;
-            let claimed = store
-                .claim_materialization_reconciliation(
-                    ClaimMaterializationReconciliationRequest::new(
-                        pending.id.clone(),
-                        "expired-failure",
-                        Duration::from_secs(30),
-                    ),
-                )
-                .await?
-                .unwrap();
+            let claimed = claim_next(
+                store.as_ref(),
+                MaterializationState::Pending,
+                &isolated,
+                "expired-failure",
+                Duration::from_secs(30),
+            )
+            .await?
+            .unwrap();
             let revision = store.load_route_change_revision().await?;
             raw.execute("UPDATE materializations SET reconcile_lease_expires_at_unix_millis = 0 WHERE materialization_id = $1", &[&pending.id.as_str()]).await?;
             assert!(
@@ -626,10 +622,15 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
                 "lease-only updates and rejected publication emit no semantic event"
             );
         } else {
-            assert!(
-                !store.enqueue_materialization(pending.id.clone()).await?,
-                "normal admin scheduling cannot clear uncertainty"
-            );
+            // An unknown outcome leaves ordinary retryable work: the next
+            // attempt inspects the object and decides again.
+            client.behavior.lock().unwrap().remove(&id);
+            raw.execute("UPDATE materializations SET next_attempt_at_unix_millis = 0 WHERE materialization_id = $1", &[&pending.id.as_str()]).await?;
+            transport_support::reconcile_until(driver(isolated.clone()), || {
+                let state = instance_state(pending.instance_id.clone());
+                async move { state.await == Some(InstanceState::Running) }
+            })
+            .await;
         }
     }
     let deadline_target = MaterializationTarget::new("deadline-target", "apps")?;
@@ -651,9 +652,9 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
     let cancelled_before = client
         .readiness_cancelled
         .load(std::sync::atomic::Ordering::SeqCst);
-    let deadline_driver = driver(deadline_target.clone());
+    let (deadline_shutdown, deadline_stopped) = tokio::sync::watch::channel(false);
     let mut deadline_jobs = tokio::task::JoinSet::new();
-    deadline_jobs.spawn(async move { deadline_driver.run_once().await });
+    deadline_jobs.spawn(driver(deadline_target.clone()).run_until_shutdown(deadline_stopped));
     tokio::time::timeout(Duration::from_secs(2), async {
         while client.waiting.load(std::sync::atomic::Ordering::SeqCst) == waiting_before {
             tokio::task::yield_now().await;
@@ -684,9 +685,16 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
     })
     .await?;
     publication_lock.rollback().await?;
-    tokio::time::timeout(Duration::from_secs(3), deadline_jobs.join_next())
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while instance_state(deadline.instance_id.clone()).await != Some(InstanceState::Failed) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    deadline_shutdown.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(20), deadline_jobs.join_next())
         .await?
-        .expect("deadline job")?;
+        .expect("deadline driver")??;
     assert_eq!(
         client
             .readiness_cancelled
@@ -703,17 +711,13 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
         deadline_target,
     )
     .reconcile_materialization(tonic::Request::new(pb::ReconcileMaterializationRequest {
-        materialization_id: deadline.id.as_str().into(),
+        instance_id: deadline.instance_id.as_str().into(),
         status_only: true,
     }))
     .await?
     .into_inner();
     assert_eq!(diagnostics.failure_kind, "deadline");
     assert!(!diagnostics.attempted);
-    assert!(
-        diagnostics.uncertain_effect.is_none(),
-        "deadline during readiness is a definite read-only cancellation"
-    );
     assert!(!diagnostics.wake_failure_message.is_empty());
     assert_eq!(
         store
@@ -749,7 +753,7 @@ async fn postgres_runtime_delete_supersedes_pending_attempt() -> TestResult {
         PostgresStoreConfig::new(format!("{url}{separator}application_name=6l-supersession"))?;
     let result = async {
         let pg = PostgresStore::connect(&config).await?;
-        let store = Arc::new(RetryingControlPlaneStore::with_default_policy(Arc::new(pg)));
+        let store = Arc::new(pg);
         let (raw, connection) = tokio_postgres::connect(config.connection_url(), NoTls).await?;
         connections.spawn(connection);
         let mut failures = Vec::new();
@@ -783,7 +787,7 @@ async fn postgres_runtime_delete_supersedes_pending_attempt() -> TestResult {
 const SUPERSESSION_LEASE_TTL: Duration = Duration::from_secs(2);
 
 async fn delete_supersedes_pending_case(
-    store: Arc<RetryingControlPlaneStore>,
+    store: Arc<PostgresStore>,
     raw: &tokio_postgres::Client,
     behavior: &'static str,
 ) -> TestResult {
@@ -801,7 +805,7 @@ async fn delete_supersedes_pending_case(
         .create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone()))
         .await?;
     let cold = store
-        .create_instance(create_instance_request(&id, &id, class.reference, vec![]))
+        .create_instance(create_instance_request(&id, class.reference, vec![]))
         .await?
         .instance;
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -850,8 +854,8 @@ async fn delete_supersedes_pending_case(
             } else {
                 Duration::from_secs(30)
             },
-            concurrency_limit: 2,
-            batch_size: 2,
+            wake_limit: 2,
+            cleanup_limit: 2,
         },
         sleepypods_observability::recorder::ObservabilityRecorder::noop(),
     );
@@ -881,12 +885,7 @@ async fn delete_supersedes_pending_case(
         // lease, cleaning up objects and sweeping a finalized instance all run
         // at the database's pace, and each case asserts the timing it actually
         // constrains where that timing happens.
-        let completion_budget = match behavior {
-            // The uncertain case observes that nothing finalizes, so a short
-            // window keeps a negative observation cheap.
-            "apply-hang" => Duration::from_secs(1),
-            _ => Duration::from_secs(30),
-        };
+        let completion_budget = Duration::from_secs(30);
         let delete_started = tokio::time::Instant::now();
         let completion_deadline = delete_started + completion_budget;
         let accept = async {
@@ -911,10 +910,13 @@ async fn delete_supersedes_pending_case(
             if definite_apply {
                 completion_deadline
             } else {
-                // Preserve the original short-read and uncertain-effect cases.
                 tokio::time::Instant::now() + completion_budget
             },
             async {
+                // The hung apply stays hung: its attempt loses the lease at the
+                // next heartbeat, and cleanup proceeds once that lease expires.
+                // Whatever the hung request does later is conditional or
+                // creates nothing that runs.
                 if behavior != "apply-hang" {
                     gate.add_permits(1);
                 }
@@ -936,7 +938,6 @@ async fn delete_supersedes_pending_case(
                         || current["failure_count"] != 0
                         || !current["failure_kind"].is_null()
                         || current["failure_requires_cleanup"] != false
-                        || current["effect_count"] != 0
                         || current["operation_deadline"] != accepted["operation_deadline"]
                     {
                         return Err(format!("invalid supersession handoff: {handoff}").into());
@@ -988,76 +989,6 @@ async fn delete_supersedes_pending_case(
         eprintln!(
             "6L supersession {behavior}: before={before}; accepted={after_accept}; after={after}"
         );
-        if behavior == "apply-hang" {
-            let durable = store
-                .load_materialization_work_status(pending.id.clone())
-                .await?
-                .unwrap();
-            if durable.failure_count != 0 || durable.failure_kind.is_some() {
-                return Err("stale durable failure was published".into());
-            }
-            if finished.is_ok() {
-                return Err("uncertain dispatched work was finalized".into());
-            }
-            let status = StoreBackedOperatorApi::new(
-                store.clone(),
-                KubernetesMaterializer::new(client.clone()),
-                pending.target.clone(),
-            )
-            .reconcile_materialization(tonic::Request::new(pb::ReconcileMaterializationRequest {
-                materialization_id: pending.id.as_str().into(),
-                status_only: true,
-            }))
-            .await?
-            .into_inner();
-            let effect = status
-                .uncertain_effect
-                .as_ref()
-                .ok_or("missing durable uncertain-effect diagnostics")?;
-            if status.failure_count != 0
-                || status.failure_kind != "uncertain"
-                || effect.lease_attempt != 1
-            {
-                return Err(format!(
-                    "stale failure was published or effect identity changed: {status:?}"
-                )
-                .into());
-            }
-            if store
-                .release_materialization_reconciliation_lease(
-                    ReleaseMaterializationReconciliationLeaseRequest::new(
-                        pending.id.clone(),
-                        format!("owner-{behavior}"),
-                        1,
-                        pending.instance_generation,
-                    ),
-                )
-                .await?
-            {
-                return Err("released uncertain dispatched attempt".into());
-            }
-            // The replacement below has to meet an expired lease, so that a
-            // refused claim proves the uncertain effect fences it rather than a
-            // live lease doing the work.
-            await_expired_lease(raw, pending.id.as_str(), SUPERSESSION_LEASE_TTL * 5).await?;
-            if store
-                .claim_materialization_reconciliation(
-                    ClaimMaterializationReconciliationRequest::new(
-                        pending.id.clone(),
-                        "replacement",
-                        Duration::from_secs(30),
-                    ),
-                )
-                .await?
-                .is_some()
-            {
-                return Err("claimed uncertain attempt after its lease expired".into());
-            }
-            if store.finalize_instance_deletions(10).await? != 0 {
-                return Err("finalized instance with uncertain effect".into());
-            }
-            return Ok(());
-        }
         match finished {
             Ok(result) => result?,
             Err(_) => {
@@ -1085,6 +1016,8 @@ async fn delete_supersedes_pending_case(
         let locks = raw.query_one("SELECT COALESCE(json_agg(x), '[]'::json)::text FROM (SELECT l.pid,l.locktype,l.mode,l.granted,l.relation::regclass::text AS relation,l.transactionid FROM pg_locks l JOIN pg_stat_activity a USING(pid) WHERE a.application_name='6l-supersession' AND a.pid<>pg_backend_pid() LIMIT 64) x", &[]).await.map(|row| row.get::<_,String>(0));
         eprintln!("6L diagnostic {behavior}: applies={} readiness={} activity={activity:?} locks={locks:?}", client.inner.applies.load(std::sync::atomic::Ordering::SeqCst), client.waiting.load(std::sync::atomic::Ordering::SeqCst));
     }
+    // Let a still-hung apply return so its job stops with the driver.
+    gate.add_permits(1);
     shutdown.send_replace(true);
     let drained = tokio::time::timeout(Duration::from_secs(20), async {
         while let Some(joined) = jobs.join_next().await {
@@ -1104,39 +1037,11 @@ async fn delete_supersedes_pending_case(
 }
 
 async fn supersession_snapshot(raw: &tokio_postgres::Client, id: &str) -> TestResult<String> {
-    Ok(raw.query_opt("SELECT json_build_object('state', m.state, 'instance_state', i.state, 'instance_generation', i.generation, 'materialization_generation', m.instance_generation, 'now', (extract(epoch from clock_timestamp()) * 1000)::bigint, 'operation_deadline', m.operation_deadline_unix_millis, 'owner', m.reconcile_owner, 'attempt', m.reconcile_attempt, 'lease_expires', m.reconcile_lease_expires_at_unix_millis, 'failure_kind', m.failure_kind, 'failure_count', m.failure_count, 'failure_requires_cleanup', m.failure_requires_cleanup, 'effect_count', (SELECT count(*) FROM materialization_effects e WHERE e.materialization_id=m.materialization_id))::text FROM materializations m JOIN instances i USING(instance_id) WHERE materialization_id=$1", &[&id]).await?.map(|row| row.get::<_, String>(0)).unwrap_or_else(|| "absent".into()))
-}
-
-/// Wait until the row's reconciliation lease sits in the database's past.
-async fn await_expired_lease(
-    raw: &tokio_postgres::Client,
-    id: &str,
-    budget: Duration,
-) -> TestResult {
-    let deadline = tokio::time::Instant::now() + budget;
-    loop {
-        let row = raw
-            .query_opt(
-                "SELECT reconcile_lease_expires_at_unix_millis IS NULL \
-                    OR reconcile_lease_expires_at_unix_millis \
-                        <= (extract(epoch from clock_timestamp()) * 1000)::bigint \
-                 FROM materializations WHERE materialization_id = $1",
-                &[&id],
-            )
-            .await?
-            .ok_or_else(|| format!("materialization {id} vanished while its lease was held"))?;
-        if row.get::<_, bool>(0) {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("lease on {id} still holds after {budget:?}").into());
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    Ok(raw.query_opt("SELECT json_build_object('state', m.state, 'instance_state', i.state, 'instance_generation', i.generation, 'materialization_generation', m.instance_generation, 'now', (extract(epoch from clock_timestamp()) * 1000)::bigint, 'operation_deadline', m.operation_deadline_unix_millis, 'owner', m.reconcile_owner, 'attempt', m.reconcile_attempt, 'lease_expires', m.reconcile_lease_expires_at_unix_millis, 'failure_kind', m.failure_kind, 'failure_count', m.failure_count, 'failure_requires_cleanup', m.failure_requires_cleanup)::text FROM materializations m JOIN instances i USING(instance_id) WHERE materialization_id=$1", &[&id]).await?.map(|row| row.get::<_, String>(0)).unwrap_or_else(|| "absent".into()))
 }
 
 async fn deletion_and_failure_use_one_lock_order(
-    store: Arc<RetryingControlPlaneStore>,
+    store: Arc<PostgresStore>,
     config: &PostgresStoreConfig,
 ) -> TestResult {
     use control_plane::{
@@ -1153,7 +1058,7 @@ async fn deletion_and_failure_use_one_lock_order(
         .create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone()))
         .await?;
     let cold = store
-        .create_instance(create_instance_request(id, id, class.reference, vec![]))
+        .create_instance(create_instance_request(id, class.reference, vec![]))
         .await?
         .instance;
     let target = MaterializationTarget::new(id, "apps")?;
@@ -1172,33 +1077,34 @@ async fn deletion_and_failure_use_one_lock_order(
         ))
         .await?
         .unwrap();
-    let claimed = store
-        .claim_materialization_reconciliation(ClaimMaterializationReconciliationRequest::new(
-            pending.id.clone(),
-            "lock-order-owner",
-            Duration::from_secs(30),
-        ))
-        .await?
-        .unwrap();
+    let claimed = claim_next(
+        store.as_ref(),
+        MaterializationState::Pending,
+        &target,
+        "lock-order-owner",
+        Duration::from_secs(30),
+    )
+    .await?
+    .unwrap();
     let separator = if config.connection_url().contains('?') {
         '&'
     } else {
         '?'
     };
-    let delete_store = Arc::new(RetryingControlPlaneStore::with_default_policy(Arc::new(
+    let delete_store = Arc::new(
         PostgresStore::connect(&PostgresStoreConfig::new(format!(
             "{}{separator}application_name=6l-delete-order",
             config.connection_url()
         ))?)
         .await?,
-    )));
-    let failure_store = Arc::new(RetryingControlPlaneStore::with_default_policy(Arc::new(
+    );
+    let failure_store = Arc::new(
         PostgresStore::connect(&PostgresStoreConfig::new(format!(
             "{}{separator}application_name=6l-failure-order",
             config.connection_url()
         ))?)
         .await?,
-    )));
+    );
     let (mut blocker, connection) = tokio_postgres::connect(config.connection_url(), NoTls).await?;
     let mut connections = tokio::task::JoinSet::new();
     connections.spawn(connection);
@@ -1350,7 +1256,6 @@ async fn failure_deadline_lock_boundary(
     let cold = store
         .create_instance(create_instance_request(
             "lock-deadline",
-            "lock-deadline",
             class.reference,
             vec![],
         ))
@@ -1370,17 +1275,21 @@ async fn failure_deadline_lock_boundary(
     }))
     .await?;
     let pending = store
-        .load_active_materialization(LoadActiveMaterializationRequest::new(cold.id, target))
-        .await?
-        .unwrap();
-    let claimed = store
-        .claim_materialization_reconciliation(ClaimMaterializationReconciliationRequest::new(
-            pending.id.clone(),
-            "deadline-lock-owner",
-            Duration::from_secs(30),
+        .load_active_materialization(LoadActiveMaterializationRequest::new(
+            cold.id,
+            target.clone(),
         ))
         .await?
         .unwrap();
+    let claimed = claim_next(
+        store.as_ref(),
+        MaterializationState::Pending,
+        &target,
+        "deadline-lock-owner",
+        Duration::from_secs(30),
+    )
+    .await?
+    .unwrap();
     let (raw, raw_conn) = tokio_postgres::connect(config.connection_url(), NoTls).await?;
     let (mut blocker, blocker_conn) =
         tokio_postgres::connect(config.connection_url(), NoTls).await?;
@@ -1473,7 +1382,6 @@ async fn failure_deadline_lock_boundary(
         .unwrap();
     eprintln!("deadline lock boundary: queued_at={queued_at} original_deadline={original_deadline} released_at={released_at} persisted_kind={:?} persisted_message={:?}",status.failure_kind,status.failure_message);
     assert_eq!(status.failure_kind.as_deref(), Some("deadline"));
-    assert!(status.uncertain_effect.is_none());
     connections.abort_all();
     while connections.join_next().await.is_some() {}
     Ok(())
@@ -1507,10 +1415,10 @@ async fn http01_database_clock(pg: &PostgresStore, config: &PostgresStoreConfig)
     let raw = raw_client(config).await?;
     let key = Http01ChallengeKey::new("clock.example.com", "token-clock").expect("valid key");
     pg.put_http01_challenge(
-        PutHttp01ChallengeRequest::with_ttl(
+        PutHttp01ChallengeRequest::new(
             key.clone(),
             "key-auth-clock",
-            Duration::from_secs(3600),
+            SystemTime::now() + Duration::from_secs(3600),
             SystemTime::now(),
         )
         .expect("valid challenge"),

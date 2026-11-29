@@ -10,7 +10,7 @@ use crate::{
     materialization::{AcceptWakeRequest, BackendEndpoint, RenderedObjectRef},
     materializer::{KubernetesClientFuture, KubernetesClientResult},
     sleep_policy::WorkloadSleepPolicy,
-    store::{StoreFuture, StoreResult},
+    store::{LifecycleReads, StoreFuture, StoreResult},
     workload::{WorkloadClassVersion, WorkloadClassVersionRef, WorkloadValueSchema},
 };
 use std::sync::Mutex;
@@ -19,6 +19,8 @@ struct AcceptanceStore {
     instance: InstanceRecord,
     accepted: Mutex<Vec<AcceptWakeRequest>>,
     reject: bool,
+    /// The projection a wake during drain grace returns to Ready.
+    revived: Option<MaterializationRecord>,
 }
 impl AcceptanceStore {
     fn new(state: InstanceState) -> Self {
@@ -32,61 +34,11 @@ impl AcceptanceStore {
             },
             accepted: Mutex::new(Vec::new()),
             reject: false,
+            revived: None,
         }
     }
 }
-impl ControlPlaneStore for AcceptanceStore {
-    unexpected_store_methods!(
-        publish_certificate,
-        get_certificate_metadata,
-        set_tls_binding,
-        get_tls_binding,
-        remove_certificate,
-        resolve_tls_certificate,
-        reencrypt_certificate,
-        snapshot_tls_bindings,
-        load_route_changes,
-        load_route_change_revision,
-        load_materialization_work_status,
-        record_materialization_failure,
-        enqueue_materialization,
-        maintain_runtime_records,
-        request_instance_deletion,
-        finalize_instance_deletions,
-        create_instance,
-        delete_instance,
-        create_workload_class_version,
-        create_route_binding,
-        get_route_binding,
-        delete_route_binding,
-        list_route_bindings_for_instance,
-        resolve_route,
-        compare_and_swap_instance_state,
-        record_materialization,
-        load_ready_materialization,
-        load_materialization,
-        complete_wake,
-        begin_sleep,
-        finalize_sleep,
-        list_materialization_reconciliation_candidates,
-        load_materialization_operational_metrics,
-        claim_materialization_reconciliation,
-        begin_materialization_effect,
-        acknowledge_materialization_effect,
-        renew_materialization_reconciliation_lease,
-        release_materialization_reconciliation_lease,
-        complete_wake_reconciliation,
-        finalize_sleep_reconciliation,
-        delete_materialization_reconciliation,
-        force_delete_materialization,
-        force_release_exclusivity_key,
-        lookup_route_dependencies,
-        put_http01_challenge,
-        resolve_http01_challenge,
-        delete_http01_challenge,
-        expire_http01_challenges
-    );
-
+impl LifecycleReads for AcceptanceStore {
     fn get_instance<'a>(
         &'a self,
         _: GetInstanceRequest,
@@ -105,6 +57,14 @@ impl ControlPlaneStore for AcceptanceStore {
     ) -> StoreFuture<'a, StoreResult<Option<MaterializationRecord>>> {
         Box::pin(async { Ok(None) })
     }
+    fn load_materialization_work_status<'a>(
+        &'a self,
+        _: crate::ids::MaterializationId,
+    ) -> StoreFuture<'a, StoreResult<Option<crate::runtime_work::MaterializationWorkStatus>>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+impl WakeStore for AcceptanceStore {
     fn accept_wake<'a>(
         &'a self,
         request: AcceptWakeRequest,
@@ -114,12 +74,26 @@ impl ControlPlaneStore for AcceptanceStore {
                 return Err(StoreError::unavailable("injected atomic commit failure"));
             }
             let mut result = self.instance.clone();
-            if result.state != InstanceState::Draining {
+            if let Some(revived) = &self.revived {
+                result.state = InstanceState::Running;
+                result.generation = revived.instance_generation;
+            } else if result.state != InstanceState::Draining {
                 result.state = InstanceState::Waking;
                 result.generation = request.pending.instance_generation;
             }
             self.accepted.lock().unwrap().push(request);
             Ok(result)
+        })
+    }
+    fn load_ready_materialization<'a>(
+        &'a self,
+        request: LoadReadyMaterializationRequest,
+    ) -> StoreFuture<'a, StoreResult<Option<MaterializationRecord>>> {
+        Box::pin(async move {
+            Ok(self
+                .revived
+                .clone()
+                .filter(|revived| revived.instance_generation == request.instance_generation))
         })
     }
 }
@@ -140,13 +114,6 @@ impl KubernetesMaterializerClient for NoKubernetes {
         _precondition: &'a crate::projection::LiveObjectIdentity,
     ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
         panic!("API must not delete")
-    }
-    fn wait_for_pvc_bound<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
-        panic!("API must not wait for PVC")
     }
     fn wait_for_readiness<'a>(
         &'a self,
@@ -254,6 +221,45 @@ async fn wake_during_drain_only_persists_future_intent() {
 }
 
 #[tokio::test]
+async fn wake_during_drain_grace_answers_with_the_revived_projection() {
+    let mut store = AcceptanceStore::new(InstanceState::Draining);
+    let backend = BackendEndpoint::new("http://10.96.0.10:80").unwrap();
+    store.revived = Some(MaterializationRecord {
+        id: crate::ids::MaterializationId::new("acceptance:cluster-a:apps").unwrap(),
+        instance_id: store.instance.id.clone(),
+        instance_generation: Generation::new(9),
+        projection_generation: Generation::new(7),
+        target: request().target,
+        state: MaterializationState::Ready,
+        backend: Some(backend.clone()),
+        backend_generation: BackendGeneration::new(8),
+        rendered_objects: Vec::new(),
+        exclusivity_keys: Vec::new(),
+        reconciliation_lease: None,
+    });
+
+    let result = wake_instance(
+        &store,
+        &KubernetesMaterializer::new(NoKubernetes),
+        request(),
+    )
+    .await
+    .unwrap();
+
+    let WakeInstanceResult::AlreadyRunning {
+        instance,
+        materialization,
+    } = result
+    else {
+        panic!("a revived instance is Running, got {result:?}");
+    };
+    assert_eq!(instance.state, InstanceState::Running);
+    assert_eq!(instance.generation, Generation::new(9));
+    assert_eq!(materialization.backend, Some(backend));
+    assert_eq!(materialization.projection_generation, Generation::new(7));
+}
+
+#[tokio::test]
 async fn commit_failure_never_claims_acceptance_or_calls_kubernetes() {
     let mut store = AcceptanceStore::new(InstanceState::Cold);
     store.reject = true;
@@ -302,9 +308,7 @@ async fn duplicate_waking_and_stale_or_terminal_requests_do_not_schedule_work() 
 fn workload_class() -> WorkloadClassVersion {
     WorkloadClassVersion {
         reference: workload_ref(),
-        template_generation: Generation::new(3),
         template: deployment_template(),
-        default_values: InstanceValues::new(),
         value_schema: WorkloadValueSchema::new(true),
         sleep_policy: WorkloadSleepPolicy::new(120_000, 5_000, 30_000).expect("valid sleep policy"),
         exclusivity_keys: vec![],
@@ -336,6 +340,7 @@ fn deployment_template() -> ManifestTemplate {
                     value: TemplateText::literal("acme"),
                 }],
             },
+            termination_grace_period_seconds: None,
         },
         service: Some(ServiceTemplate {
             name: TemplateText::literal("svc-acme"),
@@ -350,6 +355,7 @@ fn deployment_template() -> ManifestTemplate {
             image: TemplateText::literal("sleepypods/sidecar:test"),
             listen_port: 15000,
             mode: None,
+            app_protocol: Default::default(),
         },
         volumes: Vec::new(),
         raw_objects: Vec::new(),

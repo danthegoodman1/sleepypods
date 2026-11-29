@@ -7,14 +7,15 @@ use std::{
 };
 
 use control_plane::{
-    render_manifests, rendered_object_ref, ContainerPortTemplate, ContainerTemplate, Generation,
+    projection::{ProjectionPlan, ProjectionReconciler},
+    render_manifests, BackendGeneration, ContainerPortTemplate, ContainerTemplate, Generation,
     InstanceId, InstanceRecord, InstanceState, InstanceValues, KubeMaterializerClient,
-    KubeMaterializerClientConfig, KubernetesMaterializer, KubernetesMaterializerClient,
-    ManifestTemplate, PersistentVolumeAccessMode, PersistentVolumeReclaimPolicy,
-    PersistentVolumeSourceTemplate, RenderManifestRequest, RenderedManifest, RenderedObjectRef,
-    ResolvedSleepPolicy, ServicePortTemplate, ServiceTemplate, SidecarTemplate, TemplateText,
-    TemplateTextPart, VolumeTemplate, WorkloadClassId, WorkloadClassVersionRef, WorkloadKind,
-    WorkloadTemplate,
+    KubernetesMaterializer, KubernetesMaterializerClient, ManifestTemplate, MaterializationId,
+    MaterializationRecord, MaterializationState, MaterializationTarget, PersistentVolumeAccessMode,
+    PersistentVolumeReclaimPolicy, PersistentVolumeSourceTemplate, RenderManifestRequest,
+    RenderedManifest, RenderedObjectRef, ResolvedSleepPolicy, ServicePortTemplate, ServiceTemplate,
+    SidecarTemplate, TemplateText, TemplateTextPart, VolumeTemplate, WorkloadClassId,
+    WorkloadClassVersionRef, WorkloadKind, WorkloadTemplate,
 };
 use k8s_openapi::api::{
     apps::v1::StatefulSet,
@@ -23,6 +24,7 @@ use k8s_openapi::api::{
         PersistentVolumeClaimVolumeSource, Pod, PodSpec, Service, Volume, VolumeMount,
     },
 };
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::{
     api::{DeleteParams, ListParams, LogParams, ObjectMeta, Patch, PatchParams, PostParams},
     Api, Client, Error as KubeError,
@@ -69,14 +71,9 @@ fn install_rustls_crypto_provider() {
 async fn run_materializer_lifecycle(client: Client, namespace: &str) -> TestResult<()> {
     let pv_seed = pv_name(namespace);
     let marker = marker_value(namespace);
-    let config = KubeMaterializerClientConfig {
-        pvc_bound_timeout: Duration::from_secs(60),
-        readiness_timeout: Duration::from_secs(90),
-        poll_interval: POLL_INTERVAL,
-        ..KubeMaterializerClientConfig::default()
-    };
-    let kube_client = KubeMaterializerClient::with_config(client.clone(), config)?;
+    let kube_client = KubeMaterializerClient::new(client.clone());
     let materializer = KubernetesMaterializer::new(kube_client);
+    let projection = ProjectionReconciler::new(&materializer);
     let manifest = kind_manifest(namespace, &pv_seed)?;
     let refs = rendered_refs(&manifest);
     let name = |kind: &str| {
@@ -89,29 +86,44 @@ async fn run_materializer_lifecycle(client: Client, namespace: &str) -> TestResu
     let pv_name = name("PersistentVolume");
     let pvc_name = name("PersistentVolumeClaim");
     let workload_name = name("StatefulSet");
+    let record = MaterializationRecord {
+        id: MaterializationId::new(format!("kind-materializer:kind:{namespace}"))?,
+        instance_id: InstanceId::new("kind-materializer")?,
+        instance_generation: Generation::new(1),
+        projection_generation: Generation::new(1),
+        target: MaterializationTarget::new("kind", namespace)?,
+        state: MaterializationState::Pending,
+        backend: None,
+        backend_generation: BackendGeneration::new(1),
+        rendered_objects: refs.clone(),
+        exclusivity_keys: Vec::new(),
+        reconciliation_lease: None,
+    };
+    let plan = ProjectionPlan::from_manifest(&record, &manifest)?;
 
     let lifecycle_result: TestResult<()> = async {
-        let applied_refs = materializer.apply_manifest(&manifest).await?;
+        // The workload is created without waiting for the claim; its Pod is
+        // ready only once the claim is Bound and mounted.
+        projection.apply(&plan).await?;
+        let backend = projection.wait_for_readiness(&plan).await?;
         verify_pv_and_bound_pvc_exist(client.clone(), namespace, &pv_name, &pvc_name).await?;
-        let backend = materializer
-            .client()
-            .wait_for_readiness(&applied_refs)
-            .await?;
-        verify_backend_uri(backend.uri(), namespace, &workload_name)?;
+        verify_backend_uri(client.clone(), backend.uri(), namespace, &workload_name).await?;
 
         write_marker(client.clone(), namespace, &pvc_name, &marker).await?;
 
-        // Keep the old Pod visible after foreground workload deletion and prove
-        // absence inspection remains blocked until that member is actually gone.
+        // Hold the old Pod after foreground workload deletion and prove cleanup
+        // keeps waiting until that member is actually gone.
         let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
         let pod = pods.list(&ListParams::default().labels("sleepypods.io/instance-id=kind-materializer")).await?.items.into_iter().next().ok_or("ready workload has no Pod")?;
         let pod_name = pod.metadata.name.as_deref().ok_or("Pod name missing")?;
         let uid = pod.metadata.uid.as_deref().ok_or("Pod UID missing")?;
         pods.patch(pod_name, &PatchParams::default(), &Patch::Merge(serde_json::json!({"metadata":{"uid":uid,"resourceVersion":pod.metadata.resource_version,"finalizers":["sleepypods.io/phase6bd-test-hold"]}}))).await?;
-        materializer.delete_rendered_objects(&refs).await?;
-        let blocked = materializer.client().ensure_no_descendants(&refs, "kind-materializer").await;
+        let cleanup = projection.delete_owned(&plan);
+        tokio::pin!(cleanup);
+        let held = tokio::time::timeout(Duration::from_secs(10), &mut cleanup).await;
         pods.patch(pod_name, &PatchParams::default(), &Patch::Merge(serde_json::json!({"metadata":{"uid":uid,"finalizers":null}}))).await?;
-        assert!(blocked.is_err(), "terminating old member must hold cleanup ownership");
+        assert!(held.is_err(), "terminating old member must hold cleanup ownership");
+        cleanup.await?;
         wait_for_rendered_objects_deleted(
             client.clone(),
             namespace,
@@ -121,23 +133,17 @@ async fn run_materializer_lifecycle(client: Client, namespace: &str) -> TestResu
         )
         .await?;
 
-        let rematerialized_manifest = kind_manifest(namespace, &pv_seed)?;
-        let applied_refs = materializer
-            .apply_manifest(&rematerialized_manifest)
-            .await?;
+        projection.apply(&plan).await?;
+        let backend = projection.wait_for_readiness(&plan).await?;
         verify_pv_and_bound_pvc_exist(client.clone(), namespace, &pv_name, &pvc_name).await?;
-        let backend = materializer
-            .client()
-            .wait_for_readiness(&applied_refs)
-            .await?;
-        verify_backend_uri(backend.uri(), namespace, &workload_name)?;
+        verify_backend_uri(client.clone(), backend.uri(), namespace, &workload_name).await?;
 
         verify_marker_present(client.clone(), namespace, &pvc_name, &marker).await?;
         Ok(())
     }
     .await;
 
-    let delete_result = materializer.delete_rendered_objects(&refs).await;
+    let delete_result = projection.delete_owned(&plan).await;
     let deletion_wait_result =
         wait_for_rendered_objects_deleted(client, namespace, &pv_name, &pvc_name, &workload_name)
             .await;
@@ -161,8 +167,21 @@ async fn verify_single_node_cluster(client: Client) -> TestResult<()> {
     Ok(())
 }
 
-fn verify_backend_uri(uri: &str, namespace: &str, workload_name: &str) -> TestResult<()> {
-    let expected = format!("http://{workload_name}.{namespace}.svc.cluster.local:8080");
+/// The backend is the Service's ClusterIP and port.
+async fn verify_backend_uri(
+    client: Client,
+    uri: &str,
+    namespace: &str,
+    workload_name: &str,
+) -> TestResult<()> {
+    let services: Api<Service> = Api::namespaced(client, namespace);
+    let cluster_ip = services
+        .get(workload_name)
+        .await?
+        .spec
+        .and_then(|spec| spec.cluster_ip)
+        .ok_or("Service has no ClusterIP")?;
+    let expected = format!("http://{cluster_ip}:8080");
     if uri != expected {
         return Err(format!("expected backend URI {expected}, got {uri}").into());
     }
@@ -185,12 +204,14 @@ fn kind_manifest(namespace: &str, pv_name: &str) -> TestResult<RenderedManifest>
                 }],
                 env: Vec::new(),
             },
+            termination_grace_period_seconds: None,
         },
         sidecar: SidecarTemplate {
             name: "sleepypods-sidecar".to_owned(),
             image: TemplateText::literal("nginx:1.27-alpine"),
             listen_port: 80,
             mode: None,
+            app_protocol: Default::default(),
         },
         service: Some(ServiceTemplate {
             name: TemplateText::literal(WORKLOAD_NAME),
@@ -235,21 +256,27 @@ fn kind_manifest(namespace: &str, pv_name: &str) -> TestResult<RenderedManifest>
         instance: &instance,
         sleep_policy: resolved_sleep_policy(),
         namespace,
-        template_generation: Some(Generation::new(1)),
     })?;
     // This isolated PV/projection gate deliberately uses nginx as a serving
     // fixture, without a control plane or the production sidecar. Keep a real
     // readiness probe against that fixture's listener. Production sidecar/app
     // readiness (including the private health port) belongs to the cold E2E gates.
     for object in &mut manifest.objects {
-        if let control_plane::KubernetesObject::StatefulSet(workload) = &mut object.object {
-            let probe = workload.spec.template.spec.containers[1]
-                .readiness_probe
-                .as_mut()
-                .ok_or("rendered sidecar readiness missing")?;
-            probe.path = "/".to_owned();
-            probe.port = 80;
+        if object.object.kind() != "StatefulSet" {
+            continue;
         }
+        let mut workload: StatefulSet = serde_json::from_value(object.object.to_kubernetes_json())?;
+        let probe = workload
+            .spec
+            .as_mut()
+            .and_then(|spec| spec.template.spec.as_mut())
+            .and_then(|pod| pod.containers.get_mut(1))
+            .and_then(|sidecar| sidecar.readiness_probe.as_mut())
+            .and_then(|probe| probe.http_get.as_mut())
+            .ok_or("rendered sidecar readiness missing")?;
+        probe.path = Some("/".to_owned());
+        probe.port = IntOrString::Int(80);
+        object.object = workload.into();
     }
     Ok(manifest)
 }
@@ -575,7 +602,7 @@ fn rendered_refs(manifest: &RenderedManifest) -> Vec<RenderedObjectRef> {
     manifest
         .objects
         .iter()
-        .map(|object| rendered_object_ref(&object.object))
+        .map(|object| object.object.object_ref())
         .collect()
 }
 
@@ -613,17 +640,18 @@ async fn conditional_secret_mutations_preserve_same_name_replacements() -> TestR
     create_namespace(client.clone(), &namespace).await?;
     let result: TestResult<()> = async {
         let kube = KubeMaterializerClient::new(client.clone());
-        let object = control_plane::KubernetesObject::Secret(control_plane::manifest::Secret {
-            metadata: control_plane::manifest::ObjectMeta {
-                name: "conditional-secret".into(),
+        let object: control_plane::KubernetesObject = k8s_openapi::api::core::v1::Secret {
+            metadata: ObjectMeta {
+                name: Some("conditional-secret".into()),
                 namespace: Some(namespace.clone()),
-                labels: BTreeMap::new(),
-                annotations: BTreeMap::new(),
+                ..ObjectMeta::default()
             },
-            type_: "Opaque".into(),
-            string_data: BTreeMap::from([("token".into(), "test-only".into())]),
-        });
-        let object_ref = rendered_object_ref(&object);
+            type_: Some("Opaque".into()),
+            string_data: Some(BTreeMap::from([("token".into(), "test-only".into())])),
+            ..Default::default()
+        }
+        .into();
+        let object_ref = object.object_ref();
         kube.apply_object(&object, None).await?;
         let control_plane::projection::ProjectionObjectInspection::Present(old) =
             kube.inspect_object(&object_ref).await?

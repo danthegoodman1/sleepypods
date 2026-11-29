@@ -1,5 +1,7 @@
 #[path = "support/http_once.rs"]
 mod http_once;
+#[path = "kind_e2e_restart/interruption.rs"]
+mod interruption;
 
 use std::{
     collections::HashMap,
@@ -16,13 +18,13 @@ use control_plane::api::pb::{
     route_identity, template_text_part, ContainerPortTemplate, ContainerTemplate,
     CreateInstanceRequest, CreateRouteBindingRequest, CreateWorkloadClassVersionRequest,
     DeleteHttp01ChallengeRequest, DeleteInstanceRequest, DeleteRouteBindingRequest, EnvVarTemplate,
-    ExpireHttp01ChallengesRequest, GetInstanceRequest, Http01ChallengeKey, HttpRouteIdentity,
-    Instance, InstanceState as PbInstanceState, ManifestTemplate, ProtocolRoute,
-    ProxyWakeInstanceRequest, PutHttp01ChallengeRequest, ReconcileMaterializationRequest,
-    ReconcileMaterializationResponse, ResolveHttp01ChallengeRequest, RouteHost, RouteHostKind,
-    RouteIdentity, ServicePortTemplate, ServiceTemplate, SidecarTemplate, TemplateText,
-    TemplateTextPart, WorkloadClassVersionRef, WorkloadKind, WorkloadSleepPolicy, WorkloadTemplate,
-    WorkloadValueFieldRule, WorkloadValueSchema,
+    GetInstanceRequest, Http01ChallengeKey, HttpRouteIdentity, Instance,
+    InstanceState as PbInstanceState, ManifestTemplate, ProxyWakeInstanceRequest,
+    PutHttp01ChallengeRequest, ReconcileMaterializationRequest, ReconcileMaterializationResponse,
+    ResolveHttp01ChallengeRequest, RouteHost, RouteHostKind, RouteIdentity, ServicePortTemplate,
+    ServiceTemplate, SidecarTemplate, TemplateText, TemplateTextPart, WorkloadClassVersionRef,
+    WorkloadKind, WorkloadSleepPolicy, WorkloadTemplate, WorkloadValueFieldRule,
+    WorkloadValueSchema,
 };
 use k8s_openapi::api::{
     apps::v1::{Deployment, ReplicaSet},
@@ -81,7 +83,6 @@ async fn control_plane_restart_recovery_through_deployed_platform() -> TestResul
         &config.late_app_image,
         &config.sidecar_image,
         sleep_policy(900_000),
-        "late",
     )
     .await?;
     create_workload_class(
@@ -90,7 +91,6 @@ async fn control_plane_restart_recovery_through_deployed_platform() -> TestResul
         &config.app_image,
         &config.sidecar_image,
         sleep_policy(900_000),
-        "normal",
     )
     .await?;
     create_workload_class(
@@ -99,7 +99,6 @@ async fn control_plane_restart_recovery_through_deployed_platform() -> TestResul
         &config.app_image,
         &config.sidecar_image,
         sleep_policy(5_000),
-        "fast-sleep",
     )
     .await?;
 
@@ -122,8 +121,21 @@ async fn control_plane_restart_recovery_through_deployed_platform() -> TestResul
     operator = connect_operator(&config.operator_endpoint).await?;
 
     eprintln!("==> restart E2E: route reassignment recovery");
-    route_reassignment_after_restart_does_not_serve_stale_backend(&mut operator, kube, &config)
-        .await?;
+    route_reassignment_after_restart_does_not_serve_stale_backend(
+        &mut operator,
+        kube.clone(),
+        &config,
+    )
+    .await?;
+    operator = connect_operator(&config.operator_endpoint).await?;
+
+    eprintln!("==> restart E2E: dependency interruption recovery");
+    interruption::dependency_interruptions_recover_without_an_operator(
+        &mut operator,
+        kube,
+        &config,
+    )
+    .await?;
 
     Ok(())
 }
@@ -138,8 +150,14 @@ struct E2eConfig {
     cluster_name: String,
     app_image: String,
     late_app_image: String,
+    postgres_wake_app_image: String,
+    api_wake_app_image: String,
     sidecar_image: String,
     control_plane_replicas: i32,
+    /// The API server's static Pod manifest inside the kind node.
+    api_server_manifest: String,
+    /// Where the driver parks that manifest to stop the API server.
+    api_server_parked_manifest: String,
 }
 
 #[derive(Debug)]
@@ -167,6 +185,13 @@ impl E2eConfig {
                 .unwrap_or_else(|_| "sleepypods/routing-app:kind-e2e-restart".to_owned()),
             late_app_image: env::var("SLEEPYPODS_E2E_LATE_APP_IMAGE")
                 .unwrap_or_else(|_| "sleepypods/routing-app-late:kind-e2e-restart".to_owned()),
+            postgres_wake_app_image: env::var("SLEEPYPODS_E2E_POSTGRES_WAKE_APP_IMAGE")
+                .unwrap_or_else(|_| {
+                    "sleepypods/routing-app-late:kind-e2e-restart-postgres-wake".to_owned()
+                }),
+            api_wake_app_image: env::var("SLEEPYPODS_E2E_API_WAKE_APP_IMAGE").unwrap_or_else(
+                |_| "sleepypods/routing-app-late:kind-e2e-restart-api-wake".to_owned(),
+            ),
             sidecar_image: env::var("SLEEPYPODS_E2E_SIDECAR_IMAGE")
                 .unwrap_or_else(|_| "sleepypods/sidecar:kind-e2e-restart".to_owned()),
             control_plane_replicas: env::var("SLEEPYPODS_E2E_CONTROL_PLANE_REPLICAS")
@@ -174,6 +199,12 @@ impl E2eConfig {
                 .map(|value| value.parse::<i32>())
                 .transpose()?
                 .unwrap_or(1),
+            api_server_manifest: env::var("SLEEPYPODS_E2E_API_SERVER_MANIFEST")
+                .unwrap_or_else(|_| "/etc/kubernetes/manifests/kube-apiserver.yaml".to_owned()),
+            api_server_parked_manifest: env::var("SLEEPYPODS_E2E_API_SERVER_PARKED_MANIFEST")
+                .unwrap_or_else(|_| {
+                    "/etc/kubernetes/kube-apiserver.yaml.sleepypods-interrupted".to_owned()
+                }),
         })
     }
 }
@@ -192,7 +223,6 @@ async fn restart_during_wake_recovers_without_stale_backend(
             host: WAKE_HOST,
             target: "wake",
         },
-        "wake",
     )
     .await?;
     let created = wait_for_instance_state(
@@ -252,7 +282,7 @@ async fn restart_during_wake_recovers_without_stale_backend(
         config.control_plane_replicas,
     )
     .await?;
-    load_late_image_into_kind(config)?;
+    load_image_into_kind(config, &config.late_app_image)?;
     delete_workload_pods(kube.clone(), &config.namespace, "restart-wake").await?;
     // An operator channel opened right after the pod restart rides a
     // port-forward that may still target the old terminating control-plane
@@ -297,7 +327,6 @@ async fn restart_during_sleep_report_recovers(
             host: SLEEP_HOST,
             target: "sleep",
         },
-        "sleep",
     )
     .await?;
     eprintln!("==> restart E2E: sleep recovery setup created");
@@ -362,7 +391,6 @@ async fn accepted_delete_survives_restart_without_another_mutation(
             host: DELETE_HOST,
             target: "delete",
         },
-        "delete",
     )
     .await?;
     wait_for_instance_response(
@@ -385,22 +413,13 @@ async fn accepted_delete_survives_restart_without_another_mutation(
     let delete_generation = get_instance(operator, "restart-delete").await?.generation;
     let selector = format!("{INSTANCE_ID_LABEL}=restart-delete");
     let deployments: Api<Deployment> = Api::namespaced(kube.clone(), &config.namespace);
-    let deployment = single_labeled_object(
+    single_labeled_object(
         "Deployment",
         "restart-delete",
         deployments
             .list(&ListParams::default().labels(&selector))
             .await?,
     )?;
-    let materialization_id = deployment
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|annotations| {
-            annotations.get(control_plane::projection::ANNOTATION_MATERIALIZATION_ID)
-        })
-        .ok_or("restart-delete workload has no materialization identity")?
-        .clone();
     let pods: Api<Pod> = Api::namespaced(kube.clone(), &config.namespace);
     let pod = single_labeled_object(
         "Pod",
@@ -453,9 +472,9 @@ async fn accepted_delete_survives_restart_without_another_mutation(
             &pods,
             &pod_name,
             &pod_uid,
-            &materialization_id,
+            "restart-delete",
             FINALIZER,
-            0,
+            "",
         )
         .await?;
 
@@ -480,26 +499,16 @@ async fn accepted_delete_survives_restart_without_another_mutation(
             return Err("restart changed accepted deletion generation".into());
         }
         let mut recovered_operator = connect_operator(&config.operator_endpoint).await?;
-        // A pass can finish while old replicas drain. Take a fresh restored
-        // baseline so the following increment proves a new controller pass.
-        let restored = recovered_operator
-            .reconcile_materialization(ReconcileMaterializationRequest {
-                materialization_id: materialization_id.clone(),
-                status_only: true,
-            })
-            .await?
-            .into_inner();
-        if !restored.found || restored.failure_count < before.failure_count {
-            return Err("restored deletion lost durable failure progress".into());
-        }
+        // A lease owner names one process, so a new owner proves the restarted
+        // controller took up the cleanup.
         let retained = wait_for_blocked_delete(
             &mut recovered_operator,
             &pods,
             &pod_name,
             &pod_uid,
-            &materialization_id,
+            "restart-delete",
             FINALIZER,
-            restored.failure_count,
+            &before.lease_owner,
         )
         .await?;
         if retained.observed_refs != before.observed_refs {
@@ -543,16 +552,18 @@ async fn wait_for_blocked_delete(
     pods: &Api<Pod>,
     name: &str,
     uid: &str,
-    materialization_id: &str,
+    instance_id: &str,
     finalizer: &str,
-    previous_failures: u32,
+    previous_owner: &str,
 ) -> TestResult<ReconcileMaterializationResponse> {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // Cleanup waits inside its attempt while the Pod is held, so the attempt's
+    // lease is the sign that a controller is working on it.
+    let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let pod = pods.get(name).await?;
         let status = operator
             .reconcile_materialization(ReconcileMaterializationRequest {
-                materialization_id: materialization_id.into(),
+                instance_id: instance_id.into(),
                 status_only: true,
             })
             .await?
@@ -560,9 +571,8 @@ async fn wait_for_blocked_delete(
         if status.found
             && status.state == "Deleting"
             && !status.observed_refs.is_empty()
-            && status.failure_count > previous_failures
-            && status.lease_owner.is_empty()
-            && status.uncertain_effect.is_none()
+            && !status.lease_owner.is_empty()
+            && status.lease_owner != previous_owner
             && pod.metadata.deletion_timestamp.is_some()
         {
             if status.attempted {
@@ -573,7 +583,7 @@ async fn wait_for_blocked_delete(
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "no definite blocked cleanup pass before restart deadline: {status:?}"
+                "no controller held the blocked cleanup before the deadline: {status:?}"
             )
             .into());
         }
@@ -617,28 +627,13 @@ async fn route_reassignment_after_restart_does_not_serve_stale_backend(
     kube: Client,
     config: &E2eConfig,
 ) -> TestResult<()> {
-    create_instance(
-        operator,
-        NORMAL_CLASS_ID,
-        "restart-reassign-old",
-        "old",
-        "reassign-old",
-    )
-    .await?;
-    create_instance(
-        operator,
-        NORMAL_CLASS_ID,
-        "restart-reassign-new",
-        "new",
-        "reassign-new",
-    )
-    .await?;
+    create_instance(operator, NORMAL_CLASS_ID, "restart-reassign-old", "old").await?;
+    create_instance(operator, NORMAL_CLASS_ID, "restart-reassign-new", "new").await?;
     create_route(
         operator,
         "restart-reassign-old-route",
         "restart-reassign-old",
         REASSIGN_HOST,
-        "reassign-old",
     )
     .await?;
     let aliases = [
@@ -656,7 +651,7 @@ async fn route_reassignment_after_restart_does_not_serve_stale_backend(
         ),
     ];
     for (route_id, instance_id, host, _) in aliases {
-        create_route(operator, route_id, instance_id, host, route_id).await?;
+        create_route(operator, route_id, instance_id, host).await?;
     }
     // Prewarm both backends without resolving REASSIGN_HOST through the
     // frontend. Its first later lookup will have a fresh positive cache TTL.
@@ -745,7 +740,6 @@ async fn route_reassignment_after_restart_does_not_serve_stale_backend(
             "restart-reassign-new-route",
             "restart-reassign-new",
             REASSIGN_HOST,
-            "reassign-new",
         )
         .await?;
         Ok::<_, Box<dyn Error + Send + Sync>>(())
@@ -831,7 +825,6 @@ async fn http01_challenges_survive_restart_and_cleanup(
             host: HTTP01_HOST,
             target: "http01",
         },
-        "http01",
     )
     .await?;
     wait_for_instance_response(
@@ -981,25 +974,6 @@ async fn http01_challenges_survive_restart_and_cleanup(
     {
         return Err("expired HTTP-01 token still resolves authoritatively".into());
     }
-    // Maintenance may already have collected the row. The manual pass is
-    // idempotent; authoritative absence, not which worker deleted it, matters.
-    operator
-        .expire_http01_challenges(ExpireHttp01ChallengesRequest {
-            now_unix_millis: unix_millis(SystemTime::now())?,
-            limit: Some(10),
-        })
-        .await?
-        .into_inner();
-    if operator
-        .delete_http01_challenge(DeleteHttp01ChallengeRequest {
-            key: Some(http01_key(HTTP01_HOST, HTTP01_EXPIRING_TOKEN)),
-        })
-        .await?
-        .into_inner()
-        .deleted
-    {
-        return Err("expired HTTP-01 row remained after bounded cleanup".into());
-    }
 
     Ok(())
 }
@@ -1019,14 +993,11 @@ async fn create_workload_class(
     app_image: &str,
     sidecar_image: &str,
     sleep_policy: WorkloadSleepPolicy,
-    idempotency_suffix: &str,
 ) -> TestResult<()> {
     operator
         .create_workload_class_version(CreateWorkloadClassVersionRequest {
-            idempotency_key: format!("kind-e2e-restart-{idempotency_suffix}-class"),
             class_id: class_id.to_owned(),
             version: 1,
-            default_values: Default::default(),
             value_schema: Some(WorkloadValueSchema {
                 fields: HashMap::from([(
                     "target".to_owned(),
@@ -1037,7 +1008,6 @@ async fn create_workload_class(
                 )]),
                 allow_extra: false,
             }),
-            template_generation: 1,
             template: Some(manifest_template(app_image, sidecar_image)),
             sleep_policy: Some(sleep_policy),
             exclusivity_keys: vec![],
@@ -1050,24 +1020,9 @@ async fn create_workload_class(
 async fn create_instance_and_route(
     operator: &mut OperatorControlPlaneClient<Channel>,
     spec: InstanceRouteSpec<'_>,
-    idempotency_suffix: &str,
 ) -> TestResult<()> {
-    create_instance(
-        operator,
-        spec.class_id,
-        spec.instance_id,
-        spec.target,
-        idempotency_suffix,
-    )
-    .await?;
-    create_route(
-        operator,
-        spec.route_id,
-        spec.instance_id,
-        spec.host,
-        idempotency_suffix,
-    )
-    .await
+    create_instance(operator, spec.class_id, spec.instance_id, spec.target).await?;
+    create_route(operator, spec.route_id, spec.instance_id, spec.host).await
 }
 
 async fn create_instance(
@@ -1075,17 +1030,16 @@ async fn create_instance(
     class_id: &str,
     instance_id: &str,
     target: &str,
-    idempotency_suffix: &str,
 ) -> TestResult<()> {
     operator
         .create_instance(CreateInstanceRequest {
-            idempotency_key: format!("kind-e2e-restart-{idempotency_suffix}-instance"),
             instance_id: instance_id.to_owned(),
             workload_class: Some(WorkloadClassVersionRef {
                 class_id: class_id.to_owned(),
                 version: 1,
             }),
             values: HashMap::from([("target".to_owned(), target.to_owned())]),
+            routes: Vec::new(),
         })
         .await?;
 
@@ -1097,15 +1051,12 @@ async fn create_route(
     route_id: &str,
     instance_id: &str,
     host: &str,
-    idempotency_suffix: &str,
 ) -> TestResult<()> {
     operator
         .create_route_binding(CreateRouteBindingRequest {
-            idempotency_key: format!("kind-e2e-restart-{idempotency_suffix}-route"),
             route_binding_id: route_id.to_owned(),
             instance_id: instance_id.to_owned(),
             identity: Some(http_route_identity(host)),
-            protocol: ProtocolRoute::Http as i32,
         })
         .await?;
 
@@ -1341,17 +1292,37 @@ async fn connect_workload(endpoint: &str) -> TestResult<ProxyControlPlaneClient<
 }
 
 async fn scale_control_plane(kube: Client, namespace: &str, replicas: i32) -> TestResult<()> {
+    scale_deployment(
+        kube,
+        namespace,
+        CONTROL_PLANE_DEPLOYMENT,
+        CONTROL_PLANE_LABEL,
+        replicas,
+    )
+    .await
+}
+
+/// Scales a Deployment and waits until exactly `replicas` of its Pods are
+/// ready, or until none is left when scaling to zero.
+async fn scale_deployment(
+    kube: Client,
+    namespace: &str,
+    name: &str,
+    pod_label: &str,
+    replicas: i32,
+) -> TestResult<()> {
     let deployments: Api<Deployment> = Api::namespaced(kube.clone(), namespace);
     deployments
         .patch(
-            CONTROL_PLANE_DEPLOYMENT,
+            name,
             &PatchParams::default(),
             &Patch::Merge(json!({ "spec": { "replicas": replicas } })),
         )
         .await?;
-    wait_for_control_plane_ready_replicas(
+    wait_for_ready_replicas(
         kube,
         namespace,
+        pod_label,
         replicas as usize,
         Duration::from_secs(120),
     )
@@ -1391,18 +1362,17 @@ async fn wait_for_replacement_control_plane_pod(
     }
 }
 
-async fn wait_for_control_plane_ready_replicas(
+async fn wait_for_ready_replicas(
     kube: Client,
     namespace: &str,
+    pod_label: &str,
     expected: usize,
     timeout: Duration,
 ) -> TestResult<()> {
     let pods: Api<Pod> = Api::namespaced(kube, namespace);
     let deadline = Instant::now() + timeout;
     loop {
-        let listed = pods
-            .list(&ListParams::default().labels(CONTROL_PLANE_LABEL))
-            .await?;
+        let listed = pods.list(&ListParams::default().labels(pod_label)).await?;
         let ready = listed.iter().filter(|pod| pod_ready(pod)).count();
         if expected == 0 {
             if listed.items.is_empty() {
@@ -1414,7 +1384,8 @@ async fn wait_for_control_plane_ready_replicas(
 
         if Instant::now() >= deadline {
             return Err(format!(
-                "timed out waiting for {expected} ready control-plane replicas; got {ready}"
+                "timed out waiting for {expected} ready {pod_label} replicas; got {ready} of {}",
+                listed.items.len()
             )
             .into());
         }
@@ -1437,20 +1408,20 @@ fn pod_ready(pod: &Pod) -> bool {
         })
 }
 
-fn load_late_image_into_kind(config: &E2eConfig) -> TestResult<()> {
+fn load_image_into_kind(config: &E2eConfig, image: &str) -> TestResult<()> {
     let status = Command::new("kind")
         .args([
             "load",
             "docker-image",
-            config.late_app_image.as_str(),
+            image,
             "--name",
             config.cluster_name.as_str(),
         ])
         .status()?;
     if !status.success() {
         return Err(format!(
-            "kind load docker-image {} --name {} failed with status {status}",
-            config.late_app_image, config.cluster_name
+            "kind load docker-image {image} --name {} failed with status {status}",
+            config.cluster_name
         )
         .into());
     }
@@ -1815,12 +1786,14 @@ fn manifest_template(app_image: &str, sidecar_image: &str) -> ManifestTemplate {
                     value: Some(target_text("", "")),
                 }],
             }),
+            termination_grace_period_seconds: None,
         }),
         sidecar: Some(SidecarTemplate {
             name: "sleepypods-sidecar".to_owned(),
             image: Some(literal_text(sidecar_image)),
             listen_port: SIDECAR_PORT,
             mode: None,
+            app_protocol: Default::default(),
         }),
         service: Some(ServiceTemplate {
             name: Some(target_text("restart-", "")),

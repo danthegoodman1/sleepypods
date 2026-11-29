@@ -1,12 +1,5 @@
 //! Domain model and persistence contract for the SleepyPods control plane.
 
-#[cfg(test)]
-extern crate self as control_plane;
-#[cfg(test)]
-#[macro_use]
-#[path = "../tests/support/unexpected_store.rs"]
-mod unexpected_store;
-
 pub mod api;
 pub mod auth;
 pub mod certificate;
@@ -42,44 +35,35 @@ pub use auth::{
     ControlPlaneAuthInterceptor, InvalidBearerToken, InvalidStaticBearerTokens,
     OptionalBearerTokenInterceptor, StaticBearerAuthProvider, StaticBearerTokens,
 };
-pub use config::{ControlPlaneConfig, PostgresStoreConfig, StoreProviderConfig, StoreProviderName};
+pub use config::{ControlPlaneConfig, PostgresStoreConfig};
 pub use http01::{
-    DeleteHttp01ChallengeRequest, ExpireHttp01ChallengesRequest, Http01ChallengeKey,
-    Http01ChallengeRecord, PutHttp01ChallengeRequest,
+    DeleteHttp01ChallengeRequest, Http01ChallengeKey, Http01ChallengeRecord,
+    PutHttp01ChallengeRequest,
 };
 pub use ids::{
-    BackendGeneration, Generation, IdempotencyKey, InstanceId, MaterializationId, NonEmptyString,
-    RouteBindingId, WorkloadClassId,
+    materialization_id, BackendGeneration, Generation, InstanceId, MaterializationId,
+    NonEmptyString, RouteBindingId, WorkloadClassId,
 };
 pub use instance::{
-    CompareAndSwapInstanceStateRequest, CreateInstanceRequest, CreateInstanceResult,
-    CreateInstanceValidationError, DeleteInstanceRequest, GetInstanceRequest, InstanceRecord,
-    InstanceState, InstanceValues, StateTransitionReason,
+    CreateInstanceRequest, CreateInstanceResult, CreateInstanceValidationError, GetInstanceRequest,
+    InstanceRecord, InstanceRoute, InstanceState, InstanceValues,
 };
-pub use kube_materializer::{
-    InvalidKubeMaterializerClientConfig, KubeMaterializerClient, KubeMaterializerClientConfig,
-};
+pub use kube_materializer::KubeMaterializerClient;
 pub use kubernetes_name::render_instance_scoped_name;
 pub use manifest::{
-    render_manifests, ApplyOrder, Container, ContainerPort, ContainerPortTemplate,
-    ContainerTemplate, CsiPersistentVolumeSource, Deployment, DeploymentSpec, EnvVar,
-    EnvVarTemplate, HostPathPersistentVolumeSource, KubernetesObject, LabelSelector,
-    ManifestRenderError, ManifestTemplate, ObjectMeta, PersistentVolume,
-    PersistentVolumeAccessMode, PersistentVolumeClaim, PersistentVolumeClaimRef,
-    PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource, PersistentVolumeReclaimPolicy,
-    PersistentVolumeSource, PersistentVolumeSourceTemplate, PersistentVolumeSpec, PodSpec,
-    PodTemplateMetadata, PodTemplateSpec, PodVolume, RenderManifestRequest, RenderedManifest,
-    RenderedManifestObject, Service, ServicePort, ServicePortTemplate, ServiceSpec,
-    ServiceTemplate, SidecarTemplate, StatefulSet, StatefulSetSpec, TemplateText, TemplateTextPart,
-    VolumeMount, VolumeResourceRequirements, VolumeTemplate, WorkloadKind, WorkloadTemplate,
+    render_manifests, ApplyOrder, ContainerPortTemplate, ContainerTemplate, EnvVarTemplate,
+    KubernetesObject, ManifestRenderError, ManifestTemplate, PersistentVolumeAccessMode,
+    PersistentVolumeReclaimPolicy, PersistentVolumeSourceTemplate, RenderManifestRequest,
+    RenderedManifest, RenderedManifestObject, ServicePortTemplate, ServiceTemplate,
+    SidecarTemplate, TemplateText, TemplateTextPart, VolumeTemplate, WorkloadKind,
+    WorkloadTemplate,
 };
 pub use materialization::{
-    BackendEndpoint, BeginSleepRequest, BeginSleepResult,
-    ClaimMaterializationReconciliationRequest, CompleteWakeReconciliationRequest,
-    CompleteWakeRequest, CompleteWakeResult, DeleteMaterializationReconciliationRequest,
-    FinalizeSleepReconciliationRequest, FinalizeSleepRequest, FinalizeSleepResult,
-    ForceDeleteMaterializationRequest, ForceReleaseExclusivityKeyRequest,
-    ForceReleaseExclusivityKeyResult, ListMaterializationReconciliationCandidatesRequest,
+    BackendEndpoint, BeginSleepRequest, BeginSleepResult, ClaimNextMaterializationRequest,
+    CompleteWakeReconciliationRequest, CompleteWakeRequest, CompleteWakeResult,
+    DeleteMaterializationReconciliationRequest, FinalizeSleepReconciliationRequest,
+    FinalizeSleepRequest, FinalizeSleepResult, ForceDeleteMaterializationRequest,
+    ForceReleaseExclusivityKeyRequest, ForceReleaseExclusivityKeyResult,
     LoadActiveMaterializationRequest, LoadMaterializationRequest,
     MaterializationReconciliationLease, MaterializationRecord, MaterializationState,
     MaterializationTarget, RecordMaterializationRequest,
@@ -87,24 +71,25 @@ pub use materialization::{
     RenewMaterializationReconciliationLeaseRequest,
 };
 pub use materializer::{
-    rendered_object_ref, AppliedMaterialization, KubernetesClientError, KubernetesClientFuture,
-    KubernetesClientResult, KubernetesMaterializer, KubernetesMaterializerClient,
-    MaterializerError, RetryingKubernetesMaterializerClient,
+    KubernetesClientError, KubernetesClientFuture, KubernetesClientResult, KubernetesMaterializer,
+    KubernetesMaterializerClient, MaterializerError, RetryingKubernetesMaterializerClient,
 };
 pub use postgres::PostgresStore;
 pub use reconciler::{MaterializationReconciler, MaterializationReconcilerConfig};
 pub use retry::RetryPolicy;
 pub use route::{
     CachePolicy, CreateRouteBindingRequest, DeleteRouteBindingRequest, GetRouteBindingRequest,
-    ListRouteBindingsForInstanceRequest, PathPrefix, ProtocolRoute, ResolveRouteRequest,
-    RouteBindingRecord, RouteBindingSpec, RouteDependencyLookup, RouteDependencySet, RouteEntry,
-    RouteHost, RouteHostKind, RouteIdentity, RouteResolution,
+    HostRules, PathPrefix, ResolveHostRulesRequest, RouteBindingRecord, RouteEntry, RouteHost,
+    RouteHostKind, RouteIdentity, RouteKind, RouteRule, HOST_RULE_OVERHEAD_BYTES, MAX_HOST_RULES,
+    MAX_HOST_RULES_BYTES, MAX_ROUTE_HOST_BYTES, MAX_ROUTE_PATH_BYTES,
 };
 pub use sleep_policy::{
     IdleTimeoutOverridePolicy, ResolvedSleepPolicy, SleepPolicyError, WorkloadSleepPolicy,
 };
 pub use store::{
-    ControlPlaneStore, RetryingControlPlaneStore, StoreError, StoreFuture, StoreResult,
+    CertificateStore, ControlPlaneStore, LifecycleReads, OperatorServiceStore, OperatorStore,
+    ProxyServiceStore, ReconcilerStore, RouteStore, RuntimeStore, SleepStore, StoreError,
+    StoreFuture, StoreResult, TlsWatchStore, WakeStore, WorkloadServiceStore,
 };
 pub use workload::{
     CreateWorkloadClassVersionRequest, LoadWorkloadClassVersionRequest, RenderedExclusivityKey,

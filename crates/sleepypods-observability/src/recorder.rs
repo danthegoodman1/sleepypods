@@ -1,6 +1,6 @@
 use std::{
     fmt,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
 };
 
 use super::metrics::{MetricDescriptor, MetricLabel};
@@ -8,22 +8,20 @@ use super::metrics::{MetricDescriptor, MetricLabel};
 pub const EVENT_DRAIN_STARTED: &str = "runtime.drain.started";
 pub const EVENT_DRAIN_COMPLETED: &str = "runtime.drain.completed";
 pub const EVENT_DRAIN_TIMEOUT: &str = "runtime.drain.timeout";
-pub const EVENT_ROUTE_CACHE_LOOKUP: &str = "runtime.route_cache.lookup";
 pub const EVENT_SUBSCRIBE_STREAM: &str = "runtime.subscribe_stream.event";
 pub const EVENT_WAKE: &str = "runtime.wake.event";
 pub const EVENT_MATERIALIZATION_FAILURE: &str = "runtime.materialization.failure";
 pub const EVENT_IDLE_REPORT: &str = "runtime.idle_report.event";
 pub const EVENT_HTTP01: &str = "runtime.http01.event";
 pub const EVENT_CONTROL_PLANE_AUTH: &str = "control_plane.auth.decision";
+pub const EVENT_CONTROL_PLANE_STORE_ERROR: &str = "control_plane.store.error";
 
 pub const FIELD_INSTANCE_ID: &str = "instance.id";
-pub const FIELD_ROUTE_ID: &str = "route.id";
-pub const FIELD_SUBSCRIPTION_ID: &str = "subscription.id";
 pub const FIELD_GENERATION: &str = "generation";
-pub const FIELD_BACKEND_GENERATION: &str = "backend.generation";
 pub const FIELD_CLUSTER_ID: &str = "cluster.id";
 pub const FIELD_NAMESPACE: &str = "namespace";
 pub const FIELD_ERROR_REASON: &str = "error.reason";
+pub const FIELD_ERROR_MESSAGE: &str = "error.message";
 pub const FIELD_ACTIVE_COUNT: &str = "active.count";
 pub const FIELD_DURATION_MS: &str = "duration.ms";
 pub const FIELD_EXCLUSIVITY_ACTION: &str = "exclusivity.action";
@@ -34,27 +32,6 @@ pub const FIELD_AUTH_REASON: &str = "auth.reason";
 pub const FIELD_AUTH_CALLER_ROLE: &str = "auth.caller.role";
 pub const FIELD_AUTH_REQUIRED_ROLE: &str = "auth.required.role";
 pub const FIELD_GRPC_SERVICE: &str = "grpc.service";
-
-pub const LIFECYCLE_FIELDS: &[&str] = &[
-    FIELD_INSTANCE_ID,
-    FIELD_ROUTE_ID,
-    FIELD_SUBSCRIPTION_ID,
-    FIELD_GENERATION,
-    FIELD_BACKEND_GENERATION,
-    FIELD_CLUSTER_ID,
-    FIELD_NAMESPACE,
-    FIELD_ERROR_REASON,
-    FIELD_ACTIVE_COUNT,
-    FIELD_DURATION_MS,
-    FIELD_EXCLUSIVITY_ACTION,
-    FIELD_EXCLUSIVITY_KEY_NAME,
-    FIELD_EXCLUSIVITY_OWNER_INSTANCE_ID,
-    FIELD_AUTH_DECISION,
-    FIELD_AUTH_REASON,
-    FIELD_AUTH_CALLER_ROLE,
-    FIELD_AUTH_REQUIRED_ROLE,
-    FIELD_GRPC_SERVICE,
-];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MetricObservation {
@@ -90,17 +67,19 @@ pub struct ObservabilityRecorder {
     sink: Option<Arc<dyn ObservabilitySink>>,
 }
 
+/// Keeps every event in memory for tests to inspect.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Debug, Default)]
 pub struct InMemoryObservability {
-    events: Arc<Mutex<Vec<ObservabilityEvent>>>,
+    events: Arc<std::sync::Mutex<Vec<ObservabilityEvent>>>,
 }
 
 #[derive(Debug)]
 pub struct StderrObservabilitySink;
-/// Stderr sink that keeps lifecycle and error events but drops metric samples
-/// and per-request events, so installing stderr observability adds no
-/// formatted writes on the hot forwarding path. Metrics are exported through
-/// the Prometheus sink at scrape time instead.
+/// Stderr sink that keeps lifecycle and error events and drops metric samples,
+/// so installing stderr observability adds no formatted writes on the hot
+/// forwarding path. Metrics are exported through the Prometheus sink at scrape
+/// time instead.
 #[derive(Debug)]
 pub struct FilteredStderrObservabilitySink;
 #[derive(Clone)]
@@ -145,6 +124,7 @@ impl LifecycleLogEvent {
         &self.fields
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn field_value(&self, key: &str) -> Option<&str> {
         self.fields
             .iter()
@@ -173,20 +153,8 @@ impl LogField {
         Self::new(FIELD_INSTANCE_ID, value)
     }
 
-    pub fn route_id(value: impl ToString) -> Self {
-        Self::new(FIELD_ROUTE_ID, value)
-    }
-
-    pub fn subscription_id(value: impl ToString) -> Self {
-        Self::new(FIELD_SUBSCRIPTION_ID, value)
-    }
-
     pub fn generation(value: impl ToString) -> Self {
         Self::new(FIELD_GENERATION, value)
-    }
-
-    pub fn backend_generation(value: impl ToString) -> Self {
-        Self::new(FIELD_BACKEND_GENERATION, value)
     }
 
     pub fn cluster_id(value: impl ToString) -> Self {
@@ -251,6 +219,7 @@ impl ObservabilityRecorder {
         Self { sink: Some(sink) }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn stderr() -> Self {
         Self::new(Arc::new(StderrObservabilitySink))
     }
@@ -301,6 +270,7 @@ impl fmt::Debug for ObservabilityRecorder {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl InMemoryObservability {
     pub fn recorder(&self) -> ObservabilityRecorder {
         ObservabilityRecorder::new(Arc::new(self.clone()))
@@ -320,6 +290,7 @@ impl CompositeObservabilitySink {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl ObservabilitySink for InMemoryObservability {
     fn record(&self, event: ObservabilityEvent) {
         self.events
@@ -374,10 +345,7 @@ impl ObservabilitySink for FilteredStderrObservabilitySink {
 }
 
 fn suppressed_on_stderr(event: &ObservabilityEvent) -> bool {
-    match event {
-        ObservabilityEvent::Metric(_) => true,
-        ObservabilityEvent::Log(log) => log.name() == EVENT_ROUTE_CACHE_LOOKUP,
-    }
+    matches!(event, ObservabilityEvent::Metric(_))
 }
 
 impl ObservabilitySink for CompositeObservabilitySink {
@@ -392,47 +360,16 @@ impl ObservabilitySink for CompositeObservabilitySink {
 mod tests {
     use super::{
         suppressed_on_stderr, InMemoryObservability, LifecycleLogEvent, LogField,
-        MetricObservation, ObservabilityEvent, EVENT_DRAIN_STARTED, EVENT_ROUTE_CACHE_LOOKUP,
-        EVENT_WAKE, FIELD_INSTANCE_ID, LIFECYCLE_FIELDS,
+        MetricObservation, ObservabilityEvent, EVENT_DRAIN_STARTED, EVENT_WAKE, FIELD_INSTANCE_ID,
     };
     use crate::metrics::RUNTIME_ACTIVE_STREAMS;
 
+    // The filtered stderr sink drops every metric sample, which fires per
+    // forwarded request, and lets lifecycle and error events through.
     #[test]
-    fn lifecycle_log_fields_include_required_identity_context() {
-        for field in [
-            "instance.id",
-            "route.id",
-            "subscription.id",
-            "generation",
-            "backend.generation",
-            "cluster.id",
-            "namespace",
-            "error.reason",
-            "active.count",
-            "duration.ms",
-            "exclusivity.action",
-            "exclusivity.key.name",
-            "exclusivity.owner.instance.id",
-            "auth.decision",
-            "auth.reason",
-            "auth.caller.role",
-            "auth.required.role",
-            "grpc.service",
-        ] {
-            assert!(LIFECYCLE_FIELDS.contains(&field));
-        }
-    }
-
-    // The filtered stderr sink must drop every metric sample and the
-    // per-request route-cache lookup event (both fire per forwarded request)
-    // while letting other lifecycle and error events through.
-    #[test]
-    fn filtered_stderr_sink_suppresses_metrics_and_per_request_events_only() {
+    fn filtered_stderr_sink_suppresses_metrics_only() {
         assert!(suppressed_on_stderr(&ObservabilityEvent::Metric(
             MetricObservation::new(RUNTIME_ACTIVE_STREAMS, vec![], 1.0)
-        )));
-        assert!(suppressed_on_stderr(&ObservabilityEvent::Log(
-            LifecycleLogEvent::new(EVENT_ROUTE_CACHE_LOOKUP, vec![])
         )));
         assert!(!suppressed_on_stderr(&ObservabilityEvent::Log(
             LifecycleLogEvent::new(EVENT_DRAIN_STARTED, vec![])

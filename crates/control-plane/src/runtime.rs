@@ -11,32 +11,31 @@ use sleepypods_observability::{
         EXCLUSIVITY_KEYS_HELD, MATERIALIZATIONS_NONTERMINAL,
         MATERIALIZATION_OLDEST_NONTERMINAL_AGE_SECONDS,
     },
-    prometheus::{serve_prometheus_metrics_with_collector, PrometheusMetricsSink},
+    prometheus::{serve_prometheus_metrics, PrometheusMetricsSink},
     recorder::{
-        CompositeObservabilitySink, MetricObservation, ObservabilityRecorder,
-        StderrObservabilitySink,
+        CompositeObservabilitySink, FilteredStderrObservabilitySink, MetricObservation,
+        ObservabilityRecorder,
     },
 };
 use tokio::{sync::watch, task::JoinSet};
-use tonic::transport::server::Router;
+use tonic::{codegen::http::HeaderValue, transport::server::Router};
 use tower::layer::util::{Identity, Stack};
 use tower_http::cors::CorsLayer;
 
 use crate::{
     api::{
-        operator_grpc_service_with_store_and_route_events,
-        proxy_grpc_service_with_store_and_route_events,
-        sidecar_grpc_service_with_store_and_route_events, RouteSubscriptionBroker,
+        operator_grpc_service_with_store, proxy_grpc_service_with_store_and_route_events,
+        sidecar_grpc_service_with_store, RouteSubscriptionBroker,
     },
     auth::{AuthConfig, ControlPlaneAuth, InvalidStaticBearerTokens, StaticBearerTokens},
-    config::{ControlPlaneConfig, PostgresStoreConfig, StoreProviderConfig, StoreProviderName},
+    config::{ControlPlaneConfig, PostgresStoreConfig},
     materialization::{InvalidMaterializationTarget, MaterializationState, MaterializationTarget},
     materializer::{
         KubernetesMaterializer, KubernetesMaterializerClient, RetryingKubernetesMaterializerClient,
     },
     postgres::PostgresStore,
     reconciler::{MaterializationReconciler, MaterializationReconcilerConfig},
-    store::{ControlPlaneStore, RetryingControlPlaneStore},
+    store::{ControlPlaneStore, OperatorServiceStore, RuntimeStore, WorkloadServiceStore},
     KubeMaterializerClient,
 };
 
@@ -46,7 +45,9 @@ pub const CONTROL_PLANE_LISTEN_ADDR_ENV: &str = "SLEEPYPODS_CONTROL_PLANE_LISTEN
 /// to reach. Keeping the two apart lets a NetworkPolicy separate them.
 pub const OPERATOR_LISTEN_ADDR_ENV: &str = "SLEEPYPODS_CONTROL_PLANE_OPERATOR_LISTEN_ADDR";
 pub const OPERATOR_GRPC_WEB_LISTEN_ADDR_ENV: &str = "SLEEPYPODS_OPERATOR_GRPC_WEB_LISTEN_ADDR";
-pub const STORE_PROVIDER_ENV: &str = "SLEEPYPODS_STORE_PROVIDER";
+/// Comma-separated origins whose pages may call the gRPC-Web listener.
+pub const OPERATOR_GRPC_WEB_ALLOWED_ORIGINS_ENV: &str =
+    "SLEEPYPODS_OPERATOR_GRPC_WEB_ALLOWED_ORIGINS";
 pub const POSTGRES_URL_ENV: &str = "SLEEPYPODS_POSTGRES_URL";
 pub const CLUSTER_ID_ENV: &str = "SLEEPYPODS_CLUSTER_ID";
 pub const NAMESPACE_ENV: &str = "SLEEPYPODS_NAMESPACE";
@@ -60,7 +61,10 @@ pub type NativeControlPlaneRouter =
     Router<Stack<crate::api::admission::RpcAdmissionLayer, Identity>>;
 pub type OperatorGrpcWebLayers = Stack<
     tonic_web::GrpcWebLayer,
-    Stack<crate::api::admission::RpcAdmissionLayer, Stack<CorsLayer, Identity>>,
+    Stack<
+        crate::api::admission::RpcAdmissionLayer,
+        Stack<CorsLayer, Stack<crate::api::grpc_web::OriginGuardLayer, Identity>>,
+    >,
 >;
 pub type OperatorGrpcWebRouter = Router<OperatorGrpcWebLayers>;
 pub type RuntimeResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -70,6 +74,9 @@ pub struct RuntimeConfig {
     pub listen_addr: SocketAddr,
     pub operator_listen_addr: SocketAddr,
     pub operator_grpc_web_listen_addr: Option<SocketAddr>,
+    /// Origins whose pages may call the gRPC-Web listener. Empty admits no
+    /// browser page.
+    pub operator_grpc_web_allowed_origins: Vec<HeaderValue>,
     pub metrics_listen_addr: Option<SocketAddr>,
     pub control_plane: ControlPlaneConfig,
     pub target: MaterializationTarget,
@@ -80,6 +87,8 @@ pub struct RuntimeConfig {
 #[derive(Debug)]
 pub enum RuntimeConfigError {
     InvalidSecurity(&'static str),
+    /// Sealing key IDs that active certificates use and the key ring lacks.
+    MissingSealingKeys(Vec<String>),
     MissingEnv {
         name: &'static str,
     },
@@ -87,9 +96,6 @@ pub enum RuntimeConfigError {
         name: &'static str,
         value: String,
         source: AddrParseError,
-    },
-    InvalidStoreProvider {
-        value: String,
     },
     InvalidPostgresConfig(crate::ids::EmptyStringError),
     InvalidPostgresSetting {
@@ -122,72 +128,73 @@ impl RuntimeConfig {
         let operator_listen_addr = parse_required_socket_addr(&values, OPERATOR_LISTEN_ADDR_ENV)?;
         let operator_grpc_web_listen_addr =
             parse_optional_socket_addr(&values, OPERATOR_GRPC_WEB_LISTEN_ADDR_ENV)?;
+        let operator_grpc_web_allowed_origins = values
+            .get(OPERATOR_GRPC_WEB_ALLOWED_ORIGINS_ENV)
+            .map(String::as_str)
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|origin| !origin.is_empty())
+            .map(|origin| {
+                crate::api::grpc_web::parse_allowed_origin(origin).ok_or(
+                    RuntimeConfigError::InvalidSecurity(
+                        "gRPC-Web allowed origins must each be scheme://host[:port]",
+                    ),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !operator_grpc_web_allowed_origins.is_empty() && operator_grpc_web_listen_addr.is_none()
+        {
+            return Err(RuntimeConfigError::InvalidSecurity(
+                "gRPC-Web allowed origins require the gRPC-Web listener",
+            ));
+        }
         let metrics_listen_addr = parse_optional_socket_addr(&values, METRICS_LISTEN_ADDR_ENV)?;
-        let provider = required_value(&values, STORE_PROVIDER_ENV)?;
-        let store = match provider.parse::<StoreProviderName>().map_err(|_| {
-            RuntimeConfigError::InvalidStoreProvider {
-                value: provider.to_owned(),
+        let mut store = PostgresStoreConfig::new(required_value(&values, POSTGRES_URL_ENV)?)
+            .map_err(RuntimeConfigError::InvalidPostgresConfig)?;
+        if let Some(value) =
+            postgres_positive_integer(&values, "SLEEPYPODS_POSTGRES_MAX_CONNECTIONS")?
+        {
+            store.max_connections =
+                usize::try_from(value).map_err(|_| RuntimeConfigError::InvalidPostgresSetting {
+                    name: "SLEEPYPODS_POSTGRES_MAX_CONNECTIONS",
+                })?;
+        }
+        for (name, setting) in [
+            (
+                "SLEEPYPODS_OPERATION_TIMEOUT_MS",
+                &mut store.operation_timeout,
+            ),
+            (
+                "SLEEPYPODS_POSTGRES_POOL_WAIT_TIMEOUT_MS",
+                &mut store.pool_wait_timeout,
+            ),
+            (
+                "SLEEPYPODS_POSTGRES_CONNECTION_TIMEOUT_MS",
+                &mut store.connection_timeout,
+            ),
+            (
+                "SLEEPYPODS_POSTGRES_STATEMENT_TIMEOUT_MS",
+                &mut store.statement_timeout,
+            ),
+        ] {
+            if let Some(value) = postgres_positive_integer(&values, name)? {
+                *setting = std::time::Duration::from_millis(value);
             }
-        })? {
-            StoreProviderName::Postgres => {
-                let url = required_value(&values, POSTGRES_URL_ENV)?;
-                let mut config = PostgresStoreConfig::new(url)
-                    .map_err(RuntimeConfigError::InvalidPostgresConfig)?;
-                if let Some(value) =
-                    postgres_positive_integer(&values, "SLEEPYPODS_POSTGRES_MAX_CONNECTIONS")?
-                {
-                    config.max_connections = usize::try_from(value).map_err(|_| {
-                        RuntimeConfigError::InvalidPostgresSetting {
-                            name: "SLEEPYPODS_POSTGRES_MAX_CONNECTIONS",
-                        }
-                    })?;
-                }
-                for (name, setting) in [
-                    (
-                        "SLEEPYPODS_OPERATION_TIMEOUT_MS",
-                        &mut config.operation_timeout,
-                    ),
-                    (
-                        "SLEEPYPODS_POSTGRES_POOL_WAIT_TIMEOUT_MS",
-                        &mut config.pool_wait_timeout,
-                    ),
-                    (
-                        "SLEEPYPODS_POSTGRES_CONNECTION_TIMEOUT_MS",
-                        &mut config.connection_timeout,
-                    ),
-                    (
-                        "SLEEPYPODS_POSTGRES_STATEMENT_TIMEOUT_MS",
-                        &mut config.statement_timeout,
-                    ),
-                ] {
-                    if let Some(value) = postgres_positive_integer(&values, name)? {
-                        *setting = std::time::Duration::from_millis(value);
-                    }
-                }
-                config.idempotency_retention = postgres_positive_integer(
-                    &values,
-                    "SLEEPYPODS_POSTGRES_IDEMPOTENCY_RETENTION_MS",
-                )?
-                .map(std::time::Duration::from_millis);
-                config
-                    .validate_limits()
-                    .map_err(|name| RuntimeConfigError::InvalidPostgresSetting { name })?;
-                StoreProviderConfig::Postgres(config)
-            }
-        };
+        }
+        store
+            .validate_limits()
+            .map_err(|name| RuntimeConfigError::InvalidPostgresSetting { name })?;
         let auth = parse_auth_config(&values)?;
         let security = crate::runtime_security::RuntimeSecurityConfig::parse(
             &values,
             !matches!(auth, AuthConfig::NoAuth),
         )
         .map_err(RuntimeConfigError::InvalidSecurity)?;
-        if security.sealing_keys_file.is_some() {
-            let StoreProviderConfig::Postgres(pg) = &store;
-            if pg.max_connections < 2 {
-                return Err(RuntimeConfigError::InvalidSecurity(
-                    "certificate delivery requires at least two PostgreSQL connections",
-                ));
-            }
+        if security.sealing_keys_file.is_some() && store.max_connections < 2 {
+            return Err(RuntimeConfigError::InvalidSecurity(
+                "certificate delivery requires at least two PostgreSQL connections",
+            ));
         }
         let target = MaterializationTarget::new(
             required_value(&values, CLUSTER_ID_ENV)?,
@@ -268,19 +275,24 @@ impl RuntimeConfig {
             }
             api_limits.subscription_lifetime = std::time::Duration::from_millis(value);
         }
-        // The positive route cache TTL bounds how long a dropped invalidation
-        // can go unnoticed, so it is allowed past the 60s request-timeout cap
-        // the shared duration loop applies to request-scoped settings.
+        // The positive route cache TTL bounds how long a proxy serves a rule
+        // set after its stream is gone. It must outlast a stream rotation, so
+        // its cap sits above the lifetime's.
         if let Some(value) = postgres_positive_integer(
             &values,
             "SLEEPYPODS_CONTROL_PLANE_POSITIVE_ROUTE_CACHE_TTL_MS",
         )? {
-            if value > 600_000 {
+            if value > 900_000 {
                 return Err(RuntimeConfigError::InvalidPostgresSetting {
                     name: "SLEEPYPODS_CONTROL_PLANE_POSITIVE_ROUTE_CACHE_TTL_MS",
                 });
             }
             api_limits.positive_route_cache_ttl = std::time::Duration::from_millis(value);
+        }
+        if api_limits.validate().is_err() {
+            return Err(RuntimeConfigError::InvalidPostgresSetting {
+                name: "SLEEPYPODS_CONTROL_PLANE_POSITIVE_ROUTE_CACHE_TTL_MS",
+            });
         }
         Ok(Self {
             security,
@@ -288,6 +300,7 @@ impl RuntimeConfig {
             listen_addr,
             operator_listen_addr,
             operator_grpc_web_listen_addr,
+            operator_grpc_web_allowed_origins,
             metrics_listen_addr,
             control_plane: ControlPlaneConfig::new(store, auth),
             target,
@@ -299,7 +312,7 @@ impl RuntimeConfig {
 /// services. The operator service stays off it, so a compromised workload finds
 /// nothing but the two APIs its own components already speak.
 pub fn workload_router_with_tls<C>(
-    store: Arc<dyn ControlPlaneStore>,
+    store: Arc<dyn WorkloadServiceStore>,
     materializer: KubernetesMaterializer<C>,
     target: MaterializationTarget,
     auth_config: AuthConfig,
@@ -313,7 +326,7 @@ where
     Ok(grpc_server(route_events.clone(), tls)?
         .add_service(tonic::service::interceptor::InterceptedService::new(
             proxy_grpc_service_with_store_and_route_events(
-                Arc::clone(&store),
+                store.clone(),
                 materializer.clone(),
                 target.clone(),
                 route_events.clone(),
@@ -324,12 +337,7 @@ where
             ),
         ))
         .add_service(tonic::service::interceptor::InterceptedService::new(
-            sidecar_grpc_service_with_store_and_route_events(
-                store,
-                materializer,
-                target,
-                route_events,
-            ),
+            sidecar_grpc_service_with_store(store, materializer, target),
             auth.interceptor(
                 crate::api::SIDECAR_SERVICE_NAME,
                 crate::auth::CallerRole::Sidecar,
@@ -339,7 +347,7 @@ where
 
 /// The listener an operator reaches, carrying the operator service alone.
 pub fn operator_router_with_tls<C>(
-    store: Arc<dyn ControlPlaneStore>,
+    store: Arc<dyn OperatorServiceStore>,
     materializer: KubernetesMaterializer<C>,
     target: MaterializationTarget,
     auth_config: AuthConfig,
@@ -352,12 +360,7 @@ where
     let auth = ControlPlaneAuth::from_config(auth_config, ObservabilityRecorder::global());
     Ok(grpc_server(route_events.clone(), tls)?.add_service(
         tonic::service::interceptor::InterceptedService::new(
-            operator_grpc_service_with_store_and_route_events(
-                store,
-                materializer,
-                target,
-                route_events,
-            ),
+            operator_grpc_service_with_store(store, materializer, target),
             auth.interceptor(
                 crate::api::OPERATOR_SERVICE_NAME,
                 crate::auth::CallerRole::Operator,
@@ -385,61 +388,52 @@ fn grpc_server(
         .layer(route_events.admission.clone()))
 }
 
-pub fn operator_grpc_web_router<C>(
-    store: Arc<dyn ControlPlaneStore>,
-    materializer: KubernetesMaterializer<C>,
-    target: MaterializationTarget,
-) -> OperatorGrpcWebRouter
-where
-    C: KubernetesMaterializerClient + Clone + 'static,
-{
-    operator_grpc_web_router_with_route_events(
-        store,
-        materializer,
-        target,
-        AuthConfig::NoAuth,
-        RouteSubscriptionBroker::new(),
-    )
-}
-
-fn operator_grpc_web_router_with_route_events<C>(
-    store: Arc<dyn ControlPlaneStore>,
+/// The browser-facing listener: the operator service over gRPC-Web, behind the
+/// platform TLS identity when one is configured, for pages from
+/// `allowed_origins`.
+pub fn operator_grpc_web_router_with_tls<C>(
+    store: Arc<dyn OperatorServiceStore>,
     materializer: KubernetesMaterializer<C>,
     target: MaterializationTarget,
     auth_config: AuthConfig,
     route_events: RouteSubscriptionBroker,
-) -> OperatorGrpcWebRouter
+    tls: Option<tonic::transport::ServerTlsConfig>,
+    allowed_origins: &[HeaderValue],
+) -> RuntimeResult<OperatorGrpcWebRouter>
 where
     C: KubernetesMaterializerClient + Clone + 'static,
 {
     let auth = ControlPlaneAuth::from_config(auth_config, ObservabilityRecorder::global());
-    admitted_grpc_web_server_builder(route_events.admission.clone())
+    let mut server =
+        admitted_grpc_web_server_builder(route_events.admission.clone(), allowed_origins);
+    if let Some(tls) = tls {
+        server = server.tls_config(tls)?;
+    }
+    Ok(server
         .timeout(std::time::Duration::from_secs(10))
         .max_concurrent_streams(32)
         .http2_keepalive_interval(Some(std::time::Duration::from_secs(20)))
         .http2_keepalive_timeout(Some(std::time::Duration::from_secs(5)))
         .add_service(tonic::service::interceptor::InterceptedService::new(
-            operator_grpc_service_with_store_and_route_events(
-                store,
-                materializer,
-                target,
-                route_events,
-            ),
+            operator_grpc_service_with_store(store, materializer, target),
             auth.interceptor(
                 crate::api::OPERATOR_SERVICE_NAME,
                 crate::auth::CallerRole::Operator,
             ),
-        ))
+        )))
 }
 
-// CORS adds headers only; admission must wrap the gRPC-web body transformation,
-// including its newly allocated base64 output, to retain final delivery ownership.
+/// The gRPC-Web layer stack. The origin guard and CORS run first; admission
+/// wraps the gRPC-Web body transformation, including its newly allocated base64
+/// output, to retain final delivery ownership.
 pub(crate) fn admitted_grpc_web_server_builder(
     admission: crate::api::admission::RpcAdmissionLayer,
+    allowed_origins: &[HeaderValue],
 ) -> tonic::transport::Server<OperatorGrpcWebLayers> {
     tonic::transport::Server::builder()
         .accept_http1(true)
-        .layer(crate::api::server::operator_grpc_web_cors_layer())
+        .layer(crate::api::grpc_web::OriginGuardLayer::new(allowed_origins))
+        .layer(crate::api::operator_grpc_web_cors_layer(allowed_origins))
         .layer(admission)
         .layer(tonic_web::GrpcWebLayer::new())
 }
@@ -504,7 +498,7 @@ where
         );
     let route_events = RouteSubscriptionBroker::with_limits(config.api_limits.clone());
     let workload_router = workload_router_with_tls(
-        Arc::clone(&store),
+        store.clone(),
         materializer.clone(),
         config.target.clone(),
         config.control_plane.auth.clone(),
@@ -512,7 +506,7 @@ where
         config.security.tls(config.api_limits.setup_timeout)?,
     )?;
     let operator_router = operator_router_with_tls(
-        Arc::clone(&store),
+        store.clone(),
         materializer.clone(),
         config.target.clone(),
         config.control_plane.auth.clone(),
@@ -523,13 +517,15 @@ where
     let native_shutdown = shutdown_tx.subscribe();
     let reconciler_shutdown = shutdown_tx.subscribe();
     let reconciler = MaterializationReconciler::new(
-        Arc::clone(&store),
+        store.clone(),
         materializer.clone(),
         config.target.clone(),
-        MaterializationReconcilerConfig::default(),
+        MaterializationReconcilerConfig::from_env()?,
         ObservabilityRecorder::global(),
-    )
-    .with_route_events(route_events.clone());
+    );
+    // The cursor is fixed before any listener serves: a subscriber resolves
+    // only after this point, so every later change is dispatched to it.
+    let route_change_cursor = store.load_route_change_revision().await?;
     let mut listeners = JoinSet::new();
     listeners.spawn(async move {
         reconciler
@@ -541,7 +537,13 @@ where
     let dispatcher_events = route_events.clone();
     let dispatcher_shutdown = shutdown_tx.subscribe();
     listeners.spawn(async move {
-        dispatch_route_changes(dispatcher_store, dispatcher_events, dispatcher_shutdown).await
+        dispatch_route_changes(
+            dispatcher_store,
+            dispatcher_events,
+            route_change_cursor,
+            dispatcher_shutdown,
+        )
+        .await
     });
     let maintenance_store = store.clone();
     let maintenance_shutdown = shutdown_tx.subscribe();
@@ -569,13 +571,15 @@ where
     });
 
     if let Some(web_incoming) = web_incoming {
-        let operator_grpc_web_router = operator_grpc_web_router_with_route_events(
-            Arc::clone(&store),
+        let operator_grpc_web_router = operator_grpc_web_router_with_tls(
+            store.clone(),
             materializer.clone(),
             config.target.clone(),
             config.control_plane.auth.clone(),
             route_events.clone(),
-        );
+            config.security.tls(config.api_limits.setup_timeout)?,
+            &config.operator_grpc_web_allowed_origins,
+        )?;
         let operator_grpc_web_shutdown = native_shutdown.clone();
         listeners.spawn(async move {
             operator_grpc_web_router
@@ -593,7 +597,7 @@ where
         let metrics_shutdown = native_shutdown.clone();
         let store = Arc::clone(&store);
         listeners.spawn(async move {
-            serve_prometheus_metrics_with_collector(
+            serve_prometheus_metrics(
                 metrics_addr,
                 prometheus,
                 wait_for_shutdown(metrics_shutdown),
@@ -675,84 +679,90 @@ async fn shutdown_signal() {
     }
 }
 
+/// The fallback poll for route changes; a store notification normally wakes
+/// the dispatcher first.
+const ROUTE_CHANGE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+const ROUTE_CHANGE_BATCH: u32 = 1024;
+
+/// Publishes committed route changes after `cursor` to this replica's
+/// subscribers. A failed read keeps the cursor, so the next wake retries and
+/// subscribers lose nothing; history that was pruned past the cursor resets
+/// them.
 pub async fn dispatch_route_changes(
-    store: Arc<dyn ControlPlaneStore>,
+    store: Arc<dyn RuntimeStore>,
     events: RouteSubscriptionBroker,
+    mut cursor: u64,
     mut shutdown: watch::Receiver<bool>,
 ) -> RuntimeResult<()> {
-    // Subscribers attach after this process starts and resolve against current
-    // state, so retained history predating it carries no information they lack.
-    // Replaying it also bursts the broadcast channel at the moment the control
-    // plane is coldest, and a subscriber that lags is dropped and made to reset.
-    let mut cursor: Option<u64> = None;
-    let mut failures = 0;
-    let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let changed = store.route_change_signal();
+    let mut poll = tokio::time::interval(ROUTE_CHANGE_POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             biased;
             _ = shutdown.changed() => { events.shutdown(); return Ok(()); },
-            _ = interval.tick() => {
-                let Some(start) = cursor else {
-                    match store.load_route_change_revision().await {
-                        Ok(revision) => { failures = 0; cursor = Some(revision); },
-                        Err(error) => {
-                            failures += 1;
-                            if failures >= 5 { return Err(Box::new(error)); }
-                        }
-                    }
-                    continue;
-                };
-                let batch = match store.load_route_changes(start, 1024).await {
-                    Ok(batch) => { failures = 0; batch },
-                    Err(error) => {
-                        events.reset(); failures += 1;
-                        if failures >= 5 { return Err(Box::new(error)); }
-                        continue;
-                    }
-                };
-                if batch.reset { events.reset(); }
-                for event in batch.events { events.publish_durable(&event)?; }
-                cursor = Some(batch.cursor);
+            _ = changed.notified() => {},
+            _ = poll.tick() => {},
+        }
+        while let Ok(batch) = store.load_route_changes(cursor, ROUTE_CHANGE_BATCH).await {
+            if batch.reset {
+                events.reset();
             }
+            let full = batch.events.len() == ROUTE_CHANGE_BATCH as usize;
+            for event in &batch.events {
+                if events.publish_durable(event).is_err() {
+                    // An unreadable record may name any subscription.
+                    events.reset();
+                }
+            }
+            cursor = batch.cursor;
+            if !full {
+                break;
+            }
+            // Subscribers drain the broadcast between batches.
+            tokio::task::yield_now().await;
         }
     }
 }
 
+/// Expires HTTP-01 challenges and route-change history.
+/// A failed pass is retried at the next interval: the records only accumulate
+/// while the store is unavailable.
 async fn maintain_runtime(
-    store: Arc<dyn ControlPlaneStore>,
+    store: Arc<dyn RuntimeStore>,
     mut shutdown: watch::Receiver<bool>,
 ) -> RuntimeResult<()> {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut failures = 0;
     loop {
         tokio::select! {
             _ = shutdown.changed() => return Ok(()),
-            _ = interval.tick() => match store.maintain_runtime_records(1024).await {
-                Ok(_) => failures = 0,
-                Err(error) => { failures += 1; if failures >= 5 { return Err(Box::new(error)); } }
+            _ = interval.tick() => {
+                let _ = store.maintain_runtime_records(1024).await;
             }
         }
     }
 }
 
-fn install_runtime_observability(metrics_enabled: bool) -> Option<PrometheusMetricsSink> {
+/// Installs the process-wide sinks. Stderr carries lifecycle and error events;
+/// metric samples reach only the Prometheus sink, so a successful RPC writes
+/// no line.
+pub fn install_runtime_observability(metrics_enabled: bool) -> Option<PrometheusMetricsSink> {
     if !metrics_enabled {
-        let _ = ObservabilityRecorder::install_stderr_global();
+        let _ = ObservabilityRecorder::install_global(Arc::new(FilteredStderrObservabilitySink));
         return None;
     }
 
     let prometheus = PrometheusMetricsSink::new();
     let _ = ObservabilityRecorder::install_global(Arc::new(CompositeObservabilitySink::new(vec![
-        Arc::new(StderrObservabilitySink),
+        Arc::new(FilteredStderrObservabilitySink),
         Arc::new(prometheus.clone()),
     ])));
     Some(prometheus)
 }
 
 async fn record_materialization_operational_metrics(
-    store: Arc<dyn ControlPlaneStore>,
+    store: Arc<dyn RuntimeStore>,
     sink: PrometheusMetricsSink,
 ) {
     for state in MaterializationState::BACKLOG_STATES {
@@ -782,15 +792,11 @@ async fn record_materialization_operational_metrics(
         return;
     };
 
-    use sleepypods_observability::metrics::{
-        MATERIALIZATION_EFFECTS_UNCERTAIN, MATERIALIZATION_FAILURES_BLOCKED,
-    };
-    for (descriptor, count) in [
-        (MATERIALIZATION_EFFECTS_UNCERTAIN, metrics.uncertain_effects),
-        (MATERIALIZATION_FAILURES_BLOCKED, metrics.blocked_failures),
-    ] {
-        sink.record_observation(MetricObservation::new(descriptor, vec![], count as f64));
-    }
+    sink.record_observation(MetricObservation::new(
+        sleepypods_observability::metrics::MATERIALIZATION_FAILURES_BLOCKED,
+        vec![],
+        metrics.blocked_failures as f64,
+    ));
     for state in metrics.backlog_states {
         let label = state.state.metric_label();
         sink.record_observation(MetricObservation::new(
@@ -828,22 +834,22 @@ where
     materializer.with_sidecar_control_plane_token(auth_config.sidecar_bearer_token().cloned())
 }
 
-async fn connect_store(
-    config: &StoreProviderConfig,
+/// Connects the store the control plane serves from. Every sealing key an
+/// active certificate uses must be in the key ring, because a certificate
+/// sealed under an absent key cannot be served.
+pub async fn connect_store(
+    config: &PostgresStoreConfig,
     sealer: Option<Arc<crate::certificate::CertificateSealer>>,
-) -> Result<Arc<dyn ControlPlaneStore>, crate::StoreError> {
-    match config {
-        StoreProviderConfig::Postgres(config) => {
-            let mut store = PostgresStore::connect(config).await?;
-            if let Some(sealer) = sealer {
-                store = store.with_certificate_sealer(sealer);
-            }
-            let store: Arc<dyn ControlPlaneStore> = Arc::new(store);
-            Ok(Arc::new(RetryingControlPlaneStore::with_default_policy(
-                store,
-            )))
-        }
+) -> RuntimeResult<Arc<dyn ControlPlaneStore>> {
+    let mut store = PostgresStore::connect(config).await?;
+    if let Some(sealer) = sealer {
+        store = store.with_certificate_sealer(sealer);
     }
+    let missing = store.missing_sealing_key_ids().await?;
+    if !missing.is_empty() {
+        return Err(RuntimeConfigError::MissingSealingKeys(missing).into());
+    }
+    Ok(Arc::new(store))
 }
 
 async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
@@ -937,6 +943,11 @@ impl fmt::Display for RuntimeConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSecurity(reason) => f.write_str(reason),
+            Self::MissingSealingKeys(key_ids) => write!(
+                f,
+                "active certificates are sealed under keys missing from the sealing key ring: {}",
+                key_ids.join(", ")
+            ),
             Self::MissingEnv { name } => write!(f, "{name} is required"),
             Self::InvalidListenAddr {
                 name,
@@ -946,9 +957,6 @@ impl fmt::Display for RuntimeConfigError {
                 f,
                 "{name} value {value:?} is not a valid listen address: {source}"
             ),
-            Self::InvalidStoreProvider { value } => {
-                write!(f, "{STORE_PROVIDER_ENV} value {value:?} is not supported")
-            }
             Self::InvalidPostgresConfig(source) => source.fmt(f),
             Self::InvalidPostgresSetting { name } => write!(
                 f,
@@ -972,46 +980,27 @@ impl Error for RuntimeConfigError {
             Self::InvalidAuthConfig(source) => Some(source),
             Self::MissingEnv { .. }
             | Self::InvalidPostgresSetting { .. }
-            | Self::InvalidStoreProvider { .. }
             | Self::InvalidAuthMode { .. }
+            | Self::MissingSealingKeys(_)
             | Self::InvalidSecurity(_) => None,
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use crate::{
-        http01::{
-            DeleteHttp01ChallengeRequest, ExpireHttp01ChallengesRequest, Http01ChallengeKey,
-            Http01ChallengeRecord, PutHttp01ChallengeRequest,
-        },
-        instance::{
-            CompareAndSwapInstanceStateRequest, CreateInstanceRequest, CreateInstanceResult,
-            DeleteInstanceRequest, GetInstanceRequest, InstanceRecord,
-        },
         manifest::KubernetesObject,
         materialization::{
-            BackendEndpoint, CompleteWakeRequest, CompleteWakeResult,
-            LoadReadyMaterializationRequest, MaterializationBacklogOperationalMetrics,
+            BackendEndpoint, MaterializationBacklogOperationalMetrics,
             MaterializationHeldKeysOperationalMetrics, MaterializationOperationalMetrics,
-            MaterializationRecord, MaterializationState, RecordMaterializationRequest,
-            RenderedObjectRef,
+            MaterializationState, RenderedObjectRef,
         },
         materializer::{KubernetesClientFuture, KubernetesClientResult, KubernetesMaterializer},
-        route::{
-            CreateRouteBindingRequest, DeleteRouteBindingRequest, GetRouteBindingRequest,
-            ResolveRouteRequest, RouteBindingRecord, RouteDependencyLookup, RouteDependencySet,
-            RouteResolution,
-        },
-        store::{StoreError, StoreFuture, StoreResult},
-        workload::{
-            CreateWorkloadClassVersionRequest, LoadWorkloadClassVersionRequest,
-            WorkloadClassVersion,
-        },
-        ControlPlaneStore, KubernetesMaterializerClient,
+        store::{StoreFuture, StoreResult},
+        KubernetesMaterializerClient,
     };
 
     use super::*;
@@ -1024,15 +1013,13 @@ mod tests {
             ("SLEEPYPODS_POSTGRES_POOL_WAIT_TIMEOUT_MS", "123"),
             ("SLEEPYPODS_POSTGRES_CONNECTION_TIMEOUT_MS", "456"),
             ("SLEEPYPODS_POSTGRES_STATEMENT_TIMEOUT_MS", "789"),
-            ("SLEEPYPODS_POSTGRES_IDEMPOTENCY_RETENTION_MS", "60000"),
         ]);
         let config = RuntimeConfig::from_key_values(env).unwrap();
-        let StoreProviderConfig::Postgres(config) = config.control_plane.store;
+        let config = config.control_plane.store;
         assert_eq!(config.max_connections, 1);
         assert_eq!(config.pool_wait_timeout.as_millis(), 123);
         assert_eq!(config.connection_timeout.as_millis(), 456);
         assert_eq!(config.statement_timeout.as_millis(), 789);
-        assert_eq!(config.idempotency_retention.unwrap().as_millis(), 60000);
         for invalid in ["0", "-1", "abc", "18446744073709551615"] {
             let mut env = valid_env();
             env.push(("SLEEPYPODS_POSTGRES_MAX_CONNECTIONS", invalid));
@@ -1041,9 +1028,6 @@ mod tests {
                 Err(RuntimeConfigError::InvalidPostgresSetting { .. })
             ));
         }
-        let config = RuntimeConfig::from_key_values(valid_env()).unwrap();
-        let StoreProviderConfig::Postgres(config) = config.control_plane.store;
-        assert_eq!(config.idempotency_retention, None);
     }
 
     #[test]
@@ -1064,10 +1048,6 @@ mod tests {
             (
                 "SLEEPYPODS_POSTGRES_STATEMENT_TIMEOUT_MS",
                 PostgresStoreConfig::MAX_TIMEOUT.as_millis(),
-            ),
-            (
-                "SLEEPYPODS_POSTGRES_IDEMPOTENCY_RETENTION_MS",
-                PostgresStoreConfig::MAX_IDEMPOTENCY_RETENTION.as_millis(),
             ),
         ] {
             for value in [1, maximum] {
@@ -1112,7 +1092,7 @@ mod tests {
     /// that finds the port still finds no operator method behind it.
     #[tokio::test]
     async fn the_workload_listener_serves_no_operator_method() {
-        let store: Arc<dyn ControlPlaneStore> = Arc::new(NoopStore);
+        let store: Arc<NoopStore> = Arc::new(NoopStore);
         let materializer = KubernetesMaterializer::new(NoopKubernetesClient);
         let target = MaterializationTarget::new("cluster-a", "apps").expect("target");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1171,6 +1151,10 @@ mod tests {
         for value in ["1", "60000", "300000", "600000"] {
             let mut env = valid_env();
             env.push((name, value));
+            env.push((
+                "SLEEPYPODS_CONTROL_PLANE_POSITIVE_ROUTE_CACHE_TTL_MS",
+                "900000",
+            ));
             assert!(
                 RuntimeConfig::from_key_values(env).is_ok(),
                 "{name}={value}"
@@ -1185,6 +1169,38 @@ mod tests {
                 Err(RuntimeConfigError::InvalidPostgresSetting { name: actual }) if actual == name),
                 "{name}={value}"
             );
+        }
+    }
+
+    #[test]
+    fn route_cache_ttl_outlasts_a_stream_rotation() {
+        let lifetime = "SLEEPYPODS_CONTROL_PLANE_SUBSCRIPTION_LIFETIME_MS";
+        let ttl = "SLEEPYPODS_CONTROL_PLANE_POSITIVE_ROUTE_CACHE_TTL_MS";
+        let defaults = crate::api::admission::ApiLimits::default();
+        assert!(defaults.validate().is_ok());
+        assert!(
+            defaults.positive_route_cache_ttl
+                >= defaults.subscription_lifetime + crate::api::admission::ROUTE_TTL_MARGIN
+        );
+
+        for (lifetime_ms, ttl_ms, valid) in [
+            ("60000", "70000", true),
+            ("60000", "69999", false),
+            ("60000", "60000", false),
+            ("600000", "610000", true),
+            ("600000", "900001", false),
+        ] {
+            let mut env = valid_env();
+            env.push((lifetime, lifetime_ms));
+            env.push((ttl, ttl_ms));
+            let parsed = RuntimeConfig::from_key_values(env);
+            assert_eq!(parsed.is_ok(), valid, "{lifetime_ms} / {ttl_ms}");
+            if !valid {
+                assert!(matches!(
+                    parsed,
+                    Err(RuntimeConfigError::InvalidPostgresSetting { name }) if name == ttl
+                ));
+            }
         }
     }
 
@@ -1222,28 +1238,6 @@ mod tests {
             RuntimeConfigError::MissingEnv {
                 name: CONTROL_PLANE_LISTEN_ADDR_ENV
             }
-        ));
-    }
-
-    #[test]
-    fn env_config_rejects_unknown_store_provider() {
-        let error = RuntimeConfig::from_key_values(
-            valid_env()
-                .into_iter()
-                .map(|(key, value)| {
-                    if key == STORE_PROVIDER_ENV {
-                        (key, "sqlite")
-                    } else {
-                        (key, value)
-                    }
-                })
-                .collect::<Vec<_>>(),
-        )
-        .expect_err("unknown store provider is invalid");
-
-        assert!(matches!(
-            error,
-            RuntimeConfigError::InvalidStoreProvider { value } if value == "sqlite"
         ));
     }
 
@@ -1295,6 +1289,50 @@ mod tests {
     }
 
     #[test]
+    fn grpc_web_origins_default_to_none_and_parse_a_list() {
+        let mut values = valid_env();
+        values.push((OPERATOR_GRPC_WEB_LISTEN_ADDR_ENV, "127.0.0.1:50052"));
+        let config = RuntimeConfig::from_key_values(values.clone()).expect("valid config");
+        assert!(config.operator_grpc_web_allowed_origins.is_empty());
+
+        values.push((
+            OPERATOR_GRPC_WEB_ALLOWED_ORIGINS_ENV,
+            "https://console.example, http://localhost:3000",
+        ));
+        let config = RuntimeConfig::from_key_values(values).expect("valid config");
+        assert_eq!(
+            config.operator_grpc_web_allowed_origins,
+            ["https://console.example", "http://localhost:3000"]
+        );
+    }
+
+    #[test]
+    fn grpc_web_origins_reject_wildcards_and_a_missing_listener() {
+        for origins in ["*", "https://console.example/", "console.example"] {
+            let mut values = valid_env();
+            values.push((OPERATOR_GRPC_WEB_LISTEN_ADDR_ENV, "127.0.0.1:50052"));
+            values.push((OPERATOR_GRPC_WEB_ALLOWED_ORIGINS_ENV, origins));
+            assert!(
+                matches!(
+                    RuntimeConfig::from_key_values(values),
+                    Err(RuntimeConfigError::InvalidSecurity(_))
+                ),
+                "{origins:?} is not an origin"
+            );
+        }
+
+        let mut values = valid_env();
+        values.push((
+            OPERATOR_GRPC_WEB_ALLOWED_ORIGINS_ENV,
+            "https://console.example",
+        ));
+        assert!(matches!(
+            RuntimeConfig::from_key_values(values),
+            Err(RuntimeConfigError::InvalidSecurity(_))
+        ));
+    }
+
+    #[test]
     fn env_config_defaults_metrics_listener_to_absent() {
         let config = RuntimeConfig::from_key_values(valid_env())
             .expect("valid config without metrics listener");
@@ -1326,8 +1364,8 @@ mod tests {
         assert_eq!(config.target.cluster_id(), "cluster-a");
         assert_eq!(config.target.namespace(), "apps");
         assert_eq!(
-            config.control_plane.store.provider_name(),
-            StoreProviderName::Postgres
+            config.control_plane.store.connection_url(),
+            "postgres://sleepypods@example.com/sleepypods"
         );
         assert_eq!(config.control_plane.auth, AuthConfig::NoAuth);
     }
@@ -1473,12 +1511,12 @@ mod tests {
 
     #[test]
     fn constructs_a_router_for_each_listener() {
-        let store: Arc<dyn ControlPlaneStore> = Arc::new(NoopStore);
+        let store: Arc<NoopStore> = Arc::new(NoopStore);
         let materializer = KubernetesMaterializer::new(NoopKubernetesClient);
         let target = MaterializationTarget::new("cluster-a", "apps").expect("target");
 
         let _workload = workload_router_with_tls(
-            Arc::clone(&store),
+            store.clone(),
             materializer.clone(),
             target.clone(),
             AuthConfig::NoAuth,
@@ -1487,7 +1525,7 @@ mod tests {
         )
         .expect("workload router");
         let _operator = operator_router_with_tls(
-            Arc::clone(&store),
+            store.clone(),
             materializer.clone(),
             target.clone(),
             AuthConfig::NoAuth,
@@ -1495,13 +1533,22 @@ mod tests {
             None,
         )
         .expect("operator router");
-        let _operator_grpc_web = operator_grpc_web_router(store, materializer, target);
+        let _operator_grpc_web = operator_grpc_web_router_with_tls(
+            store,
+            materializer,
+            target,
+            AuthConfig::NoAuth,
+            RouteSubscriptionBroker::new(),
+            None,
+            &[],
+        )
+        .expect("operator gRPC-Web router");
     }
 
     #[tokio::test]
     async fn materialization_operational_metrics_make_stuck_work_alertable_by_state() {
         let sink = PrometheusMetricsSink::new();
-        let store: Arc<dyn ControlPlaneStore> = Arc::new(OperationalMetricsStore);
+        let store: Arc<dyn RuntimeStore> = Arc::new(OperationalMetricsStore);
 
         record_materialization_operational_metrics(store, sink.clone()).await;
 
@@ -1547,7 +1594,6 @@ mod tests {
             "0",
         );
         assert_state_sample(&rendered, "sleepypods_exclusivity_keys_held", "ready", "3");
-        assert_state_sample(&rendered, "sleepypods_exclusivity_keys_held", "failed", "1");
     }
 
     fn assert_state_sample(rendered: &str, metric: &str, state: &str, value: &str) {
@@ -1609,7 +1655,6 @@ mod tests {
         vec![
             (CONTROL_PLANE_LISTEN_ADDR_ENV, "127.0.0.1:50051"),
             (OPERATOR_LISTEN_ADDR_ENV, "127.0.0.1:50053"),
-            (STORE_PROVIDER_ENV, "postgres"),
             (
                 POSTGRES_URL_ENV,
                 "postgres://sleepypods@example.com/sleepypods",
@@ -1646,7 +1691,7 @@ mod tests {
     }
 
     #[derive(Clone, Debug)]
-    pub(super) struct NoopKubernetesClient;
+    pub(crate) struct NoopKubernetesClient;
 
     impl KubernetesMaterializerClient for NoopKubernetesClient {
         fn apply_object<'a>(
@@ -1661,14 +1706,6 @@ mod tests {
             &'a self,
             _object: &'a RenderedObjectRef,
             _precondition: &'a crate::projection::LiveObjectIdentity,
-        ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
-            Box::pin(async { Ok(()) })
-        }
-
-        fn wait_for_pvc_bound<'a>(
-            &'a self,
-            _namespace: &'a str,
-            _name: &'a str,
         ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
             Box::pin(async { Ok(()) })
         }
@@ -1727,65 +1764,44 @@ mod tests {
     }
 
     #[derive(Debug)]
-    pub(super) struct NoopStore;
+    pub(crate) struct NoopStore;
+
+    /// The operator service over a store whose every operation fails, for
+    /// transport tests that need a real service behind the listener.
+    pub(crate) fn noop_operator_service(
+    ) -> crate::api::StoreBackedOperatorGrpcService<NoopKubernetesClient> {
+        operator_grpc_service_with_store(
+            Arc::new(NoopStore),
+            KubernetesMaterializer::new(NoopKubernetesClient),
+            MaterializationTarget::new("cluster-a", "apps").expect("valid target"),
+        )
+    }
 
     #[derive(Debug)]
     struct OperationalMetricsStore;
 
-    impl ControlPlaneStore for OperationalMetricsStore {
-        unexpected_store_methods!(
-            publish_certificate,
-            get_certificate_metadata,
-            set_tls_binding,
-            get_tls_binding,
-            remove_certificate,
-            resolve_tls_certificate,
-            reencrypt_certificate,
-            snapshot_tls_bindings,
-            load_route_changes,
-            load_route_change_revision,
-            load_materialization_work_status,
-            record_materialization_failure,
-            enqueue_materialization,
-            maintain_runtime_records,
-            accept_wake,
-            request_instance_deletion,
-            finalize_instance_deletions,
-            create_instance,
-            get_instance,
-            delete_instance,
-            create_workload_class_version,
-            load_workload_class_version,
-            create_route_binding,
-            get_route_binding,
-            delete_route_binding,
-            list_route_bindings_for_instance,
-            resolve_route,
-            compare_and_swap_instance_state,
-            record_materialization,
-            load_ready_materialization,
-            load_active_materialization,
-            load_materialization,
-            complete_wake,
-            begin_sleep,
-            finalize_sleep,
-            list_materialization_reconciliation_candidates,
-            claim_materialization_reconciliation,
-            begin_materialization_effect,
-            acknowledge_materialization_effect,
-            renew_materialization_reconciliation_lease,
-            release_materialization_reconciliation_lease,
-            complete_wake_reconciliation,
-            finalize_sleep_reconciliation,
-            delete_materialization_reconciliation,
-            force_delete_materialization,
-            force_release_exclusivity_key,
-            lookup_route_dependencies,
-            put_http01_challenge,
-            resolve_http01_challenge,
-            delete_http01_challenge,
-            expire_http01_challenges
-        );
+    impl RuntimeStore for OperationalMetricsStore {
+        fn load_route_changes(
+            &self,
+            cursor: u64,
+            _limit: u32,
+        ) -> StoreFuture<'_, StoreResult<crate::runtime_work::DurableRouteChanges>> {
+            Box::pin(async move {
+                Ok(crate::runtime_work::DurableRouteChanges {
+                    cursor,
+                    reset: false,
+                    events: Vec::new(),
+                })
+            })
+        }
+
+        fn load_route_change_revision(&self) -> StoreFuture<'_, StoreResult<u64>> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn maintain_runtime_records(&self, _limit: u32) -> StoreFuture<'_, StoreResult<u64>> {
+            Box::pin(async { Ok(0) })
+        }
 
         fn load_materialization_operational_metrics(
             &self,
@@ -1804,206 +1820,254 @@ mod tests {
                             Some(std::time::Duration::from_secs(7)),
                         ),
                     ],
-                    vec![
-                        MaterializationHeldKeysOperationalMetrics::new(
-                            MaterializationState::Ready,
-                            3,
-                        ),
-                        MaterializationHeldKeysOperationalMetrics::new(
-                            MaterializationState::Failed,
-                            1,
-                        ),
-                    ],
+                    vec![MaterializationHeldKeysOperationalMetrics::new(
+                        MaterializationState::Ready,
+                        3,
+                    )],
                 ))
             })
         }
     }
 
-    impl ControlPlaneStore for NoopStore {
-        unexpected_store_methods!(
-            publish_certificate,
-            get_certificate_metadata,
-            set_tls_binding,
-            get_tls_binding,
-            remove_certificate,
-            resolve_tls_certificate,
-            reencrypt_certificate,
-            snapshot_tls_bindings,
-            load_route_changes,
-            load_route_change_revision,
-            load_materialization_work_status,
-            record_materialization_failure,
-            enqueue_materialization,
-            maintain_runtime_records,
-            accept_wake,
-            request_instance_deletion,
-            finalize_instance_deletions,
-            list_route_bindings_for_instance,
-            load_materialization,
-            list_materialization_reconciliation_candidates,
-            load_materialization_operational_metrics,
-            claim_materialization_reconciliation,
-            begin_materialization_effect,
-            acknowledge_materialization_effect,
-            renew_materialization_reconciliation_lease,
-            release_materialization_reconciliation_lease,
-            complete_wake_reconciliation,
-            finalize_sleep_reconciliation,
-            delete_materialization_reconciliation,
-            force_delete_materialization,
-            force_release_exclusivity_key
-        );
+    /// A store whose every operation fails with an internal error, for
+    /// transport tests that need a real service behind the listener.
+    mod noop_store {
+        use super::NoopStore;
+        use crate::certificate::*;
+        use crate::store::*;
 
-        fn create_instance<'a>(
-            &'a self,
-            _request: CreateInstanceRequest,
-        ) -> StoreFuture<'a, StoreResult<CreateInstanceResult>> {
-            not_implemented()
+        use crate::{
+            http01::{
+                DeleteHttp01ChallengeRequest, Http01ChallengeKey, Http01ChallengeRecord,
+                PutHttp01ChallengeRequest,
+            },
+            ids::MaterializationId,
+            instance::{
+                CreateInstanceRequest, CreateInstanceResult, GetInstanceRequest, InstanceRecord,
+                RequestInstanceDeletion,
+            },
+            materialization::{
+                AcceptWakeRequest, BeginSleepRequest, BeginSleepResult,
+                ForceDeleteMaterializationRequest, ForceReleaseExclusivityKeyRequest,
+                ForceReleaseExclusivityKeyResult, LoadActiveMaterializationRequest,
+                LoadMaterializationRequest, LoadReadyMaterializationRequest, MaterializationRecord,
+            },
+            route::{
+                CreateRouteBindingRequest, DeleteRouteBindingRequest, GetRouteBindingRequest,
+                HostRules, ResolveHostRulesRequest, RouteBindingRecord,
+            },
+            runtime_work::MaterializationWorkStatus,
+            workload::{
+                CreateWorkloadClassVersionRequest, LoadWorkloadClassVersionRequest,
+                WorkloadClassVersion,
+            },
+        };
+
+        impl LifecycleReads for NoopStore {
+            fn get_instance(
+                &self,
+                _request: GetInstanceRequest,
+            ) -> StoreFuture<'_, StoreResult<Option<InstanceRecord>>> {
+                failing()
+            }
+            fn load_workload_class_version(
+                &self,
+                _request: LoadWorkloadClassVersionRequest,
+            ) -> StoreFuture<'_, StoreResult<Option<WorkloadClassVersion>>> {
+                failing()
+            }
+            fn load_active_materialization(
+                &self,
+                _request: LoadActiveMaterializationRequest,
+            ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>> {
+                failing()
+            }
+            fn load_materialization_work_status(
+                &self,
+                _id: MaterializationId,
+            ) -> StoreFuture<'_, StoreResult<Option<MaterializationWorkStatus>>> {
+                failing()
+            }
         }
 
-        fn get_instance<'a>(
-            &'a self,
-            _request: GetInstanceRequest,
-        ) -> StoreFuture<'a, StoreResult<Option<InstanceRecord>>> {
-            not_implemented()
+        impl WakeStore for NoopStore {
+            fn load_ready_materialization(
+                &self,
+                _request: LoadReadyMaterializationRequest,
+            ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>> {
+                failing()
+            }
+            fn accept_wake(
+                &self,
+                _request: AcceptWakeRequest,
+            ) -> StoreFuture<'_, StoreResult<InstanceRecord>> {
+                failing()
+            }
         }
 
-        fn delete_instance<'a>(
-            &'a self,
-            _request: DeleteInstanceRequest,
-        ) -> StoreFuture<'a, StoreResult<bool>> {
-            not_implemented()
+        impl SleepStore for NoopStore {
+            fn begin_sleep(
+                &self,
+                _request: BeginSleepRequest,
+            ) -> StoreFuture<'_, StoreResult<BeginSleepResult>> {
+                failing()
+            }
         }
 
-        fn create_workload_class_version<'a>(
-            &'a self,
-            _request: CreateWorkloadClassVersionRequest,
-        ) -> StoreFuture<'a, StoreResult<WorkloadClassVersion>> {
-            not_implemented()
+        impl RouteStore for NoopStore {
+            fn resolve_host_rules(
+                &self,
+                _request: ResolveHostRulesRequest,
+            ) -> StoreFuture<'_, StoreResult<HostRules>> {
+                failing()
+            }
+            fn resolve_http01_challenge(
+                &self,
+                _key: Http01ChallengeKey,
+            ) -> StoreFuture<'_, StoreResult<Option<Http01ChallengeRecord>>> {
+                failing()
+            }
         }
 
-        fn load_workload_class_version<'a>(
-            &'a self,
-            _request: LoadWorkloadClassVersionRequest,
-        ) -> StoreFuture<'a, StoreResult<Option<WorkloadClassVersion>>> {
-            not_implemented()
+        impl CertificateStore for NoopStore {
+            fn publish_certificate(
+                &self,
+                _request: PublishCertificateRequest,
+            ) -> StoreFuture<'_, StoreResult<CertificateMetadata>> {
+                failing()
+            }
+            fn get_certificate_metadata(
+                &self,
+                _id: CertificateId,
+            ) -> StoreFuture<'_, StoreResult<Option<CertificateMetadata>>> {
+                failing()
+            }
+            fn set_tls_binding(
+                &self,
+                _request: SetTlsBindingRequest,
+            ) -> StoreFuture<'_, StoreResult<TlsBinding>> {
+                failing()
+            }
+            fn get_tls_binding(
+                &self,
+                _hostname: TlsHostname,
+            ) -> StoreFuture<'_, StoreResult<TlsBinding>> {
+                failing()
+            }
+            fn remove_certificate(
+                &self,
+                _request: RemoveCertificateRequest,
+            ) -> StoreFuture<'_, StoreResult<CertificateMetadata>> {
+                failing()
+            }
+            fn resolve_tls_certificate(
+                &self,
+                _request: ResolveTlsCertificateRequest,
+            ) -> StoreFuture<'_, StoreResult<TlsCertificateResolution>> {
+                failing()
+            }
+            fn reencrypt_certificate(
+                &self,
+                _request: ReencryptCertificateRequest,
+            ) -> StoreFuture<'_, StoreResult<CertificateMetadata>> {
+                failing()
+            }
+            fn reencrypt_certificates_sealed_by(
+                &self,
+                _sealing_key_id: String,
+            ) -> StoreFuture<'_, StoreResult<SealingKeyReencryption>> {
+                failing()
+            }
         }
 
-        fn create_route_binding<'a>(
-            &'a self,
-            _request: CreateRouteBindingRequest,
-        ) -> StoreFuture<'a, StoreResult<RouteBindingRecord>> {
-            not_implemented()
+        impl TlsWatchStore for NoopStore {
+            fn snapshot_tls_bindings(
+                &self,
+                _hostnames: Vec<TlsHostname>,
+                _known_revision: Option<CertificateRevision>,
+            ) -> StoreFuture<'_, StoreResult<Option<TlsBindingSnapshot>>> {
+                failing()
+            }
         }
 
-        fn get_route_binding<'a>(
-            &'a self,
-            _request: GetRouteBindingRequest,
-        ) -> StoreFuture<'a, StoreResult<Option<RouteBindingRecord>>> {
-            not_implemented()
+        impl OperatorStore for NoopStore {
+            fn create_workload_class_version(
+                &self,
+                _request: CreateWorkloadClassVersionRequest,
+            ) -> StoreFuture<'_, StoreResult<WorkloadClassVersion>> {
+                failing()
+            }
+            fn create_instance(
+                &self,
+                _request: CreateInstanceRequest,
+            ) -> StoreFuture<'_, StoreResult<CreateInstanceResult>> {
+                failing()
+            }
+            fn request_instance_deletion(
+                &self,
+                _request: RequestInstanceDeletion,
+            ) -> StoreFuture<'_, StoreResult<bool>> {
+                failing()
+            }
+            fn create_route_binding(
+                &self,
+                _request: CreateRouteBindingRequest,
+            ) -> StoreFuture<'_, StoreResult<RouteBindingRecord>> {
+                failing()
+            }
+            fn get_route_binding(
+                &self,
+                _request: GetRouteBindingRequest,
+            ) -> StoreFuture<'_, StoreResult<Option<RouteBindingRecord>>> {
+                failing()
+            }
+            fn delete_route_binding(
+                &self,
+                _request: DeleteRouteBindingRequest,
+            ) -> StoreFuture<'_, StoreResult<bool>> {
+                failing()
+            }
+            fn load_materialization(
+                &self,
+                _request: LoadMaterializationRequest,
+            ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>> {
+                failing()
+            }
+            fn enqueue_materialization(
+                &self,
+                _id: MaterializationId,
+            ) -> StoreFuture<'_, StoreResult<bool>> {
+                failing()
+            }
+            fn force_delete_materialization(
+                &self,
+                _request: ForceDeleteMaterializationRequest,
+            ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>> {
+                failing()
+            }
+            fn force_release_exclusivity_key(
+                &self,
+                _request: ForceReleaseExclusivityKeyRequest,
+            ) -> StoreFuture<'_, StoreResult<ForceReleaseExclusivityKeyResult>> {
+                failing()
+            }
+            fn put_http01_challenge(
+                &self,
+                _request: PutHttp01ChallengeRequest,
+            ) -> StoreFuture<'_, StoreResult<Http01ChallengeRecord>> {
+                failing()
+            }
+            fn delete_http01_challenge(
+                &self,
+                _request: DeleteHttp01ChallengeRequest,
+            ) -> StoreFuture<'_, StoreResult<bool>> {
+                failing()
+            }
         }
 
-        fn delete_route_binding<'a>(
-            &'a self,
-            _request: DeleteRouteBindingRequest,
-        ) -> StoreFuture<'a, StoreResult<bool>> {
-            not_implemented()
+        fn failing<'a, T>() -> StoreFuture<'a, StoreResult<T>> {
+            Box::pin(async { Err(StoreError::internal("not implemented")) })
         }
-
-        fn resolve_route<'a>(
-            &'a self,
-            _request: ResolveRouteRequest,
-        ) -> StoreFuture<'a, StoreResult<RouteResolution>> {
-            not_implemented()
-        }
-
-        fn compare_and_swap_instance_state<'a>(
-            &'a self,
-            _request: CompareAndSwapInstanceStateRequest,
-        ) -> StoreFuture<'a, StoreResult<InstanceRecord>> {
-            not_implemented()
-        }
-
-        fn record_materialization<'a>(
-            &'a self,
-            _request: RecordMaterializationRequest,
-        ) -> StoreFuture<'a, StoreResult<MaterializationRecord>> {
-            not_implemented()
-        }
-
-        fn load_ready_materialization<'a>(
-            &'a self,
-            _request: LoadReadyMaterializationRequest,
-        ) -> StoreFuture<'a, StoreResult<Option<MaterializationRecord>>> {
-            not_implemented()
-        }
-
-        fn load_active_materialization<'a>(
-            &'a self,
-            _request: crate::LoadActiveMaterializationRequest,
-        ) -> StoreFuture<'a, StoreResult<Option<MaterializationRecord>>> {
-            not_implemented()
-        }
-
-        fn complete_wake<'a>(
-            &'a self,
-            _request: CompleteWakeRequest,
-        ) -> StoreFuture<'a, StoreResult<CompleteWakeResult>> {
-            not_implemented()
-        }
-
-        fn begin_sleep<'a>(
-            &'a self,
-            _request: crate::BeginSleepRequest,
-        ) -> StoreFuture<'a, StoreResult<crate::BeginSleepResult>> {
-            not_implemented()
-        }
-
-        fn finalize_sleep<'a>(
-            &'a self,
-            _request: crate::FinalizeSleepRequest,
-        ) -> StoreFuture<'a, StoreResult<crate::FinalizeSleepResult>> {
-            not_implemented()
-        }
-
-        fn lookup_route_dependencies<'a>(
-            &'a self,
-            _request: RouteDependencyLookup,
-        ) -> StoreFuture<'a, StoreResult<Option<RouteDependencySet>>> {
-            not_implemented()
-        }
-
-        fn put_http01_challenge<'a>(
-            &'a self,
-            _request: PutHttp01ChallengeRequest,
-        ) -> StoreFuture<'a, StoreResult<Http01ChallengeRecord>> {
-            not_implemented()
-        }
-
-        fn resolve_http01_challenge<'a>(
-            &'a self,
-            _key: Http01ChallengeKey,
-        ) -> StoreFuture<'a, StoreResult<Option<Http01ChallengeRecord>>> {
-            not_implemented()
-        }
-
-        fn delete_http01_challenge<'a>(
-            &'a self,
-            _request: DeleteHttp01ChallengeRequest,
-        ) -> StoreFuture<'a, StoreResult<bool>> {
-            not_implemented()
-        }
-
-        fn expire_http01_challenges<'a>(
-            &'a self,
-            _request: ExpireHttp01ChallengesRequest,
-        ) -> StoreFuture<'a, StoreResult<usize>> {
-            not_implemented()
-        }
-    }
-
-    fn not_implemented<'a, T>() -> StoreFuture<'a, StoreResult<T>> {
-        Box::pin(async { Err(StoreError::internal("not implemented")) })
     }
 }
 
@@ -2129,6 +2193,129 @@ mod supervision_tests {
             .unwrap_err();
         assert!(error.to_string().contains("dispatcher exited"));
         assert!(broker.cancellation.is_cancelled());
+    }
+
+    /// A proxy keeps its route cache across a stream that ends in order, so
+    /// the lifetime must end the stream and leave the connection up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_subscribe_stream_ends_in_order_at_its_lifetime_over_the_production_transport() {
+        use crate::api::pb::proxy_control_plane_client::ProxyControlPlaneClient;
+        use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
+        for _ in 0..16 {
+            let broker = RouteSubscriptionBroker::with_limits(crate::api::admission::ApiLimits {
+                subscription_lifetime: std::time::Duration::from_millis(50),
+                ..Default::default()
+            });
+            let incoming = crate::runtime_io::BoundedIncoming::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::new(tokio::sync::Semaphore::new(8)),
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let address = incoming.local_addr().unwrap();
+            let (shutdown, receiver) = watch::channel(false);
+            let service = crate::api::proxy_grpc_service_with_store_and_route_events(
+                Arc::new(tests::NoopStore),
+                KubernetesMaterializer::new(tests::NoopKubernetesClient),
+                MaterializationTarget::new("cluster-a", "apps").unwrap(),
+                broker.clone(),
+            );
+            let mut server = grpc_server(broker.clone(), None).unwrap();
+            let serving = tokio::spawn(async move {
+                let _ = server
+                    .add_service(service)
+                    .serve_with_incoming_shutdown(incoming, wait_for_shutdown(receiver))
+                    .await;
+            });
+            let mut client = ProxyControlPlaneClient::connect(format!("http://{address}"))
+                .await
+                .unwrap();
+            let (_requests, incoming) = tokio::sync::mpsc::channel(1);
+            let mut responses = client
+                .subscribe(ReceiverStream::new(incoming))
+                .await
+                .unwrap()
+                .into_inner();
+
+            let end = tokio::time::timeout(std::time::Duration::from_secs(5), responses.message())
+                .await
+                .expect("the stream ends at its lifetime");
+            assert!(matches!(end, Ok(None)), "the stream ends in order: {end:?}");
+            // The connection that carried the stream opens the next one.
+            let (_requests, incoming) = tokio::sync::mpsc::channel(1);
+            client
+                .subscribe(ReceiverStream::new(incoming))
+                .await
+                .expect("the connection outlives the stream");
+
+            let _ = shutdown.send(true);
+            broker.shutdown();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), serving).await;
+        }
+    }
+
+    /// The unary delivery deadline cancels a connection whose response is
+    /// still being written. A Subscribe stream on that connection lives until
+    /// its own lifetime instead.
+    #[tokio::test]
+    async fn a_subscribe_stream_outlives_the_unary_delivery_deadline_over_the_production_transport()
+    {
+        use crate::api::pb::proxy_control_plane_client::ProxyControlPlaneClient;
+        use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
+        let broker = RouteSubscriptionBroker::with_limits(crate::api::admission::ApiLimits {
+            unary_delivery_timeout: std::time::Duration::from_millis(100),
+            subscription_lifetime: std::time::Duration::from_secs(1),
+            ..Default::default()
+        });
+        let incoming = crate::runtime_io::BoundedIncoming::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(tokio::sync::Semaphore::new(8)),
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let address = incoming.local_addr().unwrap();
+        let (shutdown, receiver) = watch::channel(false);
+        let service = crate::api::proxy_grpc_service_with_store_and_route_events(
+            Arc::new(tests::NoopStore),
+            KubernetesMaterializer::new(tests::NoopKubernetesClient),
+            MaterializationTarget::new("cluster-a", "apps").unwrap(),
+            broker.clone(),
+        );
+        let mut server = grpc_server(broker.clone(), None).unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = server
+                .add_service(service)
+                .serve_with_incoming_shutdown(incoming, wait_for_shutdown(receiver))
+                .await;
+        });
+        let mut client = ProxyControlPlaneClient::connect(format!("http://{address}"))
+            .await
+            .unwrap();
+        let (_requests, incoming) = tokio::sync::mpsc::channel(1);
+        let mut responses = client
+            .subscribe(ReceiverStream::new(incoming))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), responses.message())
+                .await
+                .is_err(),
+            "the stream stays open past the unary delivery deadline"
+        );
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), responses.message())
+            .await
+            .expect("the stream ends at its lifetime");
+        assert!(matches!(end, Ok(None)), "the stream ends in order: {end:?}");
+
+        let _ = shutdown.send(true);
+        broker.shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), serving).await;
     }
 
     #[cfg(unix)]

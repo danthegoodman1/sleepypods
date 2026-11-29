@@ -1,6 +1,5 @@
-#[macro_use]
-#[path = "support/unexpected_store.rs"]
-mod unexpected_store;
+#[path = "support/postgres_relay.rs"]
+mod postgres_relay;
 #[path = "support/mod.rs"]
 mod transport_support;
 use std::{
@@ -14,28 +13,187 @@ use control_plane::materialization::{
 };
 use control_plane::{
     render_manifests, BackendEndpoint, BackendGeneration, BeginSleepRequest,
-    ClaimMaterializationReconciliationRequest, CompareAndSwapInstanceStateRequest,
-    CompleteWakeReconciliationRequest, CompleteWakeRequest, ContainerPortTemplate,
-    ContainerTemplate, ControlPlaneStore, CreateInstanceRequest, CreateRouteBindingRequest,
-    CreateWorkloadClassVersionRequest, DeleteInstanceRequest,
+    ClaimNextMaterializationRequest, CompleteWakeReconciliationRequest, CompleteWakeRequest,
+    ContainerPortTemplate, ContainerTemplate, ControlPlaneStore, CreateInstanceRequest,
+    CreateRouteBindingRequest, CreateWorkloadClassVersionRequest,
     DeleteMaterializationReconciliationRequest, DeleteRouteBindingRequest, EnvVarTemplate,
-    ExpireHttp01ChallengesRequest, FinalizeSleepReconciliationRequest, FinalizeSleepRequest,
-    ForceReleaseExclusivityKeyRequest, Generation, GetInstanceRequest, GetRouteBindingRequest,
-    Http01ChallengeKey, IdempotencyKey, IdleTimeoutOverridePolicy, InstanceId, InstanceState,
-    ListMaterializationReconciliationCandidatesRequest, ManifestTemplate, MaterializationState,
-    MaterializationTarget, PathPrefix, PostgresStore, PostgresStoreConfig, ProtocolRoute,
+    FinalizeSleepReconciliationRequest, FinalizeSleepRequest, ForceReleaseExclusivityKeyRequest,
+    Generation, GetInstanceRequest, GetRouteBindingRequest, Http01ChallengeKey,
+    IdleTimeoutOverridePolicy, InstanceId, InstanceRoute, InstanceState, ManifestTemplate,
+    MaterializationState, MaterializationTarget, PathPrefix, PostgresStore, PostgresStoreConfig,
     PutHttp01ChallengeRequest, RecordMaterializationRequest,
     ReleaseMaterializationReconciliationLeaseRequest, RenderManifestRequest,
     RenderedExclusivityKey, RenderedObjectRef, RenewMaterializationReconciliationLeaseRequest,
-    ResolveRouteRequest, RouteBindingId, RouteBindingSpec, RouteDependencyLookup, RouteHost,
-    RouteIdentity, RouteResolution, ServicePortTemplate, ServiceTemplate, SidecarTemplate,
-    StateTransitionReason, StoreError, TemplateText, TemplateTextPart, WorkloadClassId,
-    WorkloadClassVersion, WorkloadClassVersionRef, WorkloadExclusivityKeyTemplate, WorkloadKind,
-    WorkloadSleepPolicy, WorkloadTemplate, WorkloadValueFieldRule, WorkloadValueSchema,
+    ResolveHostRulesRequest, RouteBindingId, RouteEntry, RouteHost, RouteIdentity,
+    ServicePortTemplate, ServiceTemplate, SidecarTemplate, StoreError, TemplateText,
+    TemplateTextPart, WorkloadClassId, WorkloadClassVersion, WorkloadClassVersionRef,
+    WorkloadExclusivityKeyTemplate, WorkloadKind, WorkloadSleepPolicy, WorkloadTemplate,
+    WorkloadValueFieldRule, WorkloadValueSchema,
+};
+use control_plane::{
+    CertificateStore, LifecycleReads, OperatorStore, ReconcilerStore, RouteStore, RuntimeStore,
+    SleepStore, TlsWatchStore, WakeStore,
 };
 use tokio_postgres::NoTls;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
+
+/// Claims the next due row of `state` in `target`. A scenario keeps at most
+/// one such row per target, so this claims that row or nothing.
+async fn claim_next(
+    store: &(impl ControlPlaneStore + ?Sized),
+    state: MaterializationState,
+    target: &MaterializationTarget,
+    owner: &str,
+    lease_ttl: Duration,
+) -> Result<Option<control_plane::MaterializationRecord>, StoreError> {
+    store
+        .claim_next_materialization_reconciliation(ClaimNextMaterializationRequest::new(
+            state,
+            target.clone(),
+            owner,
+            lease_ttl,
+        ))
+        .await
+}
+
+/// A wake of the Cold or Failed `instance` into `target`, whose projection
+/// holds `refs` and `keys`.
+fn accept_request(
+    instance: &control_plane::InstanceRecord,
+    target: &MaterializationTarget,
+    refs: Vec<RenderedObjectRef>,
+    keys: Vec<RenderedExclusivityKey>,
+) -> control_plane::materialization::AcceptWakeRequest {
+    let mut pending = RecordMaterializationRequest::new(
+        instance.id.clone(),
+        instance.generation.next(),
+        target.clone(),
+        MaterializationState::Pending,
+        BackendGeneration::new(1),
+    );
+    pending.rendered_objects = refs;
+    pending.exclusivity_keys = keys;
+    control_plane::materialization::AcceptWakeRequest {
+        expected_generation: instance.generation,
+        pending,
+    }
+}
+
+/// Accepts a wake of the Cold or Failed `instance` into `target`. The
+/// instance becomes Waking with a Pending row that holds `refs` and `keys`.
+async fn accept_projection(
+    store: &(impl ControlPlaneStore + ?Sized),
+    instance: &control_plane::InstanceRecord,
+    target: &MaterializationTarget,
+    refs: Vec<RenderedObjectRef>,
+    keys: Vec<RenderedExclusivityKey>,
+) -> Result<control_plane::MaterializationRecord, StoreError> {
+    store
+        .accept_wake(accept_request(instance, target, refs, keys))
+        .await?;
+    Ok(store
+        .load_active_materialization(LoadActiveMaterializationRequest::new(
+            instance.id.clone(),
+            target.clone(),
+        ))
+        .await?
+        .expect("an accepted wake has a Pending row"))
+}
+
+/// Claims `row` for `owner`. A claim takes its target's longest-waiting due
+/// row, so rows ahead of `row` are claimed and released, which moves them
+/// behind it.
+async fn claim_row(
+    store: &(impl ControlPlaneStore + ?Sized),
+    row: &control_plane::MaterializationRecord,
+    owner: &str,
+) -> Result<control_plane::MaterializationRecord, StoreError> {
+    for _ in 0..64 {
+        let claimed = claim_next(
+            store,
+            row.state,
+            &row.target,
+            owner,
+            Duration::from_secs(60),
+        )
+        .await?
+        .ok_or_else(|| StoreError::internal("the row is not due"))?;
+        if claimed.id == row.id {
+            return Ok(claimed);
+        }
+        store
+            .release_materialization_reconciliation_lease(
+                ReleaseMaterializationReconciliationLeaseRequest::new(
+                    claimed.id.clone(),
+                    owner,
+                    claimed.reconciliation_lease.as_ref().unwrap().attempt,
+                    claimed.instance_generation,
+                ),
+            )
+            .await?;
+    }
+    Err(StoreError::internal("the row never came due"))
+}
+
+/// Completes the wake of `pending` at `backend` as a driver does: it claims
+/// the row and completes it under that lease.
+async fn complete_wake_of(
+    store: &(impl ControlPlaneStore + ?Sized),
+    pending: &control_plane::MaterializationRecord,
+    backend: &str,
+) -> Result<control_plane::CompleteWakeResult, StoreError> {
+    let claimed = claim_row(store, pending, "driver").await?;
+    store
+        .complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(
+            claimed.id.clone(),
+            "driver",
+            claimed.reconciliation_lease.as_ref().unwrap().attempt,
+            complete_for_reconciled_pending(&claimed, backend),
+        ))
+        .await
+}
+
+/// Finishes the drain of `draining`, whose projection is `deleting`, as a
+/// driver does: it claims the row and finalizes the sleep under that lease.
+async fn finish_sleep_of(
+    store: &(impl ControlPlaneStore + ?Sized),
+    deleting: &control_plane::MaterializationRecord,
+    draining: &control_plane::InstanceRecord,
+) -> Result<control_plane::FinalizeSleepResult, StoreError> {
+    let claimed = claim_row(store, deleting, "driver").await?;
+    store
+        .finalize_sleep_reconciliation(FinalizeSleepReconciliationRequest::new(
+            claimed.id.clone(),
+            "driver",
+            claimed.reconciliation_lease.as_ref().unwrap().attempt,
+            FinalizeSleepRequest::new(
+                draining.id.clone(),
+                draining.generation,
+                claimed.target.clone(),
+            ),
+        ))
+        .await
+}
+
+/// Wakes the Cold instance `instance_id` into `target` and completes the wake,
+/// with `refs` and `keys` in its projection.
+async fn wake_to_running(
+    store: &(impl ControlPlaneStore + ?Sized),
+    instance_id: InstanceId,
+    target: &MaterializationTarget,
+    refs: Vec<RenderedObjectRef>,
+    keys: Vec<RenderedExclusivityKey>,
+) -> Result<control_plane::CompleteWakeResult, StoreError> {
+    let instance = store
+        .get_instance(GetInstanceRequest::new(instance_id))
+        .await?
+        .ok_or(StoreError::NotFound {
+            resource: "instance",
+        })?;
+    let pending = accept_projection(store, &instance, target, refs, keys).await?;
+    complete_wake_of(store, &pending, "http://10.0.0.1:8080").await
+}
 
 #[tokio::test]
 async fn postgres_provider_reports_invalid_connection_url() {
@@ -112,7 +270,7 @@ async fn run_conformance(
     assert_eq!(duplicate, class);
 
     let mut changed_class = class.clone();
-    changed_class.template_generation = Generation::new(2);
+    changed_class.value_schema.allow_extra = !changed_class.value_schema.allow_extra;
     let conflict = store
         .create_workload_class_version(CreateWorkloadClassVersionRequest::new(changed_class))
         .await
@@ -176,7 +334,6 @@ async fn run_conformance(
 
     let missing_required = store
         .create_instance(CreateInstanceRequest::new(
-            IdempotencyKey::new("idem-missing-required").expect("valid idempotency key"),
             InstanceId::new("instance-missing-required").expect("valid instance ID"),
             class.reference.clone(),
         ))
@@ -189,16 +346,11 @@ async fn run_conformance(
 
     let unknown_value = store
         .create_instance(
-            create_instance_request(
-                "idem-unknown-value",
-                "instance-unknown-value",
-                class.reference.clone(),
-                vec![],
-            )
-            .with_values(BTreeMap::from([
-                ("extra".to_owned(), "value".to_owned()),
-                ("tenant".to_owned(), "instance-unknown-value".to_owned()),
-            ])),
+            create_instance_request("instance-unknown-value", class.reference.clone(), vec![])
+                .with_values(BTreeMap::from([
+                    ("extra".to_owned(), "value".to_owned()),
+                    ("tenant".to_owned(), "instance-unknown-value".to_owned()),
+                ])),
         )
         .await
         .expect_err("unknown instance values are rejected when schema disallows them");
@@ -213,7 +365,6 @@ async fn run_conformance(
     let out_of_bounds_override = store
         .create_instance(
             create_instance_request(
-                "idem-override-out-of-bounds",
                 "instance-override-out-of-bounds",
                 override_class.reference.clone(),
                 vec![],
@@ -236,7 +387,6 @@ async fn run_conformance(
     let valid_override = store
         .create_instance(
             create_instance_request(
-                "idem-override-valid",
                 "instance-override-valid",
                 override_class.reference.clone(),
                 vec![],
@@ -254,12 +404,11 @@ async fn run_conformance(
     assert_eq!(resolved_override.idle_timeout_ms, 120_000);
 
     let create = create_instance_request(
-        "idem-create-a",
         "instance-a",
         class.reference.clone(),
         vec![
-            http_route("app.example.com", Some("/api")),
-            sni_route("db.example.com"),
+            http_identity("app.example.com", Some("/api")),
+            sni_identity("db.example.com"),
         ],
     );
     let created = store.create_instance(create.clone()).await?;
@@ -274,7 +423,6 @@ async fn run_conformance(
         ])
     );
     assert_eq!(created.route_bindings.len(), 2);
-    assert!(!created.idempotency_replayed);
     let loaded_created = store
         .get_instance(GetInstanceRequest::new(
             InstanceId::new("instance-a").expect("valid instance ID"),
@@ -290,7 +438,6 @@ async fn run_conformance(
             .resolve(&created.instance.values)
             .map_err(|error| StoreError::internal(error.to_string()))?,
         namespace: "apps",
-        template_generation: Some(loaded.template_generation),
     })
     .map_err(|error| StoreError::internal(error.to_string()))?;
     let rendered_names = rendered
@@ -301,62 +448,91 @@ async fn run_conformance(
     assert!(
         rendered_names
             .iter()
-            .any(|(kind, name)| *kind == "Deployment" && name == "app-instance-a-69856ec0"),
+            .any(|(kind, name)| *kind == "Deployment" && name == "app-instance-a-69856ec0faae6daf"),
         "loaded workload class template should render durable instance Deployment, got {rendered_names:?}"
     );
     assert!(
         rendered_names
             .iter()
-            .any(|(kind, name)| *kind == "Service" && name == "svc-instance-a-69856ec0"),
+            .any(|(kind, name)| *kind == "Service" && name == "svc-instance-a-69856ec0faae6daf"),
         "loaded workload class template should render durable instance Service, got {rendered_names:?}"
     );
 
-    let replayed = store.create_instance(create.clone()).await?;
-    assert!(replayed.idempotency_replayed);
-    assert_eq!(replayed.instance, created.instance);
-    assert_eq!(replayed.route_bindings, created.route_bindings);
-
-    let explicit_default_replay = create.clone().with_values(BTreeMap::from([
+    // A repeat that describes the stored instance returns it, whether the
+    // request omits a defaulted value or names it.
+    assert_eq!(store.create_instance(create.clone()).await?, created);
+    let explicit_default = create.clone().with_values(BTreeMap::from([
         ("image".to_owned(), "example/app:1".to_owned()),
         ("tenant".to_owned(), "instance-a".to_owned()),
     ]));
-    let replayed_with_explicit_default = store.create_instance(explicit_default_replay).await?;
-    assert!(replayed_with_explicit_default.idempotency_replayed);
-    assert_eq!(replayed_with_explicit_default.instance, created.instance);
-    assert_eq!(
-        replayed_with_explicit_default.route_bindings,
-        created.route_bindings
-    );
+    assert_eq!(store.create_instance(explicit_default).await?, created);
 
-    let changed_values_conflict = store
-        .create_instance(create.clone().with_values(BTreeMap::from([(
+    // Any other request for the ID is refused and changes nothing.
+    let different_requests = [
+        create.clone().with_values(BTreeMap::from([(
             "tenant".to_owned(),
             "different-tenant".to_owned(),
-        )])))
-        .await
-        .expect_err("same idempotency key with different canonical values conflicts");
-    assert!(matches!(
-        changed_values_conflict,
-        StoreError::IdempotencyConflict
-    ));
-
-    let conflict = store
-        .create_instance(create_instance_request(
-            "idem-create-a",
-            "instance-conflict",
+        )])),
+        create_instance_request("instance-a", class_v2.reference.clone(), vec![])
+            .with_route_bindings(create.route_bindings.clone()),
+        create_instance_request("instance-a", class.reference.clone(), vec![]),
+        create_instance_request(
+            "instance-a",
             class.reference.clone(),
-            vec![http_route("conflict.example.com", None)],
-        ))
-        .await
-        .expect_err("same idempotency key with a different payload conflicts");
-    assert!(matches!(conflict, StoreError::IdempotencyConflict));
+            vec![http_identity("app.example.com", Some("/api"))],
+        ),
+        create_instance_request(
+            "instance-a",
+            class.reference.clone(),
+            vec![
+                http_identity("app.example.com", Some("/api")),
+                sni_identity("db.example.com"),
+                http_identity("extra.example.com", None),
+            ],
+        ),
+        create_instance_request(
+            "instance-a",
+            class.reference.clone(),
+            vec![
+                http_identity("other.example.com", Some("/api")),
+                sni_identity("db.example.com"),
+            ],
+        ),
+    ];
+    for different in different_requests {
+        let refused = store
+            .create_instance(different.clone())
+            .await
+            .expect_err("a different request for an existing instance ID is refused");
+        assert!(
+            matches!(
+                refused,
+                StoreError::AlreadyExists {
+                    resource: "instance"
+                }
+            ),
+            "{different:?} returned {refused:?}"
+        );
+    }
+    assert_eq!(store.create_instance(create.clone()).await?, created);
+    for host in ["extra.example.com", "other.example.com"] {
+        assert_eq!(
+            resolve_route(
+                store,
+                http_identity(host, Some("/api")),
+                MaterializationTarget::new("cluster-a", "default").unwrap(),
+            )
+            .await?,
+            None,
+            "a refused create binds none of its routes"
+        );
+    }
 
     let duplicate_route = store
         .create_instance(create_instance_request(
-            "idem-rollback",
             "instance-rollback",
             class.reference.clone(),
-            vec![http_route("app.example.com", Some("/api"))],
+            vec![http_identity("app.example.com", Some("/api"))],
         ))
         .await
         .expect_err("duplicate route identity is rejected");
@@ -369,10 +545,9 @@ async fn run_conformance(
 
     let recovered_after_rollback = store
         .create_instance(create_instance_request(
-            "idem-rollback",
             "instance-rollback",
             class.reference.clone(),
-            vec![http_route("rollback.example.com", None)],
+            vec![http_identity("rollback.example.com", None)],
         ))
         .await?;
     assert_eq!(
@@ -389,124 +564,119 @@ async fn run_conformance(
     exercise_materialization_reconciliation_leases(store, config, class.reference.clone()).await?;
     exercise_lease_clock_ownership(store, config, class.reference.clone()).await?;
 
+    // Finalizing removes a Deleting instance whose cleanup has finished, and
+    // nothing else.
     let delete_target = store
         .create_instance(create_instance_request(
-            "idem-delete",
             "instance-delete",
             class.reference.clone(),
             vec![],
         ))
         .await?;
     assert_eq!(delete_target.instance.generation, Generation::new(0));
-    let direct_delete = store
-        .delete_instance(DeleteInstanceRequest::new(
-            delete_target.instance.id.clone(),
-        ))
-        .await
-        .expect_err("hard delete requires deleting state");
-    assert!(matches!(direct_delete, StoreError::InvalidArgument { .. }));
-    let deleting_target = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            delete_target.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Deleting,
-            StateTransitionReason::DeleteRequested,
-        ))
-        .await?;
-    assert_eq!(deleting_target.state, InstanceState::Deleting);
-    assert_eq!(deleting_target.generation, Generation::new(1));
+    store.finalize_instance_deletions(1024).await?;
+    assert!(store
+        .get_instance(GetInstanceRequest::new(delete_target.instance.id.clone()))
+        .await?
+        .is_some());
     assert!(
         store
-            .delete_instance(DeleteInstanceRequest::new(
-                delete_target.instance.id.clone()
-            ))
+            .request_instance_deletion(control_plane::instance::RequestInstanceDeletion {
+                instance_id: delete_target.instance.id.clone(),
+                expected_generation: Generation::new(0),
+            })
             .await?
     );
+    store.finalize_instance_deletions(1024).await?;
     assert!(store
         .get_instance(GetInstanceRequest::new(delete_target.instance.id.clone()))
         .await?
         .is_none());
-    assert!(
-        !store
-            .delete_instance(DeleteInstanceRequest::new(delete_target.instance.id))
-            .await?
-    );
 
     let delete_wake_race = store
         .create_instance(create_instance_request(
-            "idem-delete-wake-race",
             "instance-delete-wake-race",
             class.reference.clone(),
             vec![],
         ))
         .await?;
-    let deleting = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            delete_wake_race.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Deleting,
-            StateTransitionReason::DeleteRequested,
-        ))
+    store
+        .request_instance_deletion(control_plane::instance::RequestInstanceDeletion {
+            instance_id: delete_wake_race.instance.id.clone(),
+            expected_generation: Generation::new(0),
+        })
         .await?;
+    let deleting = store
+        .get_instance(GetInstanceRequest::new(
+            delete_wake_race.instance.id.clone(),
+        ))
+        .await?
+        .expect("a deleting instance remains until its deletion finishes");
+    assert_eq!(deleting.state, InstanceState::Deleting);
     assert_eq!(deleting.generation, Generation::new(1));
     let wake_after_delete = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            delete_wake_race.instance.id,
-            Generation::new(1),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
+        .accept_wake(accept_request(
+            &deleting,
+            &MaterializationTarget::new("cluster-a", "default").unwrap(),
+            vec![],
+            vec![],
         ))
         .await
-        .expect_err("wake after delete CAS is rejected");
+        .expect_err("a wake after a delete is rejected");
     assert!(matches!(
         wake_after_delete,
         StoreError::InvalidArgument { .. }
     ));
 
-    let initial_resolution = store
-        .resolve_route(ResolveRouteRequest::new(
-            RouteIdentity::Http {
-                host: RouteHost::exact("APP.example.com").expect("valid host"),
-                path: Some(PathPrefix::new("/api/v1").expect("valid prefix")),
-            },
-            MaterializationTarget::new("cluster-a", "default").unwrap(),
-        ))
-        .await?;
+    let initial_resolution = resolve_route(
+        store,
+        RouteIdentity::Http {
+            host: RouteHost::exact("APP.example.com").expect("valid host"),
+            path: Some(PathPrefix::new("/api/v1").expect("valid prefix")),
+        },
+        MaterializationTarget::new("cluster-a", "default").unwrap(),
+    )
+    .await?;
     let route_entry = match initial_resolution {
-        RouteResolution::Resolved { entry, .. } => entry,
-        RouteResolution::Miss { .. } => panic!("route should resolve"),
+        Some(entry) => entry,
+        None => panic!("route should resolve"),
     };
     assert_eq!(route_entry.instance_id.as_str(), "instance-a");
     assert_eq!(route_entry.backend, None);
 
-    let miss = store
-        .resolve_route(ResolveRouteRequest::new(
-            RouteIdentity::Http {
-                host: RouteHost::exact("missing.example.com").expect("valid host"),
-                path: None,
-            },
-            MaterializationTarget::new("cluster-a", "default").unwrap(),
-        ))
-        .await?;
-    assert!(matches!(miss, RouteResolution::Miss { .. }));
+    let miss = resolve_route(
+        store,
+        RouteIdentity::Http {
+            host: RouteHost::exact("missing.example.com").expect("valid host"),
+            path: None,
+        },
+        MaterializationTarget::new("cluster-a", "default").unwrap(),
+    )
+    .await?;
+    assert_eq!(miss, None);
 
-    let waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            InstanceId::new("instance-a").expect("valid instance ID"),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
+    let target = MaterializationTarget::new("cluster-a", "default").expect("valid target");
+    let mut wake = accept_request(
+        &created.instance,
+        &target,
+        vec![RenderedObjectRef {
+            api_version: "apps/v1".to_owned(),
+            kind: "Deployment".to_owned(),
+            namespace: "default".to_owned(),
+            name: "instance-a".to_owned(),
+        }],
+        vec![],
+    );
+    wake.pending.backend_generation = BackendGeneration::new(2);
+    let waking = store.accept_wake(wake).await?;
     assert_eq!(waking.generation, Generation::new(1));
     assert_eq!(waking.state, InstanceState::Waking);
 
     let stale = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            InstanceId::new("instance-a").expect("valid instance ID"),
+        .begin_sleep(BeginSleepRequest::new(
+            waking.id.clone(),
             Generation::new(0),
-            InstanceState::Failed,
-            StateTransitionReason::FailureReported("stale writer".to_owned()),
+            target.clone(),
         ))
         .await
         .expect_err("stale generation is rejected");
@@ -518,43 +688,27 @@ async fn run_conformance(
         other => panic!("expected generation conflict, got {other}"),
     }
 
-    let target = MaterializationTarget::new("cluster-a", "default").expect("valid target");
-    let pending = RecordMaterializationRequest::new(
-        InstanceId::new("instance-a").expect("valid instance ID"),
-        Generation::new(1),
-        target.clone(),
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    let pending_record = store.record_materialization(pending).await?;
+    let pending_record = store
+        .load_active_materialization(LoadActiveMaterializationRequest::new(
+            waking.id.clone(),
+            target.clone(),
+        ))
+        .await?
+        .expect("the accepted wake has a Pending row");
     assert_eq!(pending_record.state, MaterializationState::Pending);
-
-    let running = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            InstanceId::new("instance-a").expect("valid instance ID"),
-            Generation::new(1),
-            InstanceState::Running,
-            StateTransitionReason::MaterializationReady,
+    let claimed = claim_row(store, &pending_record, "driver").await?;
+    let completed = store
+        .complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(
+            claimed.id.clone(),
+            "driver",
+            claimed.reconciliation_lease.as_ref().unwrap().attempt,
+            complete_for_reconciled_pending(&claimed, "http://10.0.0.10:8080"),
         ))
         .await?;
+    let running = completed.instance;
     assert_eq!(running.generation, Generation::new(2));
     assert_eq!(running.state, InstanceState::Running);
-
-    let mut ready = RecordMaterializationRequest::new(
-        InstanceId::new("instance-a").expect("valid instance ID"),
-        Generation::new(2),
-        target.clone(),
-        MaterializationState::Ready,
-        BackendGeneration::new(2),
-    );
-    ready.backend = Some(BackendEndpoint::new("http://10.0.0.10:8080").expect("valid backend"));
-    ready.rendered_objects = vec![RenderedObjectRef {
-        api_version: "apps/v1".to_owned(),
-        kind: "Deployment".to_owned(),
-        namespace: "default".to_owned(),
-        name: "instance-a".to_owned(),
-    }];
-    let ready_record = store.record_materialization(ready).await?;
+    let ready_record = completed.materialization;
     assert_eq!(ready_record.state, MaterializationState::Ready);
     assert_eq!(ready_record.backend_generation, BackendGeneration::new(2));
     assert_eq!(
@@ -562,93 +716,71 @@ async fn run_conformance(
         Some("http://10.0.0.10:8080")
     );
 
-    let dependencies = store
-        .lookup_route_dependencies(RouteDependencyLookup::new(
-            route_entry.route_binding_id.clone(),
-        ))
-        .await?
-        .expect("route dependencies load");
-    assert_eq!(dependencies.instance_id.as_str(), "instance-a");
-    assert_eq!(
-        dependencies.materialization_generation,
-        Some(BackendGeneration::new(2))
-    );
-
-    let resolved_with_backend = store
-        .resolve_route(ResolveRouteRequest::new(
-            RouteIdentity::Http {
-                host: RouteHost::exact("app.example.com").expect("valid host"),
-                path: Some(PathPrefix::new("/api/v1").expect("valid prefix")),
-            },
-            MaterializationTarget::new("cluster-a", "default").unwrap(),
-        ))
-        .await?;
+    let resolved_with_backend = resolve_route(
+        store,
+        RouteIdentity::Http {
+            host: RouteHost::exact("app.example.com").expect("valid host"),
+            path: Some(PathPrefix::new("/api/v1").expect("valid prefix")),
+        },
+        MaterializationTarget::new("cluster-a", "default").unwrap(),
+    )
+    .await?;
     match resolved_with_backend {
-        RouteResolution::Resolved { entry, .. } => {
+        Some(entry) => {
             assert_eq!(
                 entry.backend.as_ref().map(BackendEndpoint::uri),
                 Some("http://10.0.0.10:8080")
             );
             assert_eq!(entry.backend_generation, Some(BackendGeneration::new(2)));
         }
-        RouteResolution::Miss { .. } => panic!("route should resolve after materialization"),
+        None => panic!("route should resolve after materialization"),
     }
 
-    let mut rewind = RecordMaterializationRequest::new(
-        InstanceId::new("instance-a").expect("valid instance ID"),
-        Generation::new(2),
-        target.clone(),
-        MaterializationState::Ready,
-        BackendGeneration::new(1),
-    );
-    rewind.backend = Some(BackendEndpoint::new("http://10.0.0.9:8080").expect("valid backend"));
-    let rewind_error = store
-        .record_materialization(rewind)
-        .await
-        .expect_err("lower backend generations must be rejected");
-    match rewind_error {
-        StoreError::InvalidArgument { message } => {
-            assert!(message.contains("backend generation rewind"));
-        }
-        other => panic!("expected backend rewind invalid argument, got {other}"),
-    }
-
-    let resolved_after_rewind_rejection = store
-        .resolve_route(ResolveRouteRequest::new(
-            RouteIdentity::Http {
-                host: RouteHost::exact("app.example.com").expect("valid host"),
-                path: Some(PathPrefix::new("/api/v1").expect("valid prefix")),
-            },
-            MaterializationTarget::new("cluster-a", "default").unwrap(),
+    // A second completion under the consumed lease changes nothing.
+    let repeated = store
+        .complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(
+            claimed.id.clone(),
+            "driver",
+            claimed.reconciliation_lease.as_ref().unwrap().attempt,
+            complete_for_reconciled_pending(&claimed, "http://10.0.0.9:8080"),
         ))
-        .await?;
-    match resolved_after_rewind_rejection {
-        RouteResolution::Resolved { entry, .. } => {
+        .await;
+    assert!(repeated.is_err(), "a consumed lease completes nothing");
+
+    let resolved_after_repeat = resolve_route(
+        store,
+        RouteIdentity::Http {
+            host: RouteHost::exact("app.example.com").expect("valid host"),
+            path: Some(PathPrefix::new("/api/v1").expect("valid prefix")),
+        },
+        MaterializationTarget::new("cluster-a", "default").unwrap(),
+    )
+    .await?;
+    match resolved_after_repeat {
+        Some(entry) => {
             assert_eq!(
                 entry.backend.as_ref().map(BackendEndpoint::uri),
                 Some("http://10.0.0.10:8080")
             );
             assert_eq!(entry.backend_generation, Some(BackendGeneration::new(2)));
         }
-        RouteResolution::Miss { .. } => panic!("route should still resolve"),
+        None => panic!("route should still resolve"),
     }
 
     let draining = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            InstanceId::new("instance-a").expect("valid instance ID"),
+        .begin_sleep(BeginSleepRequest::new(
+            running.id.clone(),
             Generation::new(2),
-            InstanceState::Draining,
-            StateTransitionReason::SleepRequested,
+            target.clone(),
         ))
         .await?;
-    assert_eq!(draining.generation, Generation::new(3));
+    assert_eq!(draining.instance.generation, Generation::new(3));
 
     let stale_sidecar_report = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            InstanceId::new("instance-a").expect("valid instance ID"),
+        .begin_sleep(BeginSleepRequest::new(
+            running.id.clone(),
             Generation::new(2),
-            InstanceState::Draining,
-            StateTransitionReason::IdleReported,
+            target.clone(),
         ))
         .await
         .expect_err("stale sidecar idle reports are rejected");
@@ -660,55 +792,51 @@ async fn run_conformance(
         other => panic!("expected stale sidecar generation conflict, got {other}"),
     }
 
-    let resolved_after_generation_advance = store
-        .resolve_route(ResolveRouteRequest::new(
-            RouteIdentity::Http {
-                host: RouteHost::exact("app.example.com").expect("valid host"),
-                path: Some(PathPrefix::new("/api/v1").expect("valid prefix")),
-            },
-            MaterializationTarget::new("cluster-a", "default").unwrap(),
-        ))
-        .await?;
+    let resolved_after_generation_advance = resolve_route(
+        store,
+        RouteIdentity::Http {
+            host: RouteHost::exact("app.example.com").expect("valid host"),
+            path: Some(PathPrefix::new("/api/v1").expect("valid prefix")),
+        },
+        MaterializationTarget::new("cluster-a", "default").unwrap(),
+    )
+    .await?;
     match resolved_after_generation_advance {
-        RouteResolution::Resolved { entry, .. } => {
+        Some(entry) => {
             assert_eq!(entry.instance_generation, Generation::new(3));
             assert_eq!(entry.backend, None);
             assert_eq!(entry.backend_generation, None);
         }
-        RouteResolution::Miss { .. } => panic!("route binding should still resolve"),
+        None => panic!("route binding should still resolve"),
     }
 
-    let dependencies_after_generation_advance = store
-        .lookup_route_dependencies(RouteDependencyLookup::new(
-            route_entry.route_binding_id.clone(),
+    // A completion from the earlier incarnation cannot land on the drain.
+    let stale_completion = store
+        .complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(
+            claimed.id.clone(),
+            "driver",
+            claimed.reconciliation_lease.as_ref().unwrap().attempt,
+            complete_for_reconciled_pending(&claimed, "http://10.0.0.11:8080"),
         ))
-        .await?
-        .expect("route dependencies still load");
-    assert_eq!(
-        dependencies_after_generation_advance.materialization_generation,
-        None
+        .await;
+    assert!(
+        stale_completion.is_err(),
+        "a stale incarnation's completion is rejected"
     );
 
-    let mut stale_materialization = RecordMaterializationRequest::new(
-        InstanceId::new("instance-a").expect("valid instance ID"),
-        Generation::new(2),
-        target,
-        MaterializationState::Ready,
-        BackendGeneration::new(3),
+    // The next wake's backend generation lands above every earlier one, even
+    // when the request names a lower floor.
+    let deleting = draining
+        .materialization
+        .expect("the drain marks the projection deleting");
+    let cold = finish_sleep_of(store, &deleting, &draining.instance).await?;
+    assert_eq!(cold.instance.state, InstanceState::Cold);
+    let rewoken = accept_projection(store, &cold.instance, &target, vec![], vec![]).await?;
+    assert!(
+        rewoken.backend_generation > BackendGeneration::new(2),
+        "backend generation rewound to {:?}",
+        rewoken.backend_generation
     );
-    stale_materialization.backend =
-        Some(BackendEndpoint::new("http://10.0.0.11:8080").expect("valid backend"));
-    let stale_materialization_error = store
-        .record_materialization(stale_materialization)
-        .await
-        .expect_err("stale instance generation materialization is rejected");
-    match stale_materialization_error {
-        StoreError::GenerationConflict { expected, actual } => {
-            assert_eq!(expected, Generation::new(2));
-            assert_eq!(actual, Generation::new(3));
-        }
-        other => panic!("expected stale materialization generation conflict, got {other}"),
-    }
 
     exercise_http01(store).await?;
 
@@ -719,10 +847,10 @@ async fn exercise_http01(store: &PostgresStore) -> Result<(), StoreError> {
     let now = SystemTime::now();
     let active_key =
         Http01ChallengeKey::new("Acme.Example.COM.", "token-a").expect("valid challenge key");
-    let active_put = PutHttp01ChallengeRequest::with_ttl(
+    let active_put = PutHttp01ChallengeRequest::new(
         active_key.clone(),
         "key-auth-a",
-        Duration::from_secs(60),
+        now + Duration::from_secs(60),
         now,
     )
     .expect("valid challenge");
@@ -742,10 +870,10 @@ async fn exercise_http01(store: &PostgresStore) -> Result<(), StoreError> {
         Http01ChallengeKey::new("acme.example.com", "wrong-token").expect("valid challenge key");
     assert!(store.resolve_http01_challenge(wrong_token).await?.is_none());
 
-    let repeated_put = PutHttp01ChallengeRequest::with_ttl(
+    let repeated_put = PutHttp01ChallengeRequest::new(
         active_key.clone(),
         "key-auth-a",
-        Duration::from_secs(60),
+        now + Duration::from_secs(60),
         now,
     )
     .expect("valid repeated challenge");
@@ -757,10 +885,10 @@ async fn exercise_http01(store: &PostgresStore) -> Result<(), StoreError> {
         .expect("repeated challenge resolves");
     assert_eq!(repeated_resolved.key_authorization(), "key-auth-a");
 
-    let overwrite_put = PutHttp01ChallengeRequest::with_ttl(
+    let overwrite_put = PutHttp01ChallengeRequest::new(
         active_key.clone(),
         "key-auth-overwritten",
-        Duration::from_secs(120),
+        now + Duration::from_secs(120),
         now,
     )
     .expect("valid overwrite challenge");
@@ -801,13 +929,16 @@ async fn exercise_http01(store: &PostgresStore) -> Result<(), StoreError> {
         .await?
         .is_none());
 
-    let expired = store
-        .expire_http01_challenges(
-            ExpireHttp01ChallengesRequest::new(SystemTime::now()).with_limit(1),
-        )
-        .await?;
-    assert_eq!(expired, 1);
-    assert!(store.resolve_http01_challenge(expired_key).await?.is_none());
+    // Runtime maintenance collects the expired row; an explicit delete then
+    // finds nothing left.
+    store.maintain_runtime_records(1024).await?;
+    assert!(
+        !store
+            .delete_http01_challenge(control_plane::DeleteHttp01ChallengeRequest::new(
+                expired_key
+            ))
+            .await?
+    );
 
     Ok(())
 }
@@ -816,52 +947,32 @@ async fn exercise_instance_lifecycle(
     store: &PostgresStore,
     workload_class: WorkloadClassVersionRef,
 ) -> Result<(), StoreError> {
-    let invalid_target = create_lifecycle_instance(
+    let target = |name: &str| MaterializationTarget::new(name, "apps").expect("valid target");
+
+    // Two wakes race for one Cold instance: one projection is accepted, and
+    // the wake for another target is refused.
+    let concurrent = create_lifecycle_instance(
         store,
         workload_class.clone(),
-        "idem-lifecycle-invalid",
-        "instance-lifecycle-invalid",
-    )
-    .await?;
-    assert_eq!(invalid_target.instance.generation, Generation::new(0));
-
-    let invalid = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            invalid_target.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Running,
-            StateTransitionReason::MaterializationReady,
-        ))
-        .await
-        .expect_err("cold instances cannot become running directly");
-    assert!(matches!(invalid, StoreError::InvalidArgument { .. }));
-    let after_invalid = store
-        .get_instance(GetInstanceRequest::new(invalid_target.instance.id.clone()))
-        .await?
-        .expect("invalid transition target still exists");
-    assert_eq!(after_invalid.state, InstanceState::Cold);
-    assert_eq!(after_invalid.generation, Generation::new(0));
-
-    let concurrent_target = create_lifecycle_instance(
-        store,
-        workload_class.clone(),
-        "idem-lifecycle-concurrent",
         "instance-lifecycle-concurrent",
     )
     .await?;
-    let wake_a = CompareAndSwapInstanceStateRequest::new(
-        concurrent_target.instance.id.clone(),
-        Generation::new(0),
-        InstanceState::Waking,
-        StateTransitionReason::WakeRequested,
-    );
-    let wake_b = wake_a.clone();
     let (first, second) = tokio::join!(
-        store.compare_and_swap_instance_state(wake_a),
-        store.compare_and_swap_instance_state(wake_b)
+        store.accept_wake(accept_request(
+            &concurrent.instance,
+            &target("lifecycle-concurrent-a"),
+            vec![],
+            vec![],
+        )),
+        store.accept_wake(accept_request(
+            &concurrent.instance,
+            &target("lifecycle-concurrent-b"),
+            vec![],
+            vec![],
+        ))
     );
     let mut successes = 0;
-    let mut conflicts = 0;
+    let mut refusals = 0;
     for result in [first, second] {
         match result {
             Ok(record) => {
@@ -869,39 +980,33 @@ async fn exercise_instance_lifecycle(
                 assert_eq!(record.state, InstanceState::Waking);
                 assert_eq!(record.generation, Generation::new(1));
             }
-            Err(StoreError::GenerationConflict { expected, actual }) => {
-                conflicts += 1;
-                assert_eq!(expected, Generation::new(0));
-                assert_eq!(actual, Generation::new(1));
-            }
-            Err(other) => panic!("expected wake success or generation conflict, got {other}"),
+            Err(StoreError::InvalidArgument { .. }) => refusals += 1,
+            Err(other) => panic!("expected one accepted wake and one refusal, got {other}"),
         }
     }
-    assert_eq!(successes, 1);
-    assert_eq!(conflicts, 1);
+    assert_eq!((successes, refusals), (1, 1));
 
+    // A Waking instance cannot begin a sleep; a deletion supersedes the wake.
     let sleep_while_waking = create_lifecycle_instance(
         store,
         workload_class.clone(),
-        "idem-lifecycle-sleep-waking",
         "instance-lifecycle-sleep-waking",
     )
     .await?;
-    let waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            sleep_while_waking.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    assert_eq!(waking.generation, Generation::new(1));
+    let waking_target = target("lifecycle-sleep-waking");
+    accept_projection(
+        store,
+        &sleep_while_waking.instance,
+        &waking_target,
+        vec![],
+        vec![],
+    )
+    .await?;
     let sleep_during_wake = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
+        .begin_sleep(BeginSleepRequest::new(
             sleep_while_waking.instance.id.clone(),
             Generation::new(1),
-            InstanceState::Draining,
-            StateTransitionReason::SleepRequested,
+            waking_target,
         ))
         .await
         .expect_err("sleep while waking is deterministically rejected");
@@ -917,152 +1022,158 @@ async fn exercise_instance_lifecycle(
         .expect("sleep while waking target still exists");
     assert_eq!(still_waking.state, InstanceState::Waking);
     assert_eq!(still_waking.generation, Generation::new(1));
+    assert!(
+        store
+            .request_instance_deletion(control_plane::instance::RequestInstanceDeletion {
+                instance_id: sleep_while_waking.instance.id.clone(),
+                expected_generation: Generation::new(1),
+            })
+            .await?
+    );
     let deleting_from_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            sleep_while_waking.instance.id,
-            Generation::new(1),
-            InstanceState::Deleting,
-            StateTransitionReason::DeleteRequested,
-        ))
-        .await?;
+        .get_instance(GetInstanceRequest::new(sleep_while_waking.instance.id))
+        .await?
+        .expect("a deleting instance remains until cleanup finishes");
     assert_eq!(deleting_from_waking.state, InstanceState::Deleting);
     assert_eq!(deleting_from_waking.generation, Generation::new(2));
 
+    // Running drains to Draining and finishes Cold.
     let drain_target = create_lifecycle_instance(
         store,
         workload_class.clone(),
-        "idem-lifecycle-drain-complete",
         "instance-lifecycle-drain-complete",
     )
     .await?;
-    let running = wake_to_running(store, drain_target.instance.id.clone()).await?;
-    assert_eq!(running.generation, Generation::new(2));
+    let running = wake_to_running(
+        store,
+        drain_target.instance.id.clone(),
+        &target("lifecycle-drain-complete"),
+        vec![],
+        vec![],
+    )
+    .await?;
+    assert_eq!(running.instance.generation, Generation::new(2));
     let draining = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
+        .begin_sleep(BeginSleepRequest::new(
             drain_target.instance.id.clone(),
             Generation::new(2),
-            InstanceState::Draining,
-            StateTransitionReason::IdleReported,
+            running.materialization.target.clone(),
         ))
         .await?;
-    assert_eq!(draining.generation, Generation::new(3));
-    let cold = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            drain_target.instance.id,
-            Generation::new(3),
-            InstanceState::Cold,
-            StateTransitionReason::DrainCompleted,
-        ))
-        .await?;
-    assert_eq!(cold.state, InstanceState::Cold);
-    assert_eq!(cold.generation, Generation::new(4));
+    assert_eq!(draining.instance.generation, Generation::new(3));
+    let cold = finish_sleep_of(
+        store,
+        draining.materialization.as_ref().unwrap(),
+        &draining.instance,
+    )
+    .await?;
+    assert_eq!(cold.instance.state, InstanceState::Cold);
+    assert_eq!(cold.instance.generation, Generation::new(4));
 
+    // A deletion supersedes a drain.
     let delete_draining_target = create_lifecycle_instance(
         store,
         workload_class.clone(),
-        "idem-lifecycle-delete-draining",
         "instance-lifecycle-delete-draining",
     )
     .await?;
-    wake_to_running(store, delete_draining_target.instance.id.clone()).await?;
+    let running = wake_to_running(
+        store,
+        delete_draining_target.instance.id.clone(),
+        &target("lifecycle-delete-draining"),
+        vec![],
+        vec![],
+    )
+    .await?;
     let draining = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
+        .begin_sleep(BeginSleepRequest::new(
             delete_draining_target.instance.id.clone(),
             Generation::new(2),
-            InstanceState::Draining,
-            StateTransitionReason::SleepRequested,
+            running.materialization.target.clone(),
         ))
         .await?;
-    assert_eq!(draining.generation, Generation::new(3));
+    assert_eq!(draining.instance.generation, Generation::new(3));
+    store
+        .request_instance_deletion(control_plane::instance::RequestInstanceDeletion {
+            instance_id: delete_draining_target.instance.id.clone(),
+            expected_generation: Generation::new(3),
+        })
+        .await?;
     let deleting_from_draining = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            delete_draining_target.instance.id,
-            Generation::new(3),
-            InstanceState::Deleting,
-            StateTransitionReason::DeleteRequested,
-        ))
-        .await?;
+        .get_instance(GetInstanceRequest::new(delete_draining_target.instance.id))
+        .await?
+        .expect("a deleting instance remains until cleanup finishes");
     assert_eq!(deleting_from_draining.state, InstanceState::Deleting);
     assert_eq!(deleting_from_draining.generation, Generation::new(4));
 
-    let failed_target = create_lifecycle_instance(
+    // A wake that fails permanently leaves a Failed instance, which wakes
+    // again once its cleanup has finished.
+    let failed_target =
+        create_lifecycle_instance(store, workload_class, "instance-lifecycle-failed-retry").await?;
+    let retry_target = target("lifecycle-failed-retry");
+    let pending = accept_projection(
         store,
-        workload_class.clone(),
-        "idem-lifecycle-failed-retry",
-        "instance-lifecycle-failed-retry",
+        &failed_target.instance,
+        &retry_target,
+        vec![],
+        vec![],
     )
     .await?;
-    store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            failed_target.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
+    let claimed = claim_row(store, &pending, "driver").await?;
+    assert!(
+        store
+            .record_materialization_failure(
+                control_plane::runtime_work::RecordMaterializationFailure {
+                    expected_state: MaterializationState::Pending,
+                    materialization_id: claimed.id.clone(),
+                    owner: "driver".to_owned(),
+                    attempt: claimed.reconciliation_lease.as_ref().unwrap().attempt,
+                    generation: claimed.instance_generation,
+                    permanent: true,
+                    message: "readiness timeout".to_owned(),
+                }
+            )
+            .await?
+    );
     let failed = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            failed_target.instance.id.clone(),
-            Generation::new(1),
-            InstanceState::Failed,
-            StateTransitionReason::FailureReported("readiness timeout".to_owned()),
-        ))
-        .await?;
+        .get_instance(GetInstanceRequest::new(failed_target.instance.id.clone()))
+        .await?
+        .expect("the failed instance remains");
     assert_eq!(failed.state, InstanceState::Failed);
     assert_eq!(failed.generation, Generation::new(2));
-    let retry = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            failed_target.instance.id,
-            Generation::new(2),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
+    assert!(
+        matches!(
+            store
+                .accept_wake(accept_request(&failed, &retry_target, vec![], vec![]))
+                .await,
+            Err(StoreError::Unavailable { .. })
+        ),
+        "a wake waits for the failed wake's cleanup"
+    );
+    let cleanup = store
+        .load_active_materialization(LoadActiveMaterializationRequest::new(
+            failed.id.clone(),
+            retry_target.clone(),
         ))
+        .await?
+        .expect("the failed wake leaves cleanup");
+    let claimed = claim_row(store, &cleanup, "driver").await?;
+    store
+        .delete_materialization_reconciliation(DeleteMaterializationReconciliationRequest::new(
+            claimed.id.clone(),
+            "driver",
+            claimed.reconciliation_lease.as_ref().unwrap().attempt,
+            MaterializationState::Deleting,
+            claimed.instance_id.clone(),
+            claimed.instance_generation,
+            claimed.target.clone(),
+        ))
+        .await?;
+    let retry = store
+        .accept_wake(accept_request(&failed, &retry_target, vec![], vec![]))
         .await?;
     assert_eq!(retry.state, InstanceState::Waking);
     assert_eq!(retry.generation, Generation::new(3));
-
-    let terminal_target = create_lifecycle_instance(
-        store,
-        workload_class,
-        "idem-lifecycle-terminal",
-        "instance-lifecycle-terminal",
-    )
-    .await?;
-    let deleting = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            terminal_target.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Deleting,
-            StateTransitionReason::DeleteRequested,
-        ))
-        .await?;
-    assert_eq!(deleting.generation, Generation::new(1));
-    let deleted = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            terminal_target.instance.id.clone(),
-            Generation::new(1),
-            InstanceState::Deleted,
-            StateTransitionReason::DeleteFinalized,
-        ))
-        .await?;
-    assert_eq!(deleted.state, InstanceState::Deleted);
-    assert_eq!(deleted.generation, Generation::new(2));
-    let terminal_wake = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            terminal_target.instance.id.clone(),
-            Generation::new(2),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await
-        .expect_err("deleted instances are terminal");
-    assert!(matches!(terminal_wake, StoreError::InvalidArgument { .. }));
-    let still_deleted = store
-        .get_instance(GetInstanceRequest::new(terminal_target.instance.id))
-        .await?
-        .expect("deleted terminal target still exists");
-    assert_eq!(still_deleted.state, InstanceState::Deleted);
-    assert_eq!(still_deleted.generation, Generation::new(2));
 
     Ok(())
 }
@@ -1080,29 +1191,12 @@ async fn exercise_lease_clock_ownership(
     let target = MaterializationTarget::new("cluster-lease-clock", "apps").expect("valid target");
     let created = store
         .create_instance(create_instance_request(
-            "idem-lease-clock",
             "instance-lease-clock",
             workload_class,
             vec![],
         ))
         .await?;
-    let waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            created.instance.id.clone(),
-            created.instance.generation,
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    let pending = store
-        .record_materialization(RecordMaterializationRequest::new(
-            waking.id.clone(),
-            waking.generation,
-            target.clone(),
-            MaterializationState::Pending,
-            BackendGeneration::new(1),
-        ))
-        .await?;
+    let pending = accept_projection(store, &created.instance, &target, vec![], vec![]).await?;
 
     // Remaining lifetime measured entirely inside the database: both operands
     // come from the clock that wrote the expiry.
@@ -1122,14 +1216,15 @@ async fn exercise_lease_clock_ownership(
         }
     };
 
-    let claimed = store
-        .claim_materialization_reconciliation(ClaimMaterializationReconciliationRequest::new(
-            pending.id.clone(),
-            "lease-clock-owner",
-            Duration::from_secs(600),
-        ))
-        .await?
-        .expect("pending work is claimable");
+    let claimed = claim_next(
+        store,
+        MaterializationState::Pending,
+        &target,
+        "lease-clock-owner",
+        Duration::from_secs(600),
+    )
+    .await?
+    .expect("pending work is claimable");
     let attempt = claimed
         .reconciliation_lease
         .as_ref()
@@ -1170,14 +1265,15 @@ async fn exercise_lease_clock_ownership(
             "beyond the 24 hour bound",
         ),
     ] {
-        let error = store
-            .claim_materialization_reconciliation(ClaimMaterializationReconciliationRequest::new(
-                pending.id.clone(),
-                "lease-clock-owner",
-                ttl,
-            ))
-            .await
-            .expect_err("a lease TTL must be usable");
+        let error = claim_next(
+            store,
+            MaterializationState::Pending,
+            &target,
+            "lease-clock-owner",
+            ttl,
+        )
+        .await
+        .expect_err("a lease TTL must be usable");
         assert!(
             matches!(error, StoreError::InvalidArgument { .. }),
             "a {label} lease TTL is an invalid argument, got {error}"
@@ -1204,35 +1300,29 @@ async fn exercise_lease_clock_ownership(
 async fn create_lifecycle_instance(
     store: &PostgresStore,
     workload_class: WorkloadClassVersionRef,
-    idempotency_key: &str,
     instance_id: &str,
 ) -> Result<control_plane::CreateInstanceResult, StoreError> {
     store
-        .create_instance(create_instance_request(
-            idempotency_key,
-            instance_id,
-            workload_class,
-            vec![],
-        ))
+        .create_instance(create_instance_request(instance_id, workload_class, vec![]))
         .await
 }
 
 async fn create_exclusive_instance(
     store: &PostgresStore,
     workload_class: &WorkloadClassVersionRef,
-    idempotency_key: &str,
     instance_id: &str,
     volume_handle: &str,
     license_handle: &str,
 ) -> Result<control_plane::CreateInstanceResult, StoreError> {
     store
         .create_instance(
-            create_instance_request(idempotency_key, instance_id, workload_class.clone(), vec![])
-                .with_values(BTreeMap::from([
+            create_instance_request(instance_id, workload_class.clone(), vec![]).with_values(
+                BTreeMap::from([
                     ("tenant".to_owned(), instance_id.to_owned()),
                     ("volume_handle".to_owned(), volume_handle.to_owned()),
                     ("license_handle".to_owned(), license_handle.to_owned()),
-                ])),
+                ]),
+            ),
         )
         .await
 }
@@ -1244,57 +1334,33 @@ async fn exercise_rendered_object_ref_collision_rejection(
     let owner = create_lifecycle_instance(
         store,
         workload_class.clone(),
-        "idem-collision-service-owner",
         "instance-collision-service-owner",
     )
     .await?;
-    let owner_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            owner.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
     let service_target =
         MaterializationTarget::new("cluster-collision", "apps").expect("valid target");
-    let mut owner_materialization = RecordMaterializationRequest::new(
-        owner.instance.id.clone(),
-        owner_waking.generation,
-        service_target.clone(),
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    owner_materialization.rendered_objects =
-        vec![object_ref("v1", "Service", "apps", "shared-service")];
-    store.record_materialization(owner_materialization).await?;
+    accept_projection(
+        store,
+        &owner.instance,
+        &service_target,
+        vec![object_ref("v1", "Service", "apps", "shared-service")],
+        vec![],
+    )
+    .await?;
 
     let contender = create_lifecycle_instance(
         store,
         workload_class.clone(),
-        "idem-collision-service-contender",
         "instance-collision-service-contender",
     )
     .await?;
-    let contender_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            contender.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    let mut contender_materialization = RecordMaterializationRequest::new(
-        contender.instance.id.clone(),
-        contender_waking.generation,
-        service_target,
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    contender_materialization.rendered_objects =
-        vec![object_ref("v1", "Service", "apps", "shared-service")];
     let service_collision = store
-        .record_materialization(contender_materialization)
+        .accept_wake(accept_request(
+            &contender.instance,
+            &service_target,
+            vec![object_ref("v1", "Service", "apps", "shared-service")],
+            vec![],
+        ))
         .await
         .expect_err("namespaced rendered object ref collision is rejected");
     assert_collision_error(
@@ -1306,65 +1372,32 @@ async fn exercise_rendered_object_ref_collision_rejection(
         store
             .get_instance(GetInstanceRequest::new(contender.instance.id.clone()))
             .await?
-            .expect("contender instance remains")
-            .state,
-        InstanceState::Waking
+            .expect("contender instance remains"),
+        contender.instance,
+        "a refused wake changes nothing"
     );
 
-    let pv_owner = create_lifecycle_instance(
+    let pv_owner =
+        create_lifecycle_instance(store, workload_class.clone(), "instance-collision-pv-owner")
+            .await?;
+    accept_projection(
         store,
-        workload_class.clone(),
-        "idem-collision-pv-owner",
-        "instance-collision-pv-owner",
+        &pv_owner.instance,
+        &MaterializationTarget::new("cluster-collision", "pv-owner").expect("valid target"),
+        vec![object_ref("v1", "PersistentVolume", "", "shared-pv")],
+        vec![],
     )
     .await?;
-    let pv_owner_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            pv_owner.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    let mut pv_owner_materialization = RecordMaterializationRequest::new(
-        pv_owner.instance.id.clone(),
-        pv_owner_waking.generation,
-        MaterializationTarget::new("cluster-collision", "pv-owner").expect("valid target"),
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    pv_owner_materialization.rendered_objects =
-        vec![object_ref("v1", "PersistentVolume", "", "shared-pv")];
-    store
-        .record_materialization(pv_owner_materialization)
-        .await?;
 
-    let pv_contender = create_lifecycle_instance(
-        store,
-        workload_class,
-        "idem-collision-pv-contender",
-        "instance-collision-pv-contender",
-    )
-    .await?;
-    let pv_contender_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            pv_contender.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    let mut pv_contender_materialization = RecordMaterializationRequest::new(
-        pv_contender.instance.id.clone(),
-        pv_contender_waking.generation,
-        MaterializationTarget::new("cluster-collision", "pv-contender").expect("valid target"),
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    pv_contender_materialization.rendered_objects =
-        vec![object_ref("v1", "PersistentVolume", "", "shared-pv")];
+    let pv_contender =
+        create_lifecycle_instance(store, workload_class, "instance-collision-pv-contender").await?;
     let pv_collision = store
-        .record_materialization(pv_contender_materialization)
+        .accept_wake(accept_request(
+            &pv_contender.instance,
+            &MaterializationTarget::new("cluster-collision", "pv-contender").expect("valid target"),
+            vec![object_ref("v1", "PersistentVolume", "", "shared-pv")],
+            vec![],
+        ))
         .await
         .expect_err("cluster-scoped PV rendered object ref collision is rejected");
     assert_collision_error(
@@ -1395,39 +1428,32 @@ async fn exercise_exclusivity_keys(
     assert_eq!(loaded.exclusivity_keys, workload_class.exclusivity_keys);
 
     let target = MaterializationTarget::new("cluster-exclusive", "apps").expect("valid target");
+    let keys = |instance: &control_plane::InstanceRecord| {
+        workload_class
+            .render_exclusivity_keys(&instance.values)
+            .map_err(|error| StoreError::internal(error.to_string()))
+    };
     let owner = create_exclusive_instance(
         store,
         &workload_class.reference,
-        "idem-exclusive-owner",
         "instance-exclusive-owner",
         "disk-a",
         "license-owner",
     )
     .await?;
-    let owner_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            owner.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    let mut owner_materialization = RecordMaterializationRequest::new(
-        owner.instance.id.clone(),
-        owner_waking.generation,
-        target.clone(),
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    owner_materialization.exclusivity_keys = workload_class
-        .render_exclusivity_keys(&owner_waking.values)
-        .map_err(|error| StoreError::internal(error.to_string()))?;
     let expected_owner_keys = vec![
         control_plane::RenderedExclusivityKey::new("disk", "disk-a"),
         control_plane::RenderedExclusivityKey::new("license", "license-owner"),
     ];
-    assert_eq!(owner_materialization.exclusivity_keys, expected_owner_keys);
-    let owner_record = store.record_materialization(owner_materialization).await?;
+    assert_eq!(keys(&owner.instance)?, expected_owner_keys);
+    let owner_record = accept_projection(
+        store,
+        &owner.instance,
+        &target,
+        vec![],
+        keys(&owner.instance)?,
+    )
+    .await?;
     assert_eq!(owner_record.exclusivity_keys, expected_owner_keys);
     let operational_metrics = store.load_materialization_operational_metrics().await?;
     let pending_metrics = operational_metrics
@@ -1444,54 +1470,45 @@ async fn exercise_exclusivity_keys(
         .expect("pending held-key metrics are grouped by state");
     assert!(pending_key_metrics.exclusivity_keys_held >= 2);
 
-    let stale_record = RecordMaterializationRequest::new(
-        owner.instance.id.clone(),
-        Generation::new(0),
-        target.clone(),
-        MaterializationState::Pending,
-        BackendGeneration::new(2),
-    );
-    let stale_error = store
-        .record_materialization(stale_record)
+    // A wake request for another target cannot move the held keys.
+    let elsewhere = store
+        .accept_wake(accept_request(
+            &owner.instance,
+            &MaterializationTarget::new("cluster-exclusive", "elsewhere").expect("valid target"),
+            vec![],
+            keys(&owner.instance)?,
+        ))
         .await
-        .expect_err("stale instance generation cannot update held keys");
-    assert!(matches!(
-        stale_error,
-        StoreError::GenerationConflict {
-            expected,
-            actual
-        } if expected == Generation::new(0) && actual == owner_waking.generation
-    ));
+        .expect_err("an accepted wake keeps its target");
+    assert!(matches!(elsewhere, StoreError::InvalidArgument { .. }));
+    assert_eq!(
+        store
+            .load_active_materialization(LoadActiveMaterializationRequest::new(
+                owner.instance.id.clone(),
+                target.clone(),
+            ))
+            .await?
+            .expect("the owner keeps its projection")
+            .exclusivity_keys,
+        expected_owner_keys
+    );
 
     let contender = create_exclusive_instance(
         store,
         &workload_class.reference,
-        "idem-exclusive-contender",
         "instance-exclusive-contender",
         "disk-a",
         "license-contender",
     )
     .await?;
-    let contender_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            contender.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    let mut contender_materialization = RecordMaterializationRequest::new(
-        contender.instance.id.clone(),
-        contender_waking.generation,
-        target.clone(),
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
+    let contender_wake = accept_request(
+        &contender.instance,
+        &target,
+        vec![],
+        keys(&contender.instance)?,
     );
-    contender_materialization.exclusivity_keys = workload_class
-        .render_exclusivity_keys(&contender_waking.values)
-        .map_err(|error| StoreError::internal(error.to_string()))?;
     let conflict = store
-        .record_materialization(contender_materialization.clone())
+        .accept_wake(contender_wake.clone())
         .await
         .expect_err("same rendered key is rejected while active materialization holds it");
     assert_exclusivity_conflict(conflict, "disk", Some("instance-exclusive-owner"));
@@ -1507,32 +1524,18 @@ async fn exercise_exclusivity_keys(
     let restart_contender = create_exclusive_instance(
         &restarted_store,
         &workload_class.reference,
-        "idem-exclusive-restart-contender",
         "instance-exclusive-restart-contender",
         "disk-a",
         "license-restart",
     )
     .await?;
-    let restart_waking = restarted_store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            restart_contender.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    let mut restart_materialization = RecordMaterializationRequest::new(
-        restart_contender.instance.id,
-        restart_waking.generation,
-        target.clone(),
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    restart_materialization.exclusivity_keys = workload_class
-        .render_exclusivity_keys(&restart_waking.values)
-        .map_err(|error| StoreError::internal(error.to_string()))?;
     let restart_conflict = restarted_store
-        .record_materialization(restart_materialization)
+        .accept_wake(accept_request(
+            &restart_contender.instance,
+            &target,
+            vec![],
+            keys(&restart_contender.instance)?,
+        ))
         .await
         .expect_err("recreated store still sees active held key");
     assert_exclusivity_conflict(restart_conflict, "disk", Some("instance-exclusive-owner"));
@@ -1540,33 +1543,19 @@ async fn exercise_exclusivity_keys(
     let different = create_exclusive_instance(
         store,
         &workload_class.reference,
-        "idem-exclusive-different",
         "instance-exclusive-different",
         "disk-b",
         "license-different",
     )
     .await?;
-    let different_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            different.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    let mut different_materialization = RecordMaterializationRequest::new(
-        different.instance.id,
-        different_waking.generation,
-        target.clone(),
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    different_materialization.exclusivity_keys = workload_class
-        .render_exclusivity_keys(&different_waking.values)
-        .map_err(|error| StoreError::internal(error.to_string()))?;
-    let different_record = store
-        .record_materialization(different_materialization)
-        .await?;
+    let different_record = accept_projection(
+        store,
+        &different.instance,
+        &target,
+        vec![],
+        keys(&different.instance)?,
+    )
+    .await?;
     assert_eq!(
         different_record.exclusivity_keys,
         vec![
@@ -1575,15 +1564,7 @@ async fn exercise_exclusivity_keys(
         ]
     );
 
-    let mut complete = CompleteWakeRequest::new(
-        owner.instance.id.clone(),
-        owner_waking.generation,
-        target.clone(),
-        BackendEndpoint::new("http://10.0.0.50:8080").expect("valid backend"),
-        BackendGeneration::new(2),
-    );
-    complete.exclusivity_keys = expected_owner_keys.clone();
-    let completed = store.complete_wake(complete).await?;
+    let completed = complete_wake_of(store, &owner_record, "http://10.0.0.50:8080").await?;
     assert_eq!(
         completed.materialization.exclusivity_keys,
         expected_owner_keys
@@ -1611,27 +1592,18 @@ async fn exercise_exclusivity_keys(
         ))
         .await?;
     assert_eq!(begin.instance.state, InstanceState::Draining);
-    assert_eq!(
-        begin
-            .materialization
-            .as_ref()
-            .expect("materialization is marked deleting")
-            .exclusivity_keys,
-        expected_owner_keys
-    );
+    let deleting = begin
+        .materialization
+        .clone()
+        .expect("materialization is marked deleting");
+    assert_eq!(deleting.exclusivity_keys, expected_owner_keys);
     let deleting_conflict = store
-        .record_materialization(contender_materialization.clone())
+        .accept_wake(contender_wake.clone())
         .await
         .expect_err("deleting materialization keeps the key held until finalize");
     assert_exclusivity_conflict(deleting_conflict, "disk", Some("instance-exclusive-owner"));
 
-    let finalized = store
-        .finalize_sleep(FinalizeSleepRequest::new(
-            owner.instance.id,
-            begin.instance.generation,
-            target.clone(),
-        ))
-        .await?;
+    let finalized = finish_sleep_of(store, &deleting, &begin.instance).await?;
     assert_eq!(finalized.instance.state, InstanceState::Cold);
     assert_eq!(
         finalized
@@ -1649,10 +1621,8 @@ async fn exercise_exclusivity_keys(
         .await?
         .is_none());
 
-    let acquired_after_release = store
-        .record_materialization(contender_materialization)
-        .await?;
-    assert_eq!(acquired_after_release.instance_id, contender.instance.id);
+    let acquired_after_release = store.accept_wake(contender_wake).await?;
+    assert_eq!(acquired_after_release.id, contender.instance.id);
 
     Ok(())
 }
@@ -1667,51 +1637,99 @@ async fn exercise_no_object_apply_failure_release(store: &PostgresStore) -> Resu
 
     let target =
         MaterializationTarget::new("cluster-exclusive-release", "apps").expect("valid target");
+    let keys = |instance: &control_plane::InstanceRecord| {
+        workload_class
+            .render_exclusivity_keys(&instance.values)
+            .map_err(|error| StoreError::internal(error.to_string()))
+    };
     let owner = create_exclusive_instance(
         store,
         &workload_class.reference,
-        "idem-exclusive-release-owner",
         "instance-exclusive-release-owner",
         "disk-release",
         "license-release",
     )
     .await?;
-    let owner_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            owner.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
     let expected_owner_keys = vec![
         control_plane::RenderedExclusivityKey::new("disk", "disk-release"),
         control_plane::RenderedExclusivityKey::new("license", "license-release"),
     ];
-    let mut pending = RecordMaterializationRequest::new(
-        owner.instance.id.clone(),
-        owner_waking.generation,
-        target.clone(),
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    pending.rendered_objects = vec![object_ref("v1", "PersistentVolume", "", "pv-release")];
-    pending.exclusivity_keys = workload_class
-        .render_exclusivity_keys(&owner_waking.values)
-        .map_err(|error| StoreError::internal(error.to_string()))?;
-    assert_eq!(pending.exclusivity_keys, expected_owner_keys);
-    store.record_materialization(pending).await?;
+    assert_eq!(keys(&owner.instance)?, expected_owner_keys);
+    let pending = accept_projection(
+        store,
+        &owner.instance,
+        &target,
+        vec![object_ref("v1", "PersistentVolume", "", "pv-release")],
+        keys(&owner.instance)?,
+    )
+    .await?;
 
-    let mut release = RecordMaterializationRequest::new(
-        owner.instance.id.clone(),
-        owner_waking.generation,
-        target.clone(),
-        MaterializationState::Deleted,
-        BackendGeneration::new(1),
+    // A wake that fails before it applies anything ends: its instance is
+    // Failed, and its cleanup keeps the keys until it proves the objects absent.
+    let claimed = claim_row(store, &pending, "driver").await?;
+    assert!(
+        store
+            .record_materialization_failure(
+                control_plane::runtime_work::RecordMaterializationFailure {
+                    expected_state: MaterializationState::Pending,
+                    materialization_id: claimed.id.clone(),
+                    owner: "driver".to_owned(),
+                    attempt: claimed.reconciliation_lease.as_ref().unwrap().attempt,
+                    generation: claimed.instance_generation,
+                    permanent: true,
+                    message: "materialization failed before apply".to_owned(),
+                }
+            )
+            .await?
     );
-    release.rendered_objects = Vec::new();
-    release.exclusivity_keys = Vec::new();
-    let released = store.record_materialization(release).await?;
+    let failed = store
+        .get_instance(GetInstanceRequest::new(owner.instance.id.clone()))
+        .await?
+        .expect("the failed instance remains");
+    assert_eq!(failed.state, InstanceState::Failed);
+    assert_eq!(failed.generation, owner.instance.generation.next().next());
+
+    let contender = create_exclusive_instance(
+        store,
+        &workload_class.reference,
+        "instance-exclusive-release-contender",
+        "disk-release",
+        "license-contender",
+    )
+    .await?;
+    let contender_wake = accept_request(
+        &contender.instance,
+        &target,
+        vec![],
+        keys(&contender.instance)?,
+    );
+    let held = store
+        .accept_wake(contender_wake.clone())
+        .await
+        .expect_err("cleanup keeps the failed wake's keys");
+    assert_exclusivity_conflict(held, "disk", Some("instance-exclusive-release-owner"));
+
+    let cleanup = store
+        .load_active_materialization(LoadActiveMaterializationRequest::new(
+            owner.instance.id.clone(),
+            target.clone(),
+        ))
+        .await?
+        .expect("the failed wake leaves cleanup");
+    assert_eq!(cleanup.state, MaterializationState::Deleting);
+    let cleanup_claim = claim_row(store, &cleanup, "driver").await?;
+    let released = store
+        .delete_materialization_reconciliation(DeleteMaterializationReconciliationRequest::new(
+            cleanup_claim.id.clone(),
+            "driver",
+            cleanup_claim.reconciliation_lease.as_ref().unwrap().attempt,
+            MaterializationState::Deleting,
+            cleanup_claim.instance_id.clone(),
+            cleanup_claim.instance_generation,
+            cleanup_claim.target.clone(),
+        ))
+        .await?
+        .expect("cleanup marks the row deleted");
     assert_eq!(released.state, MaterializationState::Deleted);
     assert!(released.rendered_objects.is_empty());
     assert!(released.exclusivity_keys.is_empty());
@@ -1723,114 +1741,75 @@ async fn exercise_no_object_apply_failure_release(store: &PostgresStore) -> Resu
         .await?
         .is_none());
 
-    let failed = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            owner.instance.id,
-            owner_waking.generation,
-            InstanceState::Failed,
-            StateTransitionReason::FailureReported(
-                "materialization failed before apply".to_owned(),
-            ),
-        ))
-        .await?;
-    assert_eq!(failed.generation, owner_waking.generation.next());
+    let acquired = store.accept_wake(contender_wake).await?;
+    assert_eq!(acquired.id, contender.instance.id);
 
-    let contender = create_exclusive_instance(
-        store,
-        &workload_class.reference,
-        "idem-exclusive-release-contender",
-        "instance-exclusive-release-contender",
-        "disk-release",
-        "license-contender",
-    )
-    .await?;
-    let contender_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            contender.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    let mut contender_materialization = RecordMaterializationRequest::new(
-        contender.instance.id.clone(),
-        contender_waking.generation,
-        target.clone(),
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    contender_materialization.exclusivity_keys = workload_class
-        .render_exclusivity_keys(&contender_waking.values)
-        .map_err(|error| StoreError::internal(error.to_string()))?;
-    let acquired = store
-        .record_materialization(contender_materialization)
-        .await?;
-    assert_eq!(acquired.instance_id, contender.instance.id);
-
+    // A cleanup attempt that lost its lease cannot release the keys.
     let stale_owner = create_exclusive_instance(
         store,
         &workload_class.reference,
-        "idem-exclusive-stale-release-owner",
         "instance-exclusive-stale-release-owner",
         "disk-stale-release",
         "license-stale-release",
     )
     .await?;
-    let stale_owner_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            stale_owner.instance.id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
+    let stale_pending = accept_projection(
+        store,
+        &stale_owner.instance,
+        &target,
+        vec![],
+        keys(&stale_owner.instance)?,
+    )
+    .await?;
+    let wake_claim = claim_row(store, &stale_pending, "driver").await?;
+    let wake_attempt = wake_claim.reconciliation_lease.as_ref().unwrap().attempt;
+    store
+        .record_materialization_failure(control_plane::runtime_work::RecordMaterializationFailure {
+            expected_state: MaterializationState::Pending,
+            materialization_id: wake_claim.id.clone(),
+            owner: "driver".to_owned(),
+            attempt: wake_attempt,
+            generation: wake_claim.instance_generation,
+            permanent: true,
+            message: "materialization failed before apply".to_owned(),
+        })
         .await?;
-    let mut stale_pending = RecordMaterializationRequest::new(
-        stale_owner.instance.id.clone(),
-        stale_owner_waking.generation,
-        target.clone(),
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    stale_pending.exclusivity_keys = workload_class
-        .render_exclusivity_keys(&stale_owner_waking.values)
-        .map_err(|error| StoreError::internal(error.to_string()))?;
-    store.record_materialization(stale_pending).await?;
-    let stale_failed = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            stale_owner.instance.id.clone(),
-            stale_owner_waking.generation,
-            InstanceState::Failed,
-            StateTransitionReason::FailureReported(
-                "materialization failed before apply".to_owned(),
-            ),
-        ))
-        .await?;
-    let stale_release = RecordMaterializationRequest::new(
-        stale_owner.instance.id.clone(),
-        stale_owner_waking.generation,
-        target.clone(),
-        MaterializationState::Deleted,
-        BackendGeneration::new(1),
-    );
     let stale_release_error = store
-        .record_materialization(stale_release)
+        .delete_materialization_reconciliation(DeleteMaterializationReconciliationRequest::new(
+            wake_claim.id.clone(),
+            "driver",
+            wake_attempt,
+            MaterializationState::Deleting,
+            wake_claim.instance_id.clone(),
+            wake_claim.instance_generation,
+            wake_claim.target.clone(),
+        ))
         .await
-        .expect_err("stale generation cannot release pending held keys");
+        .expect_err("a consumed lease cannot release pending held keys");
     assert!(matches!(
         stale_release_error,
-        StoreError::GenerationConflict {
-            expected,
-            actual
-        } if expected == stale_owner_waking.generation && actual == stale_failed.generation
+        StoreError::LeaseConflict { .. }
     ));
-    let accepted_release = RecordMaterializationRequest::new(
-        stale_owner.instance.id,
-        stale_failed.generation,
-        target,
-        MaterializationState::Deleted,
-        BackendGeneration::new(1),
-    );
-    store.record_materialization(accepted_release).await?;
+    let stale_cleanup = store
+        .load_active_materialization(LoadActiveMaterializationRequest::new(
+            stale_owner.instance.id.clone(),
+            target.clone(),
+        ))
+        .await?
+        .expect("the stale owner's cleanup remains");
+    assert_eq!(stale_cleanup.exclusivity_keys.len(), 2);
+    let cleanup_claim = claim_row(store, &stale_cleanup, "driver").await?;
+    store
+        .delete_materialization_reconciliation(DeleteMaterializationReconciliationRequest::new(
+            cleanup_claim.id.clone(),
+            "driver",
+            cleanup_claim.reconciliation_lease.as_ref().unwrap().attempt,
+            MaterializationState::Deleting,
+            cleanup_claim.instance_id,
+            cleanup_claim.instance_generation,
+            target,
+        ))
+        .await?;
 
     Ok(())
 }
@@ -1844,35 +1823,24 @@ async fn exercise_materialization_reconciliation_leases(
     let target = MaterializationTarget::new("cluster-reconcile", "apps").expect("valid target");
     let created = store
         .create_instance(create_instance_request(
-            "idem-reconcile-pending",
             "instance-reconcile-pending",
             workload_class.clone(),
             vec![],
         ))
         .await?;
-    let waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            created.instance.id.clone(),
-            created.instance.generation,
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    let mut pending = RecordMaterializationRequest::new(
-        waking.id.clone(),
-        waking.generation,
-        target.clone(),
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    pending.rendered_objects = vec![RenderedObjectRef {
-        api_version: "apps/v1".to_owned(),
-        kind: "Deployment".to_owned(),
-        namespace: "apps".to_owned(),
-        name: "instance-reconcile-pending".to_owned(),
-    }];
-    pending.exclusivity_keys = vec![RenderedExclusivityKey::new("disk", "reconcile-disk")];
-    let pending_record = store.record_materialization(pending).await?;
+    let pending_record = accept_projection(
+        store,
+        &created.instance,
+        &target,
+        vec![RenderedObjectRef {
+            api_version: "apps/v1".to_owned(),
+            kind: "Deployment".to_owned(),
+            namespace: "apps".to_owned(),
+            name: "instance-reconcile-pending".to_owned(),
+        }],
+        vec![RenderedExclusivityKey::new("disk", "reconcile-disk")],
+    )
+    .await?;
     let loaded_pending = store
         .load_materialization(LoadMaterializationRequest::new(pending_record.id.clone()))
         .await?
@@ -1880,23 +1848,16 @@ async fn exercise_materialization_reconciliation_leases(
     assert_eq!(loaded_pending.state, MaterializationState::Pending);
     assert_eq!(loaded_pending.rendered_objects.len(), 1);
 
-    let candidates = store
-        .list_materialization_reconciliation_candidates(
-            ListMaterializationReconciliationCandidatesRequest::new(10),
-        )
-        .await?;
-    assert!(candidates
-        .iter()
-        .any(|candidate| candidate.id == pending_record.id));
-
-    let owner_a_claim = store
-        .claim_materialization_reconciliation(ClaimMaterializationReconciliationRequest::new(
-            pending_record.id.clone(),
-            "owner-a",
-            Duration::from_secs(30),
-        ))
-        .await?
-        .expect("first lease claim succeeds");
+    let owner_a_claim = claim_next(
+        store,
+        MaterializationState::Pending,
+        &target,
+        "owner-a",
+        Duration::from_secs(30),
+    )
+    .await?
+    .expect("first lease claim succeeds");
+    assert_eq!(owner_a_claim.id, pending_record.id);
     assert_eq!(
         owner_a_claim
             .reconciliation_lease
@@ -1914,22 +1875,24 @@ async fn exercise_materialization_reconciliation_leases(
         1
     );
 
-    let owner_b_claim = store
-        .claim_materialization_reconciliation(ClaimMaterializationReconciliationRequest::new(
-            pending_record.id.clone(),
-            "owner-b",
-            Duration::from_secs(30),
-        ))
-        .await?;
+    let owner_b_claim = claim_next(
+        store,
+        MaterializationState::Pending,
+        &target,
+        "owner-b",
+        Duration::from_secs(30),
+    )
+    .await?;
     assert!(owner_b_claim.is_none());
 
-    let same_owner_claim = store
-        .claim_materialization_reconciliation(ClaimMaterializationReconciliationRequest::new(
-            pending_record.id.clone(),
-            "owner-a",
-            Duration::from_secs(30),
-        ))
-        .await?;
+    let same_owner_claim = claim_next(
+        store,
+        MaterializationState::Pending,
+        &target,
+        "owner-a",
+        Duration::from_secs(30),
+    )
+    .await?;
     assert!(same_owner_claim.is_none());
 
     let wrong_owner_renewed = store
@@ -1947,14 +1910,15 @@ async fn exercise_materialization_reconciliation_leases(
     assert!(!wrong_owner_renewed);
 
     raw.execute("UPDATE materializations SET reconcile_lease_expires_at_unix_millis = 1 WHERE materialization_id = $1", &[&pending_record.id.as_str()]).await.map_err(|e| StoreError::internal(e.to_string()))?;
-    let owner_b_takeover = store
-        .claim_materialization_reconciliation(ClaimMaterializationReconciliationRequest::new(
-            pending_record.id.clone(),
-            "owner-b",
-            Duration::from_secs(30),
-        ))
-        .await?
-        .expect("expired lease can be claimed by another owner");
+    let owner_b_takeover = claim_next(
+        store,
+        MaterializationState::Pending,
+        &target,
+        "owner-b",
+        Duration::from_secs(30),
+    )
+    .await?
+    .expect("expired lease can be claimed by another owner");
     assert_eq!(
         owner_b_takeover
             .reconciliation_lease
@@ -2004,40 +1968,32 @@ async fn exercise_materialization_reconciliation_leases(
 
     let expired_instance = store
         .create_instance(create_instance_request(
-            "idem-reconcile-expired-pending",
             "instance-reconcile-expired-pending",
             workload_class.clone(),
             vec![],
         ))
         .await?;
-    let expired_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            expired_instance.instance.id.clone(),
-            expired_instance.instance.generation,
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    let mut expired_pending_request = RecordMaterializationRequest::new(
-        expired_waking.id.clone(),
-        expired_waking.generation,
-        target.clone(),
+    // This row keeps an expired lease, so it stays due; its own target keeps
+    // it out of the later scenarios' claims.
+    let expired_target =
+        MaterializationTarget::new("cluster-reconcile-expired", "apps").expect("valid target");
+    let expired_pending = accept_projection(
+        store,
+        &expired_instance.instance,
+        &expired_target,
+        vec![],
+        vec![RenderedExclusivityKey::new("disk", "expired-pending-disk")],
+    )
+    .await?;
+    claim_next(
+        store,
         MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    expired_pending_request.exclusivity_keys =
-        vec![RenderedExclusivityKey::new("disk", "expired-pending-disk")];
-    let expired_pending = store
-        .record_materialization(expired_pending_request)
-        .await?;
-    store
-        .claim_materialization_reconciliation(ClaimMaterializationReconciliationRequest::new(
-            expired_pending.id.clone(),
-            "expired-owner",
-            Duration::from_secs(30),
-        ))
-        .await?
-        .expect("expired lease fixture claim succeeds relative to request clock");
+        &expired_target,
+        "expired-owner",
+        Duration::from_secs(30),
+    )
+    .await?
+    .expect("expired lease fixture claim succeeds relative to request clock");
     raw.execute("UPDATE materializations SET reconcile_lease_expires_at_unix_millis = 1 WHERE materialization_id = $1", &[&expired_pending.id.as_str()]).await.map_err(|e| StoreError::internal(e.to_string()))?;
     let expired_renewed = store
         .renew_materialization_reconciliation_lease(
@@ -2090,59 +2046,26 @@ async fn exercise_materialization_reconciliation_leases(
 
     let race_instance = store
         .create_instance(create_instance_request(
-            "idem-reconcile-race-pending",
             "instance-reconcile-race-pending",
             workload_class.clone(),
             vec![],
         ))
         .await?;
-    let race_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            race_instance.instance.id.clone(),
-            race_instance.instance.generation,
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    let mut stale_race_request = RecordMaterializationRequest::new(
-        race_waking.id.clone(),
-        race_waking.generation,
-        target.clone(),
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    stale_race_request.exclusivity_keys =
-        vec![RenderedExclusivityKey::new("disk", "race-old-disk")];
-    let stale_race = store.record_materialization(stale_race_request).await?;
-    store
-        .claim_materialization_reconciliation(ClaimMaterializationReconciliationRequest::new(
-            stale_race.id.clone(),
-            "race-owner",
-            Duration::from_secs(60),
-        ))
-        .await?
-        .expect("race fixture lease claim succeeds");
-    let race_running = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            race_waking.id.clone(),
-            race_waking.generation,
-            InstanceState::Running,
-            StateTransitionReason::MaterializationReady,
-        ))
-        .await?;
-    let mut newer_race_request = RecordMaterializationRequest::new(
-        race_waking.id.clone(),
-        race_running.generation,
-        target.clone(),
-        MaterializationState::Ready,
-        BackendGeneration::new(2),
-    );
-    newer_race_request.backend =
-        Some(BackendEndpoint::new("http://10.0.0.43:8080").expect("valid backend"));
-    newer_race_request.exclusivity_keys =
-        vec![RenderedExclusivityKey::new("disk", "race-new-disk")];
-    let newer_race = store.record_materialization(newer_race_request).await?;
-    assert_eq!(newer_race.id, stale_race.id);
+    let stale_race = accept_projection(
+        store,
+        &race_instance.instance,
+        &target,
+        vec![],
+        vec![RenderedExclusivityKey::new("disk", "race-disk")],
+    )
+    .await?;
+    claim_row(store, &stale_race, "race-owner").await?;
+    // The race owner stops renewing; another driver takes over and completes
+    // the wake.
+    raw.execute("UPDATE materializations SET reconcile_lease_expires_at_unix_millis = 1 WHERE materialization_id = $1", &[&stale_race.id.as_str()]).await.map_err(|e| StoreError::internal(e.to_string()))?;
+    let newer_race = complete_wake_of(store, &stale_race, "http://10.0.0.43:8080").await?;
+    assert_eq!(newer_race.materialization.id, stale_race.id);
+    let race_running = newer_race.instance;
     let stale_race_delete = store
         .delete_materialization_reconciliation(DeleteMaterializationReconciliationRequest::new(
             stale_race.id.clone(),
@@ -2155,7 +2078,10 @@ async fn exercise_materialization_reconciliation_leases(
         ))
         .await
         .expect_err("stale cleanup cannot delete newer same-id materialization");
-    assert!(matches!(stale_race_delete, StoreError::NotFound { .. }));
+    assert!(matches!(
+        stale_race_delete,
+        StoreError::NotFound { .. } | StoreError::LeaseConflict { .. }
+    ));
     let race_loaded = store
         .load_materialization(LoadMaterializationRequest::new(stale_race.id.clone()))
         .await?
@@ -2167,33 +2093,30 @@ async fn exercise_materialization_reconciliation_leases(
             .exclusivity_keys
             .first()
             .map(|key| key.value.as_str()),
-        Some("race-new-disk")
+        Some("race-disk")
     );
 
     let delete_instance = store
         .create_instance(create_instance_request(
-            "idem-reconcile-delete",
             "instance-reconcile-delete",
             workload_class.clone(),
             vec![],
         ))
         .await?;
-    let running = wake_to_running(store, delete_instance.instance.id.clone()).await?;
-    let mut ready = RecordMaterializationRequest::new(
-        running.id.clone(),
-        running.generation,
-        target.clone(),
-        MaterializationState::Ready,
-        BackendGeneration::new(5),
-    );
-    ready.rendered_objects = vec![RenderedObjectRef {
-        api_version: "apps/v1".to_owned(),
-        kind: "Deployment".to_owned(),
-        namespace: "apps".to_owned(),
-        name: "instance-reconcile-delete".to_owned(),
-    }];
-    ready.exclusivity_keys = vec![RenderedExclusivityKey::new("disk", "delete-disk")];
-    store.record_materialization(ready).await?;
+    let running = wake_to_running(
+        store,
+        delete_instance.instance.id.clone(),
+        &target,
+        vec![RenderedObjectRef {
+            api_version: "apps/v1".to_owned(),
+            kind: "Deployment".to_owned(),
+            namespace: "apps".to_owned(),
+            name: "instance-reconcile-delete".to_owned(),
+        }],
+        vec![RenderedExclusivityKey::new("disk", "delete-disk")],
+    )
+    .await?
+    .instance;
     let drain_grace_timeout = Duration::from_secs(60 * 60);
     let begin = store
         .begin_sleep(
@@ -2205,50 +2128,39 @@ async fn exercise_materialization_reconciliation_leases(
         .materialization
         .expect("materialization marked deleting");
     let deleting_id = deleting.id.clone();
-    // Candidate scans and direct claims must both respect the immutable drain
-    // deadline. The store reads its own clock, so elapsing the grace period
-    // means retiring the stored deadline rather than claiming a later "now".
-    let before_grace_candidates = store
-        .list_materialization_reconciliation_candidates(
-            ListMaterializationReconciliationCandidatesRequest::new(100),
-        )
-        .await?;
-    assert!(!before_grace_candidates
-        .iter()
-        .any(|candidate| candidate.id == deleting_id));
+    // A claim respects the immutable drain deadline. The store reads its own
+    // clock, so elapsing the grace period means retiring the stored deadline
+    // rather than claiming a later "now".
     assert!(
-        store
-            .claim_materialization_reconciliation(ClaimMaterializationReconciliationRequest::new(
-                deleting_id.clone(),
-                "delete-owner-a",
-                Duration::from_secs(30),
-            ))
-            .await?
-            .is_none(),
+        claim_next(
+            store,
+            MaterializationState::Deleting,
+            &target,
+            "delete-owner-a",
+            Duration::from_secs(30)
+        )
+        .await?
+        .is_none(),
         "manual claim must not bypass drain grace"
     );
     raw.execute("UPDATE materializations SET drain_not_before_unix_millis = 0, next_attempt_at_unix_millis = 0 WHERE materialization_id = $1", &[&deleting_id.as_str()]).await.map_err(|e| StoreError::internal(e.to_string()))?;
-    let after_grace_candidates = store
-        .list_materialization_reconciliation_candidates(
-            ListMaterializationReconciliationCandidatesRequest::new(100),
-        )
-        .await?;
-    assert!(after_grace_candidates
-        .iter()
-        .any(|candidate| candidate.id == deleting_id));
-    store
-        .claim_materialization_reconciliation(ClaimMaterializationReconciliationRequest::new(
-            deleting_id.clone(),
-            "delete-owner-a",
-            Duration::from_secs(30),
-        ))
-        .await?
-        .expect("delete lease claim succeeds after grace");
+    let delete_attempt = claim_next(
+        store,
+        MaterializationState::Deleting,
+        &target,
+        "delete-owner-a",
+        Duration::from_secs(30),
+    )
+    .await?
+    .expect("delete lease claim succeeds after grace")
+    .reconciliation_lease
+    .unwrap()
+    .attempt;
     let stale_finalize = store
         .finalize_sleep_reconciliation(FinalizeSleepReconciliationRequest::new(
             deleting_id.clone(),
             "delete-owner-b",
-            1,
+            delete_attempt,
             FinalizeSleepRequest::new(
                 begin.instance.id.clone(),
                 begin.instance.generation,
@@ -2262,7 +2174,7 @@ async fn exercise_materialization_reconciliation_leases(
         .finalize_sleep_reconciliation(FinalizeSleepReconciliationRequest::new(
             deleting_id.clone(),
             "delete-owner-a",
-            1,
+            delete_attempt,
             FinalizeSleepRequest::new(
                 begin.instance.id,
                 begin.instance.generation,
@@ -2293,24 +2205,20 @@ async fn exercise_materialization_reconciliation_leases(
 
     let expired_delete_instance = store
         .create_instance(create_instance_request(
-            "idem-reconcile-expired-delete",
             "instance-reconcile-expired-delete",
             workload_class,
             vec![],
         ))
         .await?;
-    let expired_delete_running =
-        wake_to_running(store, expired_delete_instance.instance.id.clone()).await?;
-    let mut expired_ready = RecordMaterializationRequest::new(
-        expired_delete_running.id.clone(),
-        expired_delete_running.generation,
-        target.clone(),
-        MaterializationState::Ready,
-        BackendGeneration::new(8),
-    );
-    expired_ready.exclusivity_keys =
-        vec![RenderedExclusivityKey::new("disk", "expired-delete-disk")];
-    store.record_materialization(expired_ready).await?;
+    let expired_delete_running = wake_to_running(
+        store,
+        expired_delete_instance.instance.id.clone(),
+        &target,
+        vec![],
+        vec![RenderedExclusivityKey::new("disk", "expired-delete-disk")],
+    )
+    .await?
+    .instance;
     let expired_begin = store
         .begin_sleep(BeginSleepRequest::new(
             expired_delete_running.id.clone(),
@@ -2321,20 +2229,24 @@ async fn exercise_materialization_reconciliation_leases(
     let expired_deleting = expired_begin
         .materialization
         .expect("expired deleting materialization exists");
-    store
-        .claim_materialization_reconciliation(ClaimMaterializationReconciliationRequest::new(
-            expired_deleting.id.clone(),
-            "expired-delete-owner",
-            Duration::from_secs(30),
-        ))
-        .await?
-        .expect("expired delete lease fixture claim succeeds relative to request clock");
+    let expired_attempt = claim_next(
+        store,
+        MaterializationState::Deleting,
+        &target,
+        "expired-delete-owner",
+        Duration::from_secs(30),
+    )
+    .await?
+    .expect("expired delete lease fixture claim succeeds relative to request clock")
+    .reconciliation_lease
+    .unwrap()
+    .attempt;
     raw.execute("UPDATE materializations SET reconcile_lease_expires_at_unix_millis = 1 WHERE materialization_id = $1", &[&expired_deleting.id.as_str()]).await.map_err(|e| StoreError::internal(e.to_string()))?;
     let expired_finalize = store
         .finalize_sleep_reconciliation(FinalizeSleepReconciliationRequest::new(
             expired_deleting.id.clone(),
             "expired-delete-owner",
-            1,
+            expired_attempt,
             FinalizeSleepRequest::new(
                 expired_begin.instance.id,
                 expired_begin.instance.generation,
@@ -2362,7 +2274,6 @@ async fn exercise_materialization_reconciliation_leases(
 
     let force_instance = store
         .create_instance(create_instance_request(
-            "idem-reconcile-force",
             "instance-reconcile-force",
             WorkloadClassVersionRef::new(
                 WorkloadClassId::new("class-a").expect("valid class id"),
@@ -2371,25 +2282,16 @@ async fn exercise_materialization_reconciliation_leases(
             vec![],
         ))
         .await?;
-    let force_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            force_instance.instance.id.clone(),
-            force_instance.instance.generation,
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
     let force_target =
         MaterializationTarget::new("cluster-force-release", "apps").expect("valid target");
-    let mut force_pending = RecordMaterializationRequest::new(
-        force_waking.id,
-        force_waking.generation,
-        force_target.clone(),
-        MaterializationState::Pending,
-        BackendGeneration::new(1),
-    );
-    force_pending.exclusivity_keys = vec![RenderedExclusivityKey::new("disk", "force-disk")];
-    store.record_materialization(force_pending).await?;
+    accept_projection(
+        store,
+        &force_instance.instance,
+        &force_target,
+        vec![],
+        vec![RenderedExclusivityKey::new("disk", "force-disk")],
+    )
+    .await?;
     let force_result = store
         .force_release_exclusivity_key(ForceReleaseExclusivityKeyRequest::new(
             force_target,
@@ -2446,65 +2348,20 @@ fn complete_for_reconciled_pending(
     complete
 }
 
-async fn wake_to_running(
-    store: &PostgresStore,
-    instance_id: InstanceId,
-) -> Result<control_plane::InstanceRecord, StoreError> {
-    store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            instance_id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            instance_id,
-            Generation::new(1),
-            InstanceState::Running,
-            StateTransitionReason::MaterializationReady,
-        ))
-        .await
-}
-
 async fn exercise_complete_wake(
     store: &PostgresStore,
     workload_class: WorkloadClassVersionRef,
 ) -> Result<(), StoreError> {
     let success = store
         .create_instance(create_instance_request(
-            "idem-complete-wake-success",
             "instance-complete-wake-success",
             workload_class.clone(),
-            vec![http_route("complete-wake.example.com", None)],
+            vec![http_identity("complete-wake.example.com", None)],
         ))
         .await?;
     let instance_id = success.instance.id.clone();
     let route_binding_id = success.route_bindings[0].id.clone();
-    let waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            instance_id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    assert_eq!(waking.state, InstanceState::Waking);
-    assert_eq!(waking.generation, Generation::new(1));
-
     let target = MaterializationTarget::new("cluster-complete", "apps").expect("valid target");
-    let pending = RecordMaterializationRequest::new(
-        instance_id.clone(),
-        waking.generation,
-        target.clone(),
-        MaterializationState::Pending,
-        BackendGeneration::new(6),
-    );
-    let pending_record = store.record_materialization(pending).await?;
-    assert_eq!(pending_record.instance_generation, Generation::new(1));
-    assert_eq!(pending_record.backend_generation, BackendGeneration::new(6));
-
     let rendered_objects = vec![
         RenderedObjectRef {
             api_version: "apps/v1".to_owned(),
@@ -2519,15 +2376,22 @@ async fn exercise_complete_wake(
             name: "instance-complete-wake-success".to_owned(),
         },
     ];
-    let mut complete = CompleteWakeRequest::new(
-        instance_id.clone(),
-        waking.generation,
-        target.clone(),
-        BackendEndpoint::new("http://10.0.0.20:8080").expect("valid backend"),
-        BackendGeneration::new(7),
-    );
-    complete.rendered_objects = rendered_objects.clone();
-    let completed = store.complete_wake(complete).await?;
+    let mut wake = accept_request(&success.instance, &target, rendered_objects.clone(), vec![]);
+    wake.pending.backend_generation = BackendGeneration::new(6);
+    let waking = store.accept_wake(wake).await?;
+    assert_eq!(waking.state, InstanceState::Waking);
+    assert_eq!(waking.generation, Generation::new(1));
+    let pending_record = store
+        .load_active_materialization(LoadActiveMaterializationRequest::new(
+            instance_id.clone(),
+            target.clone(),
+        ))
+        .await?
+        .expect("the accepted wake has a Pending row");
+    assert_eq!(pending_record.instance_generation, Generation::new(1));
+    assert_eq!(pending_record.backend_generation, BackendGeneration::new(6));
+
+    let completed = complete_wake_of(store, &pending_record, "http://10.0.0.20:8080").await?;
     assert_eq!(completed.instance.id, instance_id);
     assert_eq!(completed.instance.state, InstanceState::Running);
     assert_eq!(completed.instance.generation, Generation::new(2));
@@ -2540,7 +2404,7 @@ async fn exercise_complete_wake(
     assert_eq!(completed.materialization.state, MaterializationState::Ready);
     assert_eq!(
         completed.materialization.backend_generation,
-        BackendGeneration::new(7)
+        BackendGeneration::new(6)
     );
     assert_eq!(
         completed
@@ -2582,37 +2446,15 @@ async fn exercise_complete_wake(
             .is_none(),
         "wrong target must not load ready materialization"
     );
-    let non_ready_target =
-        MaterializationTarget::new("cluster-complete", "pending").expect("valid target");
-    store
-        .record_materialization(RecordMaterializationRequest::new(
-            completed.instance.id.clone(),
-            completed.instance.generation,
-            non_ready_target.clone(),
-            MaterializationState::Pending,
-            BackendGeneration::new(1),
-        ))
-        .await?;
-    assert!(
-        store
-            .load_ready_materialization(LoadReadyMaterializationRequest::new(
-                completed.instance.id.clone(),
-                completed.instance.generation,
-                non_ready_target,
-            ))
-            .await?
-            .is_none(),
-        "non-ready materialization must not load"
-    );
 
-    match store
-        .resolve_route(ResolveRouteRequest::new(
-            http_identity("complete-wake.example.com", None),
-            MaterializationTarget::new("cluster-complete", "apps").unwrap(),
-        ))
-        .await?
+    match resolve_route(
+        store,
+        http_identity("complete-wake.example.com", None),
+        MaterializationTarget::new("cluster-complete", "apps").unwrap(),
+    )
+    .await?
     {
-        RouteResolution::Resolved { entry, .. } => {
+        Some(entry) => {
             assert_eq!(entry.route_binding_id, route_binding_id);
             assert_eq!(entry.instance_id, completed.instance.id);
             assert_eq!(entry.instance_state, InstanceState::Running);
@@ -2621,18 +2463,10 @@ async fn exercise_complete_wake(
                 entry.backend.as_ref().map(BackendEndpoint::uri),
                 Some("http://10.0.0.20:8080")
             );
-            assert_eq!(entry.backend_generation, Some(BackendGeneration::new(7)));
+            assert_eq!(entry.backend_generation, Some(BackendGeneration::new(6)));
         }
-        RouteResolution::Miss { .. } => panic!("route should resolve after complete_wake"),
+        None => panic!("route should resolve after the wake completes"),
     }
-    let dependencies = store
-        .lookup_route_dependencies(RouteDependencyLookup::new(route_binding_id))
-        .await?
-        .expect("route dependencies load after complete_wake");
-    assert_eq!(
-        dependencies.materialization_generation,
-        Some(BackendGeneration::new(7))
-    );
 
     let sleep_started = store
         .begin_sleep(BeginSleepRequest::new(
@@ -2645,13 +2479,28 @@ async fn exercise_complete_wake(
     assert_eq!(sleep_started.instance.generation, Generation::new(3));
     let deleting_materialization = sleep_started
         .materialization
+        .clone()
         .expect("active materialization is marked deleting");
     assert_eq!(
         deleting_materialization.state,
         MaterializationState::Deleting
     );
-    assert_eq!(deleting_materialization.backend, None);
+    assert_eq!(
+        deleting_materialization.backend, completed.materialization.backend,
+        "a draining projection keeps its backend for a revive"
+    );
     assert_eq!(deleting_materialization.rendered_objects, rendered_objects);
+    assert!(
+        store
+            .load_ready_materialization(LoadReadyMaterializationRequest::new(
+                completed.instance.id.clone(),
+                completed.instance.generation,
+                target.clone(),
+            ))
+            .await?
+            .is_none(),
+        "a draining materialization is not Ready"
+    );
     let active = store
         .load_active_materialization(LoadActiveMaterializationRequest::new(
             completed.instance.id.clone(),
@@ -2661,13 +2510,8 @@ async fn exercise_complete_wake(
         .expect("deleting materialization remains active until cleanup finalizes");
     assert_eq!(active.state, MaterializationState::Deleting);
 
-    let sleep_finalized = store
-        .finalize_sleep(FinalizeSleepRequest::new(
-            completed.instance.id.clone(),
-            sleep_started.instance.generation,
-            target.clone(),
-        ))
-        .await?;
+    let sleep_finalized =
+        finish_sleep_of(store, &deleting_materialization, &sleep_started.instance).await?;
     assert_eq!(sleep_finalized.instance.state, InstanceState::Cold);
     assert_eq!(sleep_finalized.instance.generation, Generation::new(4));
     let deleted_materialization = sleep_finalized
@@ -2691,260 +2535,68 @@ async fn exercise_complete_wake(
         "deleted materialization is no longer active"
     );
 
-    let stale_sleep = create_lifecycle_instance(
-        store,
-        workload_class.clone(),
-        "idem-begin-sleep-stale-materialization",
-        "instance-begin-sleep-stale-materialization",
-    )
-    .await?;
-    let stale_sleep_id = stale_sleep.instance.id.clone();
-    let stale_sleep_waking = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            stale_sleep_id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    let stale_sleep_target =
-        MaterializationTarget::new("cluster-complete", "stale-sleep").expect("valid target");
-    let stale_sleep_materialization = store
-        .record_materialization(RecordMaterializationRequest::new(
-            stale_sleep_id.clone(),
-            stale_sleep_waking.generation,
-            stale_sleep_target.clone(),
-            MaterializationState::Ready,
-            BackendGeneration::new(1),
-        ))
-        .await?;
-    assert_eq!(
-        stale_sleep_materialization.instance_generation,
-        Generation::new(1)
-    );
-    let stale_sleep_running = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            stale_sleep_id.clone(),
-            stale_sleep_waking.generation,
-            InstanceState::Running,
-            StateTransitionReason::MaterializationReady,
-        ))
-        .await?;
-    assert_eq!(stale_sleep_running.generation, Generation::new(2));
-    let stale_sleep_error = store
-        .begin_sleep(BeginSleepRequest::new(
-            stale_sleep_id.clone(),
-            stale_sleep_running.generation,
-            stale_sleep_target.clone(),
-        ))
-        .await
-        .expect_err("begin_sleep rejects stale active materialization generation");
-    match stale_sleep_error {
-        StoreError::GenerationConflict { expected, actual } => {
-            assert_eq!(expected, Generation::new(2));
-            assert_eq!(actual, Generation::new(1));
-        }
-        other => panic!("expected stale materialization generation conflict, got {other}"),
-    }
-    let active_after_rejected_sleep = store
-        .load_active_materialization(LoadActiveMaterializationRequest::new(
-            stale_sleep_id,
-            stale_sleep_target,
-        ))
-        .await?
-        .expect("stale materialization remains active after rejected sleep");
-    assert_eq!(
-        active_after_rejected_sleep.state,
-        MaterializationState::Ready
-    );
-    assert_eq!(
-        active_after_rejected_sleep.instance_generation,
-        Generation::new(1)
-    );
-
+    // A completion names the incarnation it woke; an earlier one is refused
+    // and changes nothing.
     let stale = create_lifecycle_instance(
         store,
         workload_class.clone(),
-        "idem-complete-wake-stale",
         "instance-complete-wake-stale",
     )
     .await?;
-    let stale_id = stale.instance.id.clone();
-    store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            stale_id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
     let stale_target =
         MaterializationTarget::new("cluster-complete", "stale").expect("valid target");
+    let stale_pending =
+        accept_projection(store, &stale.instance, &stale_target, vec![], vec![]).await?;
+    let claimed = claim_row(store, &stale_pending, "driver").await?;
+    let mut stale_complete = complete_for_reconciled_pending(&claimed, "http://10.0.0.30:8080");
+    stale_complete.expected_waking_generation = Generation::new(0);
     let stale_error = store
-        .complete_wake(CompleteWakeRequest::new(
-            stale_id.clone(),
-            Generation::new(0),
-            stale_target.clone(),
-            BackendEndpoint::new("http://10.0.0.30:8080").expect("valid backend"),
-            BackendGeneration::new(5),
+        .complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(
+            claimed.id.clone(),
+            "driver",
+            claimed.reconciliation_lease.as_ref().unwrap().attempt,
+            stale_complete,
         ))
         .await
-        .expect_err("stale complete_wake generation is rejected");
-    match stale_error {
-        StoreError::GenerationConflict { expected, actual } => {
-            assert_eq!(expected, Generation::new(0));
-            assert_eq!(actual, Generation::new(1));
-        }
-        other => panic!("expected stale complete_wake generation conflict, got {other}"),
-    }
+        .expect_err("a completion for an earlier incarnation is rejected");
+    assert!(matches!(
+        stale_error,
+        StoreError::NotFound { .. } | StoreError::GenerationConflict { .. }
+    ));
     let stale_after = store
-        .get_instance(GetInstanceRequest::new(stale_id.clone()))
+        .get_instance(GetInstanceRequest::new(stale.instance.id.clone()))
         .await?
-        .expect("stale complete_wake target still exists");
+        .expect("stale completion target still exists");
     assert_eq!(stale_after.state, InstanceState::Waking);
     assert_eq!(stale_after.generation, Generation::new(1));
-    let stale_probe = RecordMaterializationRequest::new(
-        stale_id,
-        Generation::new(1),
-        stale_target,
-        MaterializationState::Pending,
-        BackendGeneration::new(4),
-    );
-    let stale_probe_record = store.record_materialization(stale_probe).await?;
-    assert_eq!(
-        stale_probe_record.backend_generation,
-        BackendGeneration::new(4)
-    );
 
-    let cold = create_lifecycle_instance(
-        store,
-        workload_class.clone(),
-        "idem-complete-wake-cold",
-        "instance-complete-wake-cold",
-    )
-    .await?;
-    let cold_id = cold.instance.id.clone();
+    // A Cold instance has no wake to complete.
+    let cold =
+        create_lifecycle_instance(store, workload_class, "instance-complete-wake-cold").await?;
     let cold_target = MaterializationTarget::new("cluster-complete", "cold").expect("valid target");
     let cold_error = store
-        .complete_wake(CompleteWakeRequest::new(
-            cold_id.clone(),
-            Generation::new(0),
-            cold_target.clone(),
-            BackendEndpoint::new("http://10.0.0.31:8080").expect("valid backend"),
-            BackendGeneration::new(3),
+        .complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(
+            control_plane::materialization_id(&cold.instance.id, &cold_target)
+                .expect("valid materialization ID"),
+            "driver",
+            1,
+            CompleteWakeRequest::new(
+                cold.instance.id.clone(),
+                Generation::new(0),
+                cold_target,
+                BackendEndpoint::new("http://10.0.0.31:8080").expect("valid backend"),
+                BackendGeneration::new(3),
+            ),
         ))
         .await
         .expect_err("cold instances cannot complete wake");
-    assert!(matches!(cold_error, StoreError::InvalidArgument { .. }));
+    assert!(matches!(cold_error, StoreError::NotFound { .. }));
     let cold_after = store
-        .get_instance(GetInstanceRequest::new(cold_id.clone()))
+        .get_instance(GetInstanceRequest::new(cold.instance.id.clone()))
         .await?
-        .expect("cold complete_wake target still exists");
+        .expect("cold completion target still exists");
     assert_eq!(cold_after.state, InstanceState::Cold);
     assert_eq!(cold_after.generation, Generation::new(0));
-    let cold_probe = RecordMaterializationRequest::new(
-        cold_id,
-        Generation::new(0),
-        cold_target,
-        MaterializationState::Pending,
-        BackendGeneration::new(2),
-    );
-    let cold_probe_record = store.record_materialization(cold_probe).await?;
-    assert_eq!(
-        cold_probe_record.backend_generation,
-        BackendGeneration::new(2)
-    );
-
-    let rewind = store
-        .create_instance(create_instance_request(
-            "idem-complete-wake-rewind",
-            "instance-complete-wake-rewind",
-            workload_class,
-            vec![http_route("complete-wake-rewind.example.com", None)],
-        ))
-        .await?;
-    let rewind_id = rewind.instance.id.clone();
-    let rewind_route_binding_id = rewind.route_bindings[0].id.clone();
-    store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            rewind_id.clone(),
-            Generation::new(0),
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested,
-        ))
-        .await?;
-    let rewind_target =
-        MaterializationTarget::new("cluster-complete", "rewind").expect("valid target");
-    let mut old_ready = RecordMaterializationRequest::new(
-        rewind_id.clone(),
-        Generation::new(1),
-        rewind_target.clone(),
-        MaterializationState::Ready,
-        BackendGeneration::new(9),
-    );
-    old_ready.backend = Some(BackendEndpoint::new("http://10.0.0.40:8080").expect("valid backend"));
-    old_ready.rendered_objects = vec![RenderedObjectRef {
-        api_version: "apps/v1".to_owned(),
-        kind: "Deployment".to_owned(),
-        namespace: "rewind".to_owned(),
-        name: "old-ready".to_owned(),
-    }];
-    store.record_materialization(old_ready).await?;
-    let rewind_error = store
-        .complete_wake(CompleteWakeRequest::new(
-            rewind_id.clone(),
-            Generation::new(1),
-            rewind_target.clone(),
-            BackendEndpoint::new("http://10.0.0.41:8080").expect("valid backend"),
-            BackendGeneration::new(8),
-        ))
-        .await
-        .expect_err("complete_wake rejects backend generation rewinds");
-    match rewind_error {
-        StoreError::InvalidArgument { message } => {
-            assert!(message.contains("backend generation rewind"));
-        }
-        other => panic!("expected backend rewind invalid argument, got {other}"),
-    }
-    let rewind_after = store
-        .get_instance(GetInstanceRequest::new(rewind_id.clone()))
-        .await?
-        .expect("rewind complete_wake target still exists");
-    assert_eq!(rewind_after.state, InstanceState::Waking);
-    assert_eq!(rewind_after.generation, Generation::new(1));
-    match store
-        .resolve_route(ResolveRouteRequest::new(
-            http_identity("complete-wake-rewind.example.com", None),
-            MaterializationTarget::new("cluster-complete", "rewind").unwrap(),
-        ))
-        .await?
-    {
-        RouteResolution::Resolved { entry, .. } => {
-            assert_eq!(entry.route_binding_id, rewind_route_binding_id);
-            assert_eq!(entry.instance_state, InstanceState::Waking);
-            assert_eq!(entry.instance_generation, Generation::new(1));
-            assert_eq!(
-                entry.backend.as_ref().map(BackendEndpoint::uri),
-                Some("http://10.0.0.40:8080")
-            );
-            assert_eq!(entry.backend_generation, Some(BackendGeneration::new(9)));
-        }
-        RouteResolution::Miss { .. } => {
-            panic!("route should still resolve to the unchanged old materialization")
-        }
-    }
-    let lower_backend_generation = RecordMaterializationRequest::new(
-        rewind_id,
-        Generation::new(1),
-        rewind_target,
-        MaterializationState::Ready,
-        BackendGeneration::new(8),
-    );
-    let lower_error = store
-        .record_materialization(lower_backend_generation)
-        .await
-        .expect_err("old materialization backend generation remains newer");
-    assert!(matches!(lower_error, StoreError::InvalidArgument { .. }));
 
     Ok(())
 }
@@ -2955,7 +2607,6 @@ async fn exercise_route_bindings(
 ) -> Result<(), StoreError> {
     let route_instance = store
         .create_instance(create_instance_request(
-            "idem-route-instance",
             "instance-routes",
             workload_class,
             vec![],
@@ -2968,14 +2619,12 @@ async fn exercise_route_bindings(
 
     let exact_root = store
         .create_route_binding(create_route_binding_request(
-            "idem-route-exact-root",
             "route-exact-root",
             "instance-routes",
             RouteIdentity::Http {
                 host: RouteHost::exact("App.Routes.Example.COM.").expect("valid host"),
                 path: None,
             },
-            ProtocolRoute::Http,
         ))
         .await?;
     assert_eq!(
@@ -2988,42 +2637,54 @@ async fn exercise_route_bindings(
         .expect("created route binding loads");
     assert_eq!(loaded_exact, exact_root);
 
-    let replayed_exact = store
+    // A repeat that describes the stored binding returns it.
+    let repeated_exact = store
         .create_route_binding(create_route_binding_request(
-            "idem-route-exact-root",
             "route-exact-root",
             "instance-routes",
             RouteIdentity::Http {
                 host: RouteHost::exact("app.routes.example.com").expect("valid host"),
                 path: None,
             },
-            ProtocolRoute::Http,
         ))
         .await?;
-    assert_eq!(replayed_exact, exact_root);
+    assert_eq!(repeated_exact, exact_root);
 
-    let idempotency_conflict = store
-        .create_route_binding(create_route_binding_request(
-            "idem-route-exact-root",
-            "route-conflicting-replay",
+    // Any other request for the binding ID is refused and changes nothing.
+    for (instance_id, identity) in [
+        (
             "instance-routes",
             http_identity("conflict.routes.example.com", None),
-            ProtocolRoute::Http,
-        ))
-        .await
-        .expect_err("same idempotency key with different route payload conflicts");
-    assert!(matches!(
-        idempotency_conflict,
-        StoreError::IdempotencyConflict
-    ));
+        ),
+        ("instance-a", http_identity("app.routes.example.com", None)),
+    ] {
+        let refused = store
+            .create_route_binding(create_route_binding_request(
+                "route-exact-root",
+                instance_id,
+                identity,
+            ))
+            .await
+            .expect_err("a different request for an existing binding ID is refused");
+        assert!(matches!(
+            refused,
+            StoreError::AlreadyExists {
+                resource: "route binding"
+            }
+        ));
+    }
+    assert_eq!(
+        store
+            .get_route_binding(GetRouteBindingRequest::new(exact_root.id.clone()))
+            .await?,
+        Some(exact_root.clone())
+    );
 
     let duplicate_identity = store
         .create_route_binding(create_route_binding_request(
-            "idem-route-duplicate-identity",
             "route-duplicate-identity",
             "instance-routes",
             http_identity("APP.ROUTES.EXAMPLE.COM.", None),
-            ProtocolRoute::Http,
         ))
         .await
         .expect_err("duplicate normalized route identity is rejected");
@@ -3036,11 +2697,9 @@ async fn exercise_route_bindings(
 
     let duplicate_id = store
         .create_route_binding(create_route_binding_request(
-            "idem-route-duplicate-id",
             "route-exact-root",
             "instance-routes",
             http_identity("duplicate-id.routes.example.com", None),
-            ProtocolRoute::Http,
         ))
         .await
         .expect_err("duplicate route binding ID is rejected");
@@ -3053,11 +2712,9 @@ async fn exercise_route_bindings(
 
     let missing_instance = store
         .create_route_binding(create_route_binding_request(
-            "idem-route-missing-instance",
             "route-missing-instance",
             "missing-instance",
             http_identity("missing.routes.example.com", None),
-            ProtocolRoute::Http,
         ))
         .await
         .expect_err("route binding must point at an existing instance");
@@ -3068,54 +2725,32 @@ async fn exercise_route_bindings(
         }
     ));
 
-    let protocol_mismatch = store
-        .create_route_binding(create_route_binding_request(
-            "idem-route-protocol-mismatch",
-            "route-protocol-mismatch",
-            "instance-routes",
-            http_identity("mismatch.routes.example.com", None),
-            ProtocolRoute::TlsSni,
-        ))
-        .await
-        .expect_err("route identity and protocol must be compatible");
-    assert!(matches!(
-        protocol_mismatch,
-        StoreError::InvalidArgument { .. }
-    ));
-
     let exact_api = store
         .create_route_binding(create_route_binding_request(
-            "idem-route-exact-api",
             "route-exact-api",
             "instance-routes",
             http_identity("app.routes.example.com", Some("/api")),
-            ProtocolRoute::Http,
         ))
         .await?;
     let exact_api_v1 = store
         .create_route_binding(create_route_binding_request(
-            "idem-route-exact-api-v1",
             "route-exact-api-v1",
             "instance-routes",
             http_identity("app.routes.example.com", Some("/api/v1")),
-            ProtocolRoute::Http,
         ))
         .await?;
     let wildcard_broad = store
         .create_route_binding(create_route_binding_request(
-            "idem-route-wildcard-broad",
             "route-wildcard-broad",
             "instance-routes",
             RouteIdentity::Http {
                 host: RouteHost::wildcard_suffix("routes.example.com").expect("valid host"),
                 path: None,
             },
-            ProtocolRoute::Http,
         ))
         .await?;
     let wildcard_specific = store
         .create_route_binding(create_route_binding_request(
-            "idem-route-wildcard-specific",
             "route-wildcard-specific",
             "instance-routes",
             RouteIdentity::Http {
@@ -3123,7 +2758,6 @@ async fn exercise_route_bindings(
                     .expect("valid host"),
                 path: None,
             },
-            ProtocolRoute::Http,
         ))
         .await?;
 
@@ -3166,31 +2800,25 @@ async fn exercise_route_bindings(
 
     let sni_exact = store
         .create_route_binding(create_route_binding_request(
-            "idem-route-sni-exact",
             "route-sni-exact",
             "instance-routes",
             sni_identity("DB.Routes.Example.COM."),
-            ProtocolRoute::TlsSni,
         ))
         .await?;
     let sni_wildcard = store
         .create_route_binding(create_route_binding_request(
-            "idem-route-sni-wildcard",
             "route-sni-wildcard",
             "instance-routes",
             RouteIdentity::Sni {
                 host: RouteHost::wildcard_suffix("routes.example.com").expect("valid host"),
             },
-            ProtocolRoute::TlsSni,
         ))
         .await?;
     let duplicate_sni = store
         .create_route_binding(create_route_binding_request(
-            "idem-route-sni-duplicate",
             "route-sni-duplicate",
             "instance-routes",
             sni_identity("db.routes.example.com"),
-            ProtocolRoute::TlsSni,
         ))
         .await
         .expect_err("duplicate normalized SNI identity is rejected");
@@ -3208,20 +2836,16 @@ async fn exercise_route_bindings(
     )
     .await?;
 
-    let miss = store
-        .resolve_route(ResolveRouteRequest::new(
-            http_identity("routes.example.com", None),
-            MaterializationTarget::new("cluster-a", "default").unwrap(),
-        ))
-        .await?;
-    match miss {
-        RouteResolution::Miss { negative_cache } => {
-            assert!(negative_cache.ttl() > Duration::from_secs(0));
-        }
-        RouteResolution::Resolved { entry, .. } => {
-            panic!("base wildcard suffix should not match itself: {entry:?}")
-        }
-    }
+    let miss = resolve_route(
+        store,
+        http_identity("routes.example.com", None),
+        MaterializationTarget::new("cluster-a", "default").unwrap(),
+    )
+    .await?;
+    assert_eq!(
+        miss, None,
+        "a wildcard suffix does not match its own base name"
+    );
 
     assert!(
         store
@@ -3247,23 +2871,208 @@ async fn exercise_route_bindings(
     Ok(())
 }
 
+/// The path a proxy matches for a request identity: `/` when an HTTP request
+/// has none, and nothing for SNI.
+fn request_path(identity: &RouteIdentity) -> &str {
+    match identity {
+        RouteIdentity::Http { path, .. } => path.as_ref().map_or("/", |path| path.as_str()),
+        RouteIdentity::Sni { .. } => "",
+    }
+}
+
+/// Routes one request as a proxy does: the host's rule set from the store,
+/// then the first rule that covers the path.
+async fn resolve_route(
+    store: &PostgresStore,
+    identity: RouteIdentity,
+    target: MaterializationTarget,
+) -> Result<Option<RouteEntry>, StoreError> {
+    let rules = store
+        .resolve_host_rules(ResolveHostRulesRequest::new(
+            identity.kind(),
+            identity.host().clone(),
+            target,
+        ))
+        .await?;
+    Ok(rules
+        .select(request_path(&identity))
+        .map(|rule| rule.entry.clone()))
+}
+
+/// The binding Postgres itself picks for one request: among the bindings whose
+/// host and path cover it, an exact host first, then the longer suffix, then
+/// the longer path prefix.
+const RESOLVE_ONE_REQUEST_SQL: &str = "
+    SELECT route_binding_id FROM route_bindings
+    WHERE identity_kind = $1
+        AND ((host_kind = 'exact' AND host = $2)
+            OR (host_kind = 'wildcard_suffix'
+                AND right($2, octet_length(host) + 1) = '.' || host))
+        AND (path_prefix IS NULL OR path_prefix = '/' OR path_prefix = $3
+            OR (right(path_prefix, 1) = '/' AND starts_with($3, path_prefix))
+            OR starts_with($3, path_prefix || '/'))
+    ORDER BY (host_kind = 'exact') DESC, octet_length(host) DESC,
+        COALESCE(octet_length(path_prefix), 0) DESC, route_binding_id
+    LIMIT 1
+";
+
+/// Asserts that matching a request against the host's rule set picks the
+/// binding Postgres resolves for that request.
+async fn assert_local_match_equals_postgres(
+    store: &PostgresStore,
+    raw: &tokio_postgres::Client,
+    identity: RouteIdentity,
+    context: &str,
+) -> TestResult {
+    let kind = match identity {
+        RouteIdentity::Http { .. } => "http",
+        RouteIdentity::Sni { .. } => "sni",
+    };
+    let resolved: Option<String> = raw
+        .query_opt(
+            RESOLVE_ONE_REQUEST_SQL,
+            &[&kind, &identity.host().as_str(), &request_path(&identity)],
+        )
+        .await?
+        .map(|row| row.get(0));
+    let local = resolve_route(
+        store,
+        identity.clone(),
+        MaterializationTarget::new("target", "apps")?,
+    )
+    .await?
+    .map(|entry| entry.route_binding_id.as_str().to_owned());
+    assert_eq!(local, resolved, "{context}: {identity:?}");
+    Ok(())
+}
+
+/// A deterministic generator, so a failure names the round that produced it.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % bound as u64) as usize
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len())]
+    }
+}
+
+/// Random binding sets over nested hosts and overlapping path prefixes, each
+/// checked with random requests.
+async fn local_matching_equals_postgres_for_random_binding_sets(
+    store: &PostgresStore,
+    raw: &tokio_postgres::Client,
+    instance_id: &str,
+) -> TestResult {
+    let exact_hosts = [
+        "prop.example.net",
+        "a.prop.example.net",
+        "b.a.prop.example.net",
+        "c.b.a.prop.example.net",
+        "ab.prop.example.net",
+    ];
+    let suffixes = [
+        "prop.example.net",
+        "a.prop.example.net",
+        "b.a.prop.example.net",
+        "ab.prop.example.net",
+    ];
+    let prefixes = [
+        None,
+        Some("/"),
+        Some("/a"),
+        Some("/a/"),
+        Some("/a/b"),
+        Some("/ab"),
+        Some("/a/%_"),
+    ];
+    let paths = [
+        "/", "/a", "/a/", "/a/b", "/a/b/c", "/ab", "/abc", "/b", "/a/%_", "/a/xy",
+    ];
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    for round in 0..40 {
+        let mut identities: Vec<RouteIdentity> = Vec::new();
+        for _ in 0..random.below(14) {
+            let host = if random.below(2) == 0 {
+                RouteHost::exact(random.pick(&exact_hosts))?
+            } else {
+                RouteHost::wildcard_suffix(random.pick(&suffixes))?
+            };
+            let identity = if random.below(4) == 0 {
+                RouteIdentity::Sni { host }
+            } else {
+                RouteIdentity::Http {
+                    host,
+                    path: random.pick(&prefixes).map(PathPrefix::new).transpose()?,
+                }
+            };
+            if !identities.contains(&identity) {
+                identities.push(identity);
+            }
+        }
+        let mut bindings = Vec::new();
+        for (index, identity) in identities.iter().enumerate() {
+            let id = format!("prop-{round}-{index}");
+            bindings.push(
+                store
+                    .create_route_binding(create_route_binding_request(
+                        &id,
+                        instance_id,
+                        identity.clone(),
+                    ))
+                    .await?
+                    .id,
+            );
+        }
+        for _ in 0..24 {
+            let host = RouteHost::exact(random.pick(&exact_hosts))?;
+            let request = if random.below(4) == 0 {
+                RouteIdentity::Sni { host }
+            } else {
+                RouteIdentity::Http {
+                    host,
+                    path: Some(PathPrefix::new(*random.pick(&paths))?),
+                }
+            };
+            assert_local_match_equals_postgres(
+                store,
+                raw,
+                request,
+                &format!("round {round} with {identities:?}"),
+            )
+            .await?;
+        }
+        for binding in bindings {
+            store
+                .delete_route_binding(DeleteRouteBindingRequest::new(binding))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn assert_resolves_to(
     store: &PostgresStore,
     identity: RouteIdentity,
     expected_route_binding_id: &RouteBindingId,
 ) -> Result<(), StoreError> {
-    match store
-        .resolve_route(ResolveRouteRequest::new(
-            identity,
-            MaterializationTarget::new("cluster-a", "default").unwrap(),
-        ))
-        .await?
+    match resolve_route(
+        store,
+        identity,
+        MaterializationTarget::new("cluster-a", "default").unwrap(),
+    )
+    .await?
     {
-        RouteResolution::Resolved { entry, .. } => {
+        Some(entry) => {
             assert_eq!(&entry.route_binding_id, expected_route_binding_id);
             Ok(())
         }
-        RouteResolution::Miss { .. } => panic!("route should resolve"),
+        None => panic!("route should resolve"),
     }
 }
 
@@ -3275,9 +3084,7 @@ fn workload_class(class_id: &str, version: u64) -> WorkloadClassVersion {
             WorkloadClassId::new(class_id).expect("valid workload class ID"),
             Generation::new(version),
         ),
-        template_generation: Generation::new(1),
         template: workload_manifest_template(),
-        default_values: BTreeMap::from([("image".to_owned(), image.clone())]),
         value_schema: WorkloadValueSchema::new(false)
             .with_field("tenant", WorkloadValueFieldRule::required())
             .with_field(
@@ -3345,12 +3152,14 @@ fn workload_manifest_template() -> ManifestTemplate {
                     value: TemplateText::instance_value("tenant"),
                 }],
             },
+            termination_grace_period_seconds: None,
         },
         sidecar: SidecarTemplate {
             name: "sleepypods-sidecar".to_owned(),
             image: TemplateText::literal("sleepypods/sidecar:test"),
             listen_port: 15000,
             mode: None,
+            app_protocol: Default::default(),
         },
         service: Some(ServiceTemplate {
             name: composed_text("svc-", "tenant"),
@@ -3373,13 +3182,20 @@ fn composed_text(prefix: &str, field: &str) -> TemplateText {
 }
 
 fn create_instance_request(
-    idempotency_key: &str,
     instance_id: &str,
     workload_class: WorkloadClassVersionRef,
-    route_bindings: Vec<RouteBindingSpec>,
+    route_identities: Vec<RouteIdentity>,
 ) -> CreateInstanceRequest {
+    let route_bindings = route_identities
+        .into_iter()
+        .enumerate()
+        .map(|(index, identity)| InstanceRoute {
+            id: RouteBindingId::new(format!("{instance_id}:route:{}", index + 1))
+                .expect("valid route binding ID"),
+            identity,
+        })
+        .collect();
     CreateInstanceRequest::new(
-        IdempotencyKey::new(idempotency_key).expect("valid idempotency key"),
         InstanceId::new(instance_id).expect("valid instance ID"),
         workload_class,
     )
@@ -3391,18 +3207,14 @@ fn create_instance_request(
 }
 
 fn create_route_binding_request(
-    idempotency_key: &str,
     route_binding_id: &str,
     instance_id: &str,
     identity: RouteIdentity,
-    protocol: ProtocolRoute,
 ) -> CreateRouteBindingRequest {
     CreateRouteBindingRequest::new(
-        IdempotencyKey::new(idempotency_key).expect("valid idempotency key"),
         RouteBindingId::new(route_binding_id).expect("valid route binding ID"),
         InstanceId::new(instance_id).expect("valid instance ID"),
         identity,
-        protocol,
     )
 }
 
@@ -3417,25 +3229,6 @@ fn sni_identity(host: &str) -> RouteIdentity {
     RouteIdentity::Sni {
         host: RouteHost::exact(host).expect("valid host"),
     }
-}
-
-fn http_route(host: &str, path: Option<&str>) -> RouteBindingSpec {
-    RouteBindingSpec::new(
-        RouteIdentity::Http {
-            host: RouteHost::exact(host).expect("valid host"),
-            path: path.map(|path| PathPrefix::new(path).expect("valid path prefix")),
-        },
-        ProtocolRoute::Http,
-    )
-}
-
-fn sni_route(host: &str) -> RouteBindingSpec {
-    RouteBindingSpec::new(
-        RouteIdentity::Sni {
-            host: RouteHost::exact(host).expect("valid host"),
-        },
-        ProtocolRoute::TlsSni,
-    )
 }
 
 fn object_ref(api_version: &str, kind: &str, namespace: &str, name: &str) -> RenderedObjectRef {
@@ -3555,7 +3348,6 @@ async fn phase5_contracts(store: &PostgresStore, config: &PostgresStoreConfig) -
         .await?;
     phase5_single_slot_pool_and_cancelled_migration(config, &class).await?;
     phase5_reservation_concurrency(store, config, &class).await?;
-    phase5_idempotency_lifetime(store, config, &class).await?;
     phase5_route_scale_snapshot_and_target(store, config, &class).await?;
     Ok(())
 }
@@ -3567,7 +3359,15 @@ async fn phase5_single_slot_pool_and_cancelled_migration(
     let mut config = config.clone();
     config.max_connections = 1;
     config.pool_wait_timeout = Duration::from_millis(100);
-    let store = PostgresStore::connect(&config).await?;
+    // One attempt, so the checkout budget alone bounds the call.
+    let store =
+        PostgresStore::connect(&config)
+            .await?
+            .with_retry_policy(control_plane::RetryPolicy::new(
+                1,
+                Duration::ZERO,
+                Duration::ZERO,
+            ));
     // The old nested checkout deadlocked on the already-held only slot.
     tokio::time::timeout(
         Duration::from_secs(2),
@@ -3616,27 +3416,40 @@ async fn phase5_reservation_concurrency(
     config: &PostgresStoreConfig,
     class: &WorkloadClassVersion,
 ) -> TestResult {
+    let target = MaterializationTarget::new("phase5", "apps")?;
     let mut requests = Vec::new();
-    for index in 0..26 {
+    for index in 0..28 {
         let id = format!("phase5-reservation-{index}");
-        let instance = create_lifecycle_instance(store, class.reference.clone(), &id, &id)
+        let instance = create_lifecycle_instance(store, class.reference.clone(), &id)
             .await?
             .instance;
-        let mut request = RecordMaterializationRequest::new(
-            instance.id,
-            instance.generation,
-            MaterializationTarget::new("phase5", "apps")?,
-            MaterializationState::Pending,
-            BackendGeneration::new(1),
-        );
-        request.rendered_objects = vec![object_ref("v1", "Service", "apps", &id)];
-        request.exclusivity_keys = vec![RenderedExclusivityKey::new("disk", &id)];
-        requests.push(request);
+        requests.push(accept_request(
+            &instance,
+            &target,
+            vec![object_ref("v1", "Service", "apps", &id)],
+            vec![RenderedExclusivityKey::new("disk", &id)],
+        ));
     }
-    let held = store.record_materialization(requests[0].clone()).await?;
+    let accept = |request: control_plane::materialization::AcceptWakeRequest| {
+        let store = store.clone();
+        async move {
+            let id = request.pending.instance_id.clone();
+            store.accept_wake(request).await?;
+            Ok::<_, StoreError>(
+                store
+                    .load_active_materialization(LoadActiveMaterializationRequest::new(
+                        id,
+                        MaterializationTarget::new("phase5", "apps").unwrap(),
+                    ))
+                    .await?
+                    .expect("an accepted wake has a Pending row"),
+            )
+        }
+    };
+    let held = accept(requests[0].clone()).await?;
     let mut raw = raw_client(config).await?;
     let transaction = raw.transaction().await?;
-    transaction.execute("UPDATE materializations SET updated_at_unix_millis = updated_at_unix_millis + 1 WHERE materialization_id = $1", &[&held.id.as_str()]).await?;
+    transaction.execute("UPDATE materializations SET failure_count = failure_count WHERE materialization_id = $1", &[&held.id.as_str()]).await?;
     let legacy = raw_client(config).await?;
     legacy
         .batch_execute("SET lock_timeout = '100ms'; BEGIN")
@@ -3654,62 +3467,71 @@ async fn phase5_reservation_concurrency(
     for request in &requests[1..24] {
         let store = store.clone();
         let request = request.clone();
-        tasks.spawn(async move { store.record_materialization(request).await });
+        tasks.spawn(async move { store.accept_wake(request).await });
     }
-    tokio::time::timeout(Duration::from_secs(2), async {
+    // An accept that waited for the held row would wait until the 30-second
+    // statement timeout. The bound sits below that and well above the two
+    // seconds the accepts take when every round trip costs 140ms, as on an
+    // I/O-bound CI database.
+    tokio::time::timeout(Duration::from_secs(20), async {
         while let Some(result) = tasks.join_next().await {
             result.unwrap().unwrap();
         }
     })
-    .await?;
+    .await
+    .map_err(|_| "an accept waited for the unrelated held row")?;
     let elapsed = started.elapsed();
     transaction.rollback().await?;
     // Two transactions racing to acquire one key must produce one owner.
     let mut left = requests[24].clone();
     let mut right = requests[25].clone();
-    left.exclusivity_keys = vec![RenderedExclusivityKey::new("disk", "shared-race")];
-    right.exclusivity_keys = left.exclusivity_keys.clone();
-    let (left, right) = tokio::join!(
-        store.record_materialization(left),
-        store.record_materialization(right)
-    );
+    left.pending.exclusivity_keys = vec![RenderedExclusivityKey::new("disk", "shared-race")];
+    right.pending.exclusivity_keys = left.pending.exclusivity_keys.clone();
+    let (left, right) = tokio::join!(store.accept_wake(left), store.accept_wake(right));
     assert_eq!(usize::from(left.is_ok()) + usize::from(right.is_ok()), 1);
     assert!(matches!(
         left.as_ref().err().or(right.as_ref().err()),
         Some(StoreError::ExclusivityConflict { .. })
     ));
     // An object has one Kubernetes API-group identity across API versions.
-    let mut other_version = requests[25].clone();
-    other_version.exclusivity_keys.clear();
-    other_version.rendered_objects = vec![object_ref(
-        "apps/v1",
-        "Deployment",
-        "apps",
-        "shared-version",
-    )];
-    let mut owner = requests[24].clone();
-    owner.exclusivity_keys.clear();
-    owner.rendered_objects = vec![object_ref(
+    let mut owner = requests[26].clone();
+    owner.pending.exclusivity_keys.clear();
+    owner.pending.rendered_objects = vec![object_ref(
         "apps/v1beta1",
         "Deployment",
         "apps",
         "shared-version",
     )];
-    store.record_materialization(owner).await?;
+    let mut other_version = requests[27].clone();
+    other_version.pending.exclusivity_keys.clear();
+    other_version.pending.rendered_objects = vec![object_ref(
+        "apps/v1",
+        "Deployment",
+        "apps",
+        "shared-version",
+    )];
+    store.accept_wake(owner).await?;
     assert!(matches!(
-        store.record_materialization(other_version).await,
+        store.accept_wake(other_version).await,
         Err(StoreError::InvalidArgument { .. })
     ));
     // Renewal and release preserve state age; retry queue placement is separate.
     let age_before: i64 = raw.query_one("SELECT state_entered_at_unix_millis FROM materializations WHERE materialization_id = $1", &[&held.id.as_str()]).await?.get(0);
-    store
-        .claim_materialization_reconciliation(ClaimMaterializationReconciliationRequest::new(
-            held.id.clone(),
-            "age-owner",
-            Duration::from_secs(60),
-        ))
-        .await?
-        .unwrap();
+    raw.execute(
+        "UPDATE materializations SET next_attempt_at_unix_millis = 0 WHERE materialization_id = $1",
+        &[&held.id.as_str()],
+    )
+    .await?;
+    let claimed = claim_next(
+        store,
+        MaterializationState::Pending,
+        &held.target,
+        "age-owner",
+        Duration::from_secs(60),
+    )
+    .await?
+    .unwrap();
+    assert_eq!(claimed.id, held.id, "the earliest due row is claimed first");
     store
         .renew_materialization_reconciliation_lease(
             RenewMaterializationReconciliationLeaseRequest::new(
@@ -3738,131 +3560,15 @@ async fn phase5_reservation_concurrency(
     Ok(())
 }
 
-async fn phase5_idempotency_lifetime(
-    store: &PostgresStore,
-    config: &PostgresStoreConfig,
-    class: &WorkloadClassVersion,
-) -> TestResult {
-    let request = create_instance_request(
-        "phase5-permanent",
-        "phase5-permanent",
-        class.reference.clone(),
-        vec![],
-    );
-    let created = store.create_instance(request.clone()).await?;
-    let deleting = store
-        .compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(
-            created.instance.id.clone(),
-            created.instance.generation,
-            InstanceState::Deleting,
-            StateTransitionReason::DeleteRequested,
-        ))
-        .await?;
-    store
-        .delete_instance(DeleteInstanceRequest::new(deleting.id))
-        .await?;
-    assert!(matches!(
-        store.create_instance(request.clone()).await,
-        Err(StoreError::IdempotencyResourceDeleted {
-            resource: "instance"
-        })
-    ));
-    let recreated = create_instance_request(
-        "phase5-recreated",
-        "phase5-permanent",
-        class.reference.clone(),
-        vec![],
-    );
-    store.create_instance(recreated).await?;
-    assert!(
-        matches!(
-            store.create_instance(request).await,
-            Err(StoreError::IdempotencyResourceDeleted { .. })
-        ),
-        "old key never replays a same-name replacement"
-    );
-    let route = create_route_binding_request(
-        "phase5-route-key",
-        "phase5-route",
-        "phase5-permanent",
-        http_identity("phase5.example.com", None),
-        ProtocolRoute::Http,
-    );
-    store.create_route_binding(route.clone()).await?;
-    store
-        .delete_route_binding(DeleteRouteBindingRequest::new(
-            route.route_binding_id.clone(),
-        ))
-        .await?;
-    assert!(matches!(
-        store.create_route_binding(route).await,
-        Err(StoreError::IdempotencyResourceDeleted {
-            resource: "route binding"
-        })
-    ));
-    let mut finite = config.clone();
-    finite.idempotency_retention = Some(Duration::from_secs(60));
-    let finite_store = PostgresStore::connect(&finite).await?;
-    let finite_request = create_instance_request(
-        "phase5-finite",
-        "phase5-finite",
-        class.reference.clone(),
-        vec![],
-    );
-    finite_store.create_instance(finite_request.clone()).await?;
-    let raw = raw_client(config).await?;
-    let before = raw.query_one("SELECT created_at_unix_millis, expires_at_unix_millis FROM idempotency_records WHERE idempotency_key = 'phase5-finite'", &[]).await?;
-    let expiry: i64 = before.get(1);
-    let created_at: i64 = before.get(0);
-    assert!((59_999..=60_001).contains(&(expiry - created_at)));
-    finite_store.create_instance(finite_request.clone()).await?;
-    assert_eq!(expiry, raw.query_one("SELECT expires_at_unix_millis FROM idempotency_records WHERE idempotency_key = 'phase5-finite'", &[]).await?.get::<_, i64>(0));
-    assert_eq!(finite_store.expire_idempotency_records(1).await?, 0);
-    raw.execute("UPDATE idempotency_records SET expires_at_unix_millis = 0 WHERE idempotency_key IN ('phase5-finite', 'phase5-route-key')", &[]).await?;
-    assert_eq!(store.expire_idempotency_records(1).await?, 1);
-    assert_eq!(store.expire_idempotency_records(1).await?, 1);
-    assert_eq!(store.expire_idempotency_records(1).await?, 0);
-    assert_eq!(
-        raw.query_one(
-            "SELECT count(*) FROM idempotency_records WHERE idempotency_key = 'phase5-permanent'",
-            &[]
-        )
-        .await?
-        .get::<_, i64>(0),
-        1
-    );
-    // A key is reusable after its explicit window expires, with a different
-    // resource ID so live-resource uniqueness remains independently enforced.
-    let changed = create_instance_request(
-        "phase5-finite",
-        "phase5-after-expiry",
-        class.reference.clone(),
-        vec![],
-    );
-    assert!(
-        !finite_store
-            .create_instance(changed)
-            .await?
-            .idempotency_replayed
-    );
-    eprintln!("phase5 idempotency_lifetime passed; permanent tombstones, fixed opt-in expiry, bounded GC, replay after ID replacement");
-    Ok(())
-}
-
 async fn phase5_route_scale_snapshot_and_target(
     store: &PostgresStore,
     config: &PostgresStoreConfig,
     class: &WorkloadClassVersion,
 ) -> TestResult {
-    let request = create_instance_request(
-        "phase5-routing",
-        "phase5-routing",
-        class.reference.clone(),
-        vec![],
-    );
+    let request = create_instance_request("phase5-routing", class.reference.clone(), vec![]);
     let instance = store.create_instance(request).await?.instance;
     let mut raw = raw_client(config).await?;
-    raw.execute("INSERT INTO route_bindings(route_binding_id, instance_id, identity_key, identity_kind, host_kind, host, protocol) SELECT 'bulk-'||n, $1, 'bulk-'||n, 'http', 'exact', 'bulk-'||n||'.example.net', 'http' FROM generate_series(1, 100000) n", &[&instance.id.as_str()]).await?;
+    raw.execute("INSERT INTO route_bindings(route_binding_id, instance_id, identity_key, identity_kind, host_kind, host) SELECT 'bulk-'||n, $1, 'bulk-'||n, 'http', 'exact', 'bulk-'||n||'.example.net' FROM generate_series(1, 100000) n", &[&instance.id.as_str()]).await?;
     let rules = [
         (
             "broad",
@@ -3895,11 +3601,9 @@ async fn phase5_route_scale_snapshot_and_target(
     for (name, identity) in &rules {
         store
             .create_route_binding(create_route_binding_request(
-                &format!("key-{name}"),
                 name,
                 instance.id.as_str(),
                 identity.clone(),
-                ProtocolRoute::Http,
             ))
             .await?;
     }
@@ -3918,51 +3622,45 @@ async fn phase5_route_scale_snapshot_and_target(
             Some("/api/v1/users"),
             Some("/api/%_/child"),
         ] {
-            let identity = http_identity(host, path);
-            let expected = rules
-                .iter()
-                .filter_map(|(name, rule)| {
-                    control_plane::route::route_match_score(rule, &identity)
-                        .map(|score| (score, *name))
-                })
-                .max_by_key(|(score, _)| *score);
-            match store
-                .resolve_route(ResolveRouteRequest::new(
-                    identity,
-                    MaterializationTarget::new("target", "apps")?,
-                ))
-                .await?
-            {
-                RouteResolution::Resolved { entry, .. } => assert_eq!(
-                    Some(entry.route_binding_id.as_str()),
-                    expected.map(|(_, name)| name)
-                ),
-                RouteResolution::Miss { .. } => assert!(expected.is_none()),
-            }
+            assert_local_match_equals_postgres(
+                store,
+                &raw,
+                http_identity(host, path),
+                "fixed rules among 100k unrelated routes",
+            )
+            .await?;
         }
     }
-    let running = wake_to_running(store, instance.id.clone()).await?;
-    for (cluster, generation, uri) in [
-        ("target", 1, "http://127.0.0.1:8081"),
-        ("other", 99, "http://127.0.0.1:8082"),
-    ] {
-        let mut materialization = RecordMaterializationRequest::new(
-            instance.id.clone(),
-            running.generation,
-            MaterializationTarget::new(cluster, "apps")?,
-            MaterializationState::Ready,
-            BackendGeneration::new(generation),
-        );
-        materialization.backend = Some(BackendEndpoint::new(uri)?);
-        store.record_materialization(materialization).await?;
-    }
-    let lookup = ResolveRouteRequest::new(
-        http_identity("app.customer.example.net", None),
-        MaterializationTarget::new("target", "apps")?,
-    );
-    let resolution = store.resolve_route(lookup.clone()).await?;
+    local_matching_equals_postgres_for_random_binding_sets(store, &raw, instance.id.as_str())
+        .await?;
+    // The instance runs in one target; a lookup for another target sees no backend.
+    let pending = accept_projection(
+        store,
+        &instance,
+        &MaterializationTarget::new("target", "apps")?,
+        vec![],
+        vec![],
+    )
+    .await?;
+    complete_wake_of(store, &pending, "http://127.0.0.1:8081").await?;
+    assert!(matches!(
+        resolve_route(
+            store,
+            http_identity("app.customer.example.net", None),
+            MaterializationTarget::new("other", "apps").unwrap(),
+        )
+        .await?,
+        Some(entry) if entry.backend.is_none()
+    ));
+    let lookup = || {
+        resolve_route(
+            store,
+            http_identity("app.customer.example.net", None),
+            MaterializationTarget::new("target", "apps").unwrap(),
+        )
+    };
     assert!(
-        matches!(resolution, RouteResolution::Resolved { entry, .. } if entry.backend.as_ref().unwrap().uri() == "http://127.0.0.1:8081")
+        matches!(lookup().await?, Some(entry) if entry.backend.as_ref().unwrap().uri() == "http://127.0.0.1:8081")
     );
     // During a concurrent uncommitted cascade the complete pre-delete snapshot
     // remains usable; after commit resolution is a miss, never NotFound.
@@ -3973,224 +3671,66 @@ async fn phase5_route_scale_snapshot_and_target(
             &[&instance.id.as_str()],
         )
         .await?;
-    assert!(matches!(
-        store.resolve_route(lookup.clone()).await?,
-        RouteResolution::Resolved { .. }
-    ));
+    assert!(lookup().await?.is_some());
     deletion.commit().await?;
-    assert!(matches!(
-        store.resolve_route(lookup).await?,
-        RouteResolution::Miss { .. }
-    ));
-    eprintln!("phase5 route_scale_snapshot_and_target passed; matcher parity over 100k routes, correct target backend, atomic delete/miss");
+    assert_eq!(lookup().await?, None);
+    eprintln!("phase5 route_scale_snapshot_and_target passed; local matching equals Postgres resolution over 100k routes and random binding sets, correct target backend, atomic delete/miss");
     Ok(())
 }
 
+/// The schema applies in one transaction: a failure leaves nothing behind, a
+/// repeat changes nothing, and a recorded migration under another name stops
+/// the store from starting.
 #[tokio::test]
-async fn postgres_migration_backfill_and_collision_rejection() -> TestResult {
+async fn postgres_migrations_apply_atomically_once_and_fail_closed() -> TestResult {
     let Ok(base_url) = std::env::var("SLEEPYPODS_POSTGRES_URL") else {
-        eprintln!("skipping Postgres migration backfill; SLEEPYPODS_POSTGRES_URL is unset");
+        eprintln!("skipping Postgres migrations; SLEEPYPODS_POSTGRES_URL is unset");
         return Ok(());
     };
     let admin = raw_client(&PostgresStoreConfig::new(&base_url)?).await?;
-    for conflicting in [false, true] {
-        let schema = unique_schema_name();
-        admin
-            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+    let schema = unique_schema_name();
+    admin
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await?;
+    let config = PostgresStoreConfig::new(connection_url_with_search_path(&base_url, &schema))?;
+    let raw = raw_client(&config).await?;
+    let result = async {
+        // An object the schema would create makes the migration fail midway.
+        raw.batch_execute("CREATE TABLE http01_challenges (host text)")
             .await?;
-        let config = PostgresStoreConfig::new(connection_url_with_search_path(&base_url, &schema))?;
-        let raw = raw_client(&config).await?;
-        raw.batch_execute("CREATE TABLE control_plane_schema_migrations (version integer PRIMARY KEY, name text NOT NULL)").await?;
-        for (version, name, sql) in [
-            (
-                1,
-                "initial_control_plane_store",
-                include_str!("../migrations/0001_initial_control_plane_store.sql"),
-            ),
-            (
-                2,
-                "workload_class_value_schema",
-                include_str!("../migrations/0002_workload_class_value_schema.sql"),
-            ),
-            (
-                3,
-                "workload_class_manifest_template",
-                include_str!("../migrations/0003_workload_class_manifest_template.sql"),
-            ),
-            (
-                4,
-                "workload_class_sleep_policy",
-                include_str!("../migrations/0004_workload_class_sleep_policy.sql"),
-            ),
-            (
-                5,
-                "workload_class_exclusivity_keys",
-                include_str!("../migrations/0005_workload_class_exclusivity_keys.sql"),
-            ),
-            (
-                6,
-                "materialization_reconciliation_leases",
-                include_str!("../migrations/0006_materialization_reconciliation_leases.sql"),
-            ),
-        ] {
-            raw.batch_execute(sql).await?;
-            raw.execute(
-                "INSERT INTO control_plane_schema_migrations VALUES ($1, $2)",
-                &[&version, &name],
-            )
-            .await?;
-        }
-        raw.batch_execute("INSERT INTO workload_class_versions(class_id,version,template_generation,default_values,value_schema,manifest_template,sleep_policy,exclusivity_keys) VALUES ('legacy',1,1,'{}','{}','{}','{}','[]');
-            INSERT INTO instances(instance_id,workload_class_id,workload_class_version,values,state,generation) VALUES ('legacy-owner','legacy',1,'{}','waking',1), ('legacy-contender','legacy',1,'{}','waking',1);
-            INSERT INTO materializations(materialization_id,instance_id,instance_generation,cluster_id,namespace,state,backend_generation,rendered_objects,exclusivity_keys,updated_at_unix_millis) VALUES ('legacy-mat','legacy-owner',1,'cluster','one','deleting',1,'[{\"api_version\":\"v1\",\"kind\":\"PersistentVolume\",\"namespace\":\"one\",\"name\":\"disk\"}]','[{\"name\":\"disk\",\"value\":\"one\"},{\"name\":\"disk\",\"value\":\"one\"}]',(extract(epoch from clock_timestamp())*1000)::bigint+60000);
-            INSERT INTO idempotency_records(idempotency_key,operation,request_fingerprint,resource_id) VALUES ('legacy-deleted','create_instance','{}','absent');").await?;
-        raw.batch_execute("INSERT INTO instances(instance_id,workload_class_id,workload_class_version,values,state,generation) VALUES ('legacy-stale-pending','legacy',1,'{}','waking',3);
-            INSERT INTO materializations(materialization_id,instance_id,instance_generation,cluster_id,namespace,state,backend_generation,rendered_objects,exclusivity_keys) VALUES ('legacy-stale-mat','legacy-stale-pending',1,'cluster','one','pending',1,'[]','[]')").await?;
-        if conflicting {
-            raw.batch_execute("INSERT INTO materializations(materialization_id,instance_id,instance_generation,cluster_id,namespace,state,backend_generation,rendered_objects,exclusivity_keys) VALUES ('conflicting-mat','legacy-contender',1,'cluster','two','pending',1,'[{\"api_version\":\"v1\",\"kind\":\"PersistentVolume\",\"namespace\":\"two\",\"name\":\"disk\"}]','[]')").await?;
-            assert!(
-                PostgresStore::connect(&config).await.is_err(),
-                "backfill must reject duplicate PV ownership across namespaces"
-            );
-            let versions: i64 = raw
-                .query_one("SELECT count(*) FROM control_plane_schema_migrations", &[])
-                .await?
-                .get(0);
-            assert_eq!(versions, 6, "failed migration must not record completion");
-            let table: Option<String> = raw
-                .query_one(
-                    "SELECT to_regclass('materialization_object_reservations')::text",
-                    &[],
-                )
-                .await?
-                .get(0);
-            assert!(table.is_none(), "failed migration must roll back its DDL");
-        } else {
-            let store = PostgresStore::connect(&config).await?;
-            let stale = raw.query_one("SELECT i.state, i.generation, m.state AS materialization_state, m.projection_generation FROM instances i JOIN materializations m USING(instance_id) WHERE i.instance_id = 'legacy-stale-pending'", &[]).await?;
-            assert_eq!(stale.get::<_, String>("state"), "failed");
-            assert_eq!(stale.get::<_, i64>("generation"), 4);
-            assert_eq!(stale.get::<_, String>("materialization_state"), "deleting");
-            assert_eq!(stale.get::<_, i64>("projection_generation"), 2);
-            // The raw migration fixture uses skeletal class JSON. Attach the
-            // ordinary typed class fixture before testing a real fresh wake.
-            let recover_class = workload_class("legacy-recover", 1);
-            store
-                .create_workload_class_version(CreateWorkloadClassVersionRequest::new(
-                    recover_class.clone(),
-                ))
-                .await?;
-            raw.execute("UPDATE instances SET workload_class_id = 'legacy-recover', values = '{\"tenant\":\"legacy-recovered\",\"image\":\"example/app:1\"}' WHERE instance_id = 'legacy-stale-pending'", &[]).await?;
-            let recovered_store = std::sync::Arc::new(store.clone());
-            let recover_target = MaterializationTarget::new("cluster", "one")?;
-            let recover_materializer = control_plane::materializer::KubernetesMaterializer::new(
-                LifecycleKubernetes::default(),
-            );
-            let driver = control_plane::MaterializationReconciler::new(
-                recovered_store.clone(),
-                recover_materializer.clone(),
-                recover_target.clone(),
-                Default::default(),
-                sleepypods_observability::recorder::ObservabilityRecorder::noop(),
-            );
-            driver.run_once().await;
-            assert!(store
-                .load_active_materialization(LoadActiveMaterializationRequest::new(
-                    InstanceId::new("legacy-stale-pending")?,
-                    recover_target.clone()
-                ))
-                .await?
-                .is_none());
-            use control_plane::api::pb::proxy_control_plane_server::ProxyControlPlane;
-            let recover_api = control_plane::api::StoreBackedProxyApi::new(
-                recovered_store,
-                recover_materializer,
-                recover_target,
-            );
-            recover_api
-                .wake_instance(tonic::Request::new(
-                    control_plane::api::pb::ProxyWakeInstanceRequest {
-                        instance_id: "legacy-stale-pending".to_owned(),
-                        expected_generation: 4,
-                        backend_generation: None,
-                    },
-                ))
-                .await?;
-            driver.run_once().await;
-            assert_eq!(
-                store
-                    .get_instance(GetInstanceRequest::new(InstanceId::new(
-                        "legacy-stale-pending"
-                    )?))
-                    .await?
-                    .unwrap()
-                    .state,
-                InstanceState::Running
-            );
-            let legacy_orphan = raw.query_one("SELECT state, generation FROM instances WHERE instance_id = 'legacy-contender'", &[]).await?;
-            assert_eq!(
-                legacy_orphan.get::<_, String>("state"),
-                "failed",
-                "old unaccepted Waking gap becomes an explicit retryable terminal result"
-            );
-            assert_eq!(legacy_orphan.get::<_, i64>("generation"), 2);
-            let legacy_projection: i64 = raw.query_one("SELECT projection_generation FROM materializations WHERE materialization_id = 'legacy-mat'", &[]).await?.get(0);
-            assert_eq!(
-                legacy_projection, 1,
-                "legacy Deleting ownership stamp remains unchanged"
-            );
-            let retired = raw.execute("INSERT INTO instances(instance_id, workload_class_id, workload_class_version, values, state, generation) VALUES ('absent', 'legacy', 1, '{}', 'cold', 0)", &[]).await.expect_err("known legacy deleted ID is retired rather than assigned a guessable zero revision");
-            assert_eq!(
-                retired.as_db_error().unwrap().message(),
-                "instance_id_retired"
-            );
-            let row = raw
-                .query_one(
-                    "SELECT namespace FROM materialization_object_reservations WHERE materialization_id = 'legacy-mat'",
-                    &[],
-                )
-                .await?;
-            assert_eq!(
-                row.get::<_, String>(0),
-                "",
-                "PV reservations are cluster scoped"
-            );
-            assert_eq!(
-                raw.query_one("SELECT count(*) FROM materialization_key_reservations", &[])
-                    .await?
-                    .get::<_, i64>(0),
-                1,
-                "duplicate refs within one materialization normalize"
-            );
-            assert!(raw.query_one("SELECT resource_deleted_at_unix_millis IS NOT NULL AND expires_at_unix_millis IS NULL FROM idempotency_records", &[]).await?.get::<_, bool>(0));
-            let row = raw.query_one("SELECT drain_not_before_unix_millis > state_entered_at_unix_millis, next_attempt_at_unix_millis = drain_not_before_unix_millis FROM materializations WHERE materialization_id = 'legacy-mat'", &[]).await?;
-            assert!(row.get::<_, bool>(0));
-            assert!(row.get::<_, bool>(1));
-            assert!(store
-                .claim_materialization_reconciliation(
-                    ClaimMaterializationReconciliationRequest::new(
-                        control_plane::MaterializationId::new("legacy-mat")?,
-                        "early",
-                        Duration::from_secs(30),
-                    )
-                )
-                .await?
-                .is_none());
-            raw.execute(
-                "UPDATE control_plane_schema_migrations SET name = 'wrong-name' WHERE version = 7",
+        assert!(PostgresStore::connect(&config).await.is_err());
+        let left: Vec<Option<String>> = raw
+            .query_one(
+                "SELECT to_regclass('instances')::text, to_regclass('control_plane_schema_migrations')::text",
                 &[],
             )
-            .await?;
-            assert!(
-                store.run_migrations().await.is_err(),
-                "migration metadata mismatch fails closed"
-            );
-        }
-        admin
-            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-            .await?;
+            .await
+            .map(|row| vec![row.get(0), row.get(1)])?;
+        assert_eq!(
+            left,
+            [None, None],
+            "a failed migration rolls back its DDL and records nothing"
+        );
+
+        raw.batch_execute("DROP TABLE http01_challenges").await?;
+        let store = PostgresStore::connect(&config).await?;
+        store.run_migrations().await?;
+        raw.execute(
+            "UPDATE control_plane_schema_migrations SET name = 'wrong-name' WHERE version = 1",
+            &[],
+        )
+        .await?;
+        assert!(
+            store.run_migrations().await.is_err(),
+            "migration metadata mismatch fails closed"
+        );
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
     }
-    Ok(())
+    .await;
+    admin
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await?;
+    result
 }
 
 #[tokio::test]
@@ -4244,7 +3784,7 @@ impl control_plane::materializer::KubernetesMaterializerClient for LifecycleKube
             self.applies
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.objects.lock().unwrap().insert(
-                lifecycle_object_key(&control_plane::materializer::rendered_object_ref(object)),
+                lifecycle_object_key(&object.object_ref()),
                 control_plane::projection::LiveObjectMetadata::from_rendered_object(object),
             );
             Ok(())
@@ -4267,16 +3807,6 @@ impl control_plane::materializer::KubernetesMaterializerClient for LifecycleKube
                 .remove(&lifecycle_object_key(object));
             Ok(())
         })
-    }
-    fn wait_for_pvc_bound<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-    ) -> control_plane::materializer::KubernetesClientFuture<
-        'a,
-        control_plane::materializer::KubernetesClientResult<()>,
-    > {
-        Box::pin(async { Ok(()) })
     }
     fn wait_for_readiness<'a>(
         &'a self,
@@ -4339,20 +3869,12 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
     store
         .create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone()))
         .await?;
-    let store =
-        Arc::new(control_plane::RetryingControlPlaneStore::with_default_policy(Arc::new(store)));
+    let store = Arc::new(store);
     let target = MaterializationTarget::new("cluster-a", "apps")?;
     let client = LifecycleKubernetes::default();
     let materializer = KubernetesMaterializer::new(client.clone());
     let api = StoreBackedProxyApi::new(store.clone(), materializer.clone(), target.clone());
-    let create = |id: &str| {
-        create_instance_request(
-            &format!("create-{id}"),
-            id,
-            class.reference.clone(),
-            Vec::new(),
-        )
-    };
+    let create = |id: &str| create_instance_request(id, class.reference.clone(), Vec::new());
     let cold = store
         .create_instance(create("accepted-wake"))
         .await?
@@ -4393,11 +3915,51 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
             store.clone(),
             materializer.clone(),
             target,
-            control_plane::MaterializationReconcilerConfig::default(),
+            transport_support::reconciler_config(),
             observations.recorder(),
         )
     };
-    fresh_driver(target.clone()).run_once().await;
+    let instance_state = |id: InstanceId| {
+        let store = store.clone();
+        async move {
+            store
+                .get_instance(GetInstanceRequest::new(id))
+                .await
+                .ok()
+                .flatten()
+                .map(|instance| instance.state)
+        }
+    };
+    // Drives a fresh reconciler until the instance reaches `state`; `None`
+    // means the instance is gone.
+    let drive_until =
+        |target: MaterializationTarget, id: InstanceId, state: Option<InstanceState>| {
+            let driver = fresh_driver(target);
+            async move {
+                transport_support::reconcile_until(driver, || {
+                    let observed = instance_state(id.clone());
+                    async move { observed.await == state }
+                })
+                .await;
+            }
+        };
+    // Drives a fresh reconciler for a fixed time, for outcomes that must not happen.
+    let drive_for = |target: MaterializationTarget, duration: Duration| {
+        let driver = fresh_driver(target);
+        async move {
+            let until = tokio::time::Instant::now() + duration;
+            transport_support::reconcile_until(driver, || async move {
+                tokio::time::Instant::now() >= until
+            })
+            .await;
+        }
+    };
+    drive_until(
+        target.clone(),
+        cold.id.clone(),
+        Some(InstanceState::Running),
+    )
+    .await;
     let running = store
         .get_instance(GetInstanceRequest::new(cold.id.clone()))
         .await?
@@ -4422,57 +3984,104 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
         .values()
         .all(|m| m.labels.get("sleepypods.io/instance-generation") == Some(&stamp.to_string())));
 
+    // The grace outlasts the drive and the revive below on a loaded machine.
     let drain = store
         .begin_sleep(
             BeginSleepRequest::new(running.id.clone(), running.generation, target.clone())
-                .with_drain_grace_timeout(Duration::from_secs(1)),
+                .with_drain_grace_timeout(Duration::from_secs(60)),
         )
         .await?;
-    let api = StoreBackedProxyApi::new(store.clone(), materializer.clone(), target.clone());
-    api.wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
-        backend_generation: Some(1),
-        instance_id: running.id.as_str().to_owned(),
-        expected_generation: drain.instance.generation.get(),
-    }))
-    .await?;
-    drop(api);
     let deletes_before = client.deletes.load(Ordering::SeqCst);
-    fresh_driver(target.clone()).run_once().await;
-    fresh_driver(target.clone())
-        .reconcile_materialization(drain.materialization.unwrap())
-        .await;
+    drive_for(target.clone(), Duration::from_millis(200)).await;
     assert_eq!(
         client.deletes.load(Ordering::SeqCst),
         deletes_before,
-        "neither normal nor admin claim may skip persisted grace"
+        "a claim may not skip persisted grace"
     );
+
+    // A wake inside the drain grace returns the instance to Running on the
+    // projection it already has.
+    let api = StoreBackedProxyApi::new(store.clone(), materializer.clone(), target.clone());
+    let revived = api
+        .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
+            backend_generation: Some(1),
+            instance_id: running.id.as_str().to_owned(),
+            expected_generation: drain.instance.generation.get(),
+        }))
+        .await?
+        .into_inner();
+    assert!(
+        matches!(
+            revived.outcome,
+            Some(pb::proxy_wake_instance_response::Outcome::Ready(_))
+        ),
+        "a wake during drain grace is served by the existing projection: {revived:?}"
+    );
+    let revived = store
+        .get_instance(GetInstanceRequest::new(cold.id.clone()))
+        .await?
+        .unwrap();
+    assert_eq!(revived.state, InstanceState::Running);
+    assert_eq!(revived.generation, drain.instance.generation.next());
+    let revived_projection = store
+        .load_active_materialization(LoadActiveMaterializationRequest::new(
+            cold.id.clone(),
+            target.clone(),
+        ))
+        .await?
+        .unwrap();
+    assert_eq!(revived_projection.state, MaterializationState::Ready);
+    assert_eq!(revived_projection.projection_generation, stamp);
+    assert_eq!(revived_projection.backend, ready.backend);
     assert_eq!(
-        store
-            .get_instance(GetInstanceRequest::new(cold.id.clone()))
-            .await?
-            .unwrap()
-            .state,
-        InstanceState::Draining
+        revived_projection.backend_generation,
+        BackendGeneration::new(45)
     );
+    assert_eq!(client.deletes.load(Ordering::SeqCst), deletes_before);
+
+    // Once the drain deadline has passed, teardown may have begun, so a wake
+    // is deferred and promoted atomically with the completed sleep.
+    let drain = store
+        .begin_sleep(
+            BeginSleepRequest::new(revived.id.clone(), revived.generation, target.clone())
+                .with_drain_grace_timeout(Duration::from_secs(1)),
+        )
+        .await?;
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    fresh_driver(target.clone()).run_once().await;
+    let deferred = api
+        .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
+            backend_generation: Some(1),
+            instance_id: running.id.as_str().to_owned(),
+            expected_generation: drain.instance.generation.get(),
+        }))
+        .await?
+        .into_inner();
+    assert!(matches!(
+        deferred.outcome,
+        Some(pb::proxy_wake_instance_response::Outcome::StillWaking(_))
+    ));
+    drop(api);
     assert_eq!(
-        store
-            .get_instance(GetInstanceRequest::new(cold.id.clone()))
-            .await?
-            .unwrap()
-            .state,
-        InstanceState::Waking,
-        "deferred wake is promoted atomically with completed sleep: {:?}",
-        observations.events()
+        instance_state(cold.id.clone()).await,
+        Some(InstanceState::Draining)
     );
-    fresh_driver(target.clone()).run_once().await;
+    drive_until(
+        target.clone(),
+        cold.id.clone(),
+        Some(InstanceState::Running),
+    )
+    .await;
     let rewoken = store
         .get_instance(GetInstanceRequest::new(cold.id.clone()))
         .await?
         .unwrap();
-    assert_eq!(rewoken.state, InstanceState::Running);
-    assert!(rewoken.generation > running.generation);
+    assert_eq!(
+        rewoken.generation,
+        drain.instance.generation.next().next().next(),
+        "the drained instance passed through Cold and Waking: {:?}",
+        observations.events()
+    );
+    assert!(client.deletes.load(Ordering::SeqCst) > deletes_before);
     assert_eq!(
         store
             .load_active_materialization(LoadActiveMaterializationRequest::new(
@@ -4482,7 +4091,7 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
             .await?
             .unwrap()
             .backend_generation,
-        BackendGeneration::new(45),
+        BackendGeneration::new(46),
         "a lower requested floor advances from the prior Deleted row"
     );
 
@@ -4499,7 +4108,12 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
                 }))
                 .await?;
             if state == "ready" {
-                fresh_driver(target.clone()).run_once().await;
+                drive_until(
+                    target.clone(),
+                    instance.id.clone(),
+                    Some(InstanceState::Running),
+                )
+                .await;
             }
         }
         let current = store
@@ -4528,22 +4142,18 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
             "lost response replay is idempotent"
         );
         if state != "zero" {
+            store.finalize_instance_deletions(1024).await?;
             assert!(
                 store
-                    .delete_instance(DeleteInstanceRequest::new(instance.id.clone()))
-                    .await
-                    .is_err(),
-                "hard delete cannot release unresolved cleanup"
+                    .get_instance(GetInstanceRequest::new(instance.id.clone()))
+                    .await?
+                    .is_some(),
+                "a deletion finalizes only once its cleanup has finished"
             );
         }
-        fresh_driver(target.clone()).run_once().await;
-        assert!(store
-            .get_instance(GetInstanceRequest::new(instance.id.clone()))
-            .await?
-            .is_none());
+        drive_until(target.clone(), instance.id.clone(), None).await;
         let replacement = store
             .create_instance(create_instance_request(
-                &format!("replacement-{id}"),
                 &id,
                 class.reference.clone(),
                 Vec::new(),
@@ -4585,7 +4195,12 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
             backend_generation: None,
         }))
         .await?;
-    fresh_driver(target.clone()).run_once().await;
+    drive_until(
+        target.clone(),
+        cancel.id.clone(),
+        Some(InstanceState::Running),
+    )
+    .await;
     let cancel_running = store
         .get_instance(GetInstanceRequest::new(cancel.id.clone()))
         .await?
@@ -4596,6 +4211,8 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
                 .with_drain_grace_timeout(Duration::from_secs(1)),
         )
         .await?;
+    // Past the drain deadline the wake is deferred; deletion then cancels it.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     cancel_api
         .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
             instance_id: cancel.id.as_str().to_owned(),
@@ -4604,82 +4221,31 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
         }))
         .await?;
     drop(cancel_api);
+    assert_eq!(
+        instance_state(cancel.id.clone()).await,
+        Some(InstanceState::Draining)
+    );
     store
         .request_instance_deletion(RequestInstanceDeletion {
             instance_id: cancel.id.clone(),
             expected_generation: cancel_drain.instance.generation,
         })
         .await?;
-    fresh_driver(target.clone()).run_once().await;
-    assert_eq!(
-        store
-            .get_instance(GetInstanceRequest::new(cancel.id.clone()))
-            .await?
-            .unwrap()
-            .state,
-        InstanceState::Deleting
-    );
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    fresh_driver(target.clone()).run_once().await;
+    drive_until(target.clone(), cancel.id.clone(), None).await;
     assert!(
         store
             .get_instance(GetInstanceRequest::new(cancel.id))
             .await?
             .is_none(),
-        "delete atomically cancels deferred wake and retains grace"
+        "delete atomically cancels the deferred wake"
     );
 
-    // All targets become deleting, but a driver may prove cleanup only for its own target.
-    let other_target = MaterializationTarget::new("cluster-b", "apps")?;
-    let second = RecordMaterializationRequest::new(
-        rewoken.id.clone(),
-        rewoken.generation,
-        other_target.clone(),
-        MaterializationState::Ready,
-        BackendGeneration::new(rewoken.generation.get()),
-    );
-    store.record_materialization(second).await?;
-    store
-        .request_instance_deletion(RequestInstanceDeletion {
-            instance_id: rewoken.id.clone(),
-            expected_generation: rewoken.generation,
-        })
-        .await?;
-    fresh_driver(target.clone()).run_once().await;
-    assert!(
-        store
-            .get_instance(GetInstanceRequest::new(rewoken.id.clone()))
-            .await?
-            .is_some(),
-        "local absence cannot finalize another cluster"
-    );
-    let other = store
-        .load_active_materialization(LoadActiveMaterializationRequest::new(
-            rewoken.id.clone(),
-            other_target.clone(),
-        ))
-        .await?
-        .unwrap();
-    assert_eq!(other.state, MaterializationState::Deleting);
-    fresh_driver(target).reconcile_materialization(other).await;
-    assert!(store
-        .get_instance(GetInstanceRequest::new(rewoken.id.clone()))
-        .await?
-        .is_some());
-    fresh_driver(other_target).run_once().await;
-    assert!(store
-        .get_instance(GetInstanceRequest::new(rewoken.id))
-        .await?
-        .is_none());
-    eprintln!("phase6a durable acceptance, fresh-driver recovery, stable projection, grace, target-scoped cleanup, and ID-reuse fencing passed");
+    eprintln!("phase6a durable acceptance, fresh-driver recovery, stable projection, grace and ID-reuse fencing passed");
     Ok(())
 }
 
 #[tokio::test]
-async fn postgres_effect_barriers_and_same_owner_attempt_fencing() -> TestResult {
-    use control_plane::materialization::{
-        AcknowledgeMaterializationEffectRequest, MaterializationEffectRequest,
-    };
+async fn postgres_attempt_and_incarnation_fencing() -> TestResult {
     use std::sync::Arc;
     let Ok(base_url) = std::env::var("SLEEPYPODS_POSTGRES_URL") else {
         return Ok(());
@@ -4695,141 +4261,171 @@ async fn postgres_effect_barriers_and_same_owner_attempt_fencing() -> TestResult
     let config = PostgresStoreConfig::new(connection_url_with_search_path(&base_url, &schema))?;
     let raw_store = PostgresStore::connect(&config).await?;
     raw_store.run_migrations().await?;
-    let store = Arc::new(
-        control_plane::RetryingControlPlaneStore::with_default_policy(Arc::new(raw_store)),
-    );
-    let (mut raw, connection) = tokio_postgres::connect(config.connection_url(), NoTls).await?;
+    let store = Arc::new(raw_store);
+    let (raw, connection) = tokio_postgres::connect(config.connection_url(), NoTls).await?;
     let raw_task = tokio::spawn(async move {
         let _ = connection.await;
     });
     let result: TestResult = async {
-        let class = workload_class("effect-class", 1);
-        store.create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone())).await?;
-        let cold = store.create_instance(create_instance_request("effect-create", "effect-instance", class.reference, vec![])).await?.instance;
-        let waking = store.compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(cold.id.clone(), cold.generation, InstanceState::Waking, StateTransitionReason::WakeRequested)).await?;
-        let target = MaterializationTarget::new("effects-cluster", "apps")?;
-        let mut request = RecordMaterializationRequest::new(waking.id, waking.generation, target.clone(), MaterializationState::Pending, BackendGeneration::new(1));
-        request.rendered_objects = vec![RenderedObjectRef { api_version: "v1".into(), kind: "Service".into(), namespace: "apps".into(), name: "effect-service".into() }];
-        request.exclusivity_keys = vec![RenderedExclusivityKey::new("singleton", "effects")];
-        let pending = store.record_materialization(request).await?;
-        let claim = |owner: &str| ClaimMaterializationReconciliationRequest::new(pending.id.clone(), owner,
-            Duration::from_secs(30),
-        );
-        let first = store.claim_materialization_reconciliation(claim("same-owner")).await?.unwrap();
-        let first_attempt = first.reconciliation_lease.as_ref().unwrap().attempt;
-        raw.execute("UPDATE materializations SET reconcile_lease_expires_at_unix_millis = 1 WHERE materialization_id = $1", &[&pending.id.as_str()]).await?;
-        let second = store.claim_materialization_reconciliation(claim("same-owner")).await?.unwrap();
-        let second_attempt = second.reconciliation_lease.as_ref().unwrap().attempt;
-        assert!(second_attempt > first_attempt);
-        assert!(!store.renew_materialization_reconciliation_lease(RenewMaterializationReconciliationLeaseRequest::new(
-pending.id.clone(),
-"same-owner",
-first_attempt,
-pending.instance_generation, Duration::from_secs(30), MaterializationState::Pending)).await?);
-        assert!(!store.release_materialization_reconciliation_lease(ReleaseMaterializationReconciliationLeaseRequest::new(
-pending.id.clone(),
-"same-owner",
-first_attempt,
-pending.instance_generation,
-)).await?);
-        assert!(matches!(store.complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(pending.id.clone(), "same-owner", first_attempt, complete_for_reconciled_pending(&pending, "http://ready:80"))).await, Err(StoreError::LeaseConflict { .. })));
-        assert!(matches!(store.delete_materialization_reconciliation(DeleteMaterializationReconciliationRequest::new(pending.id.clone(), "same-owner", first_attempt, pending.state, pending.instance_id.clone(), pending.instance_generation, target)).await, Err(StoreError::LeaseConflict { .. })));
-        let effect = |effect_id| MaterializationEffectRequest { effect_id, materialization_id: pending.id.clone(), owner: "same-owner".into(), attempt: second_attempt, instance_generation: pending.instance_generation, expected_state: pending.state, operation: "apply", object: pending.rendered_objects[0].clone(), precondition: None };
-        let ack = |effect_id| AcknowledgeMaterializationEffectRequest { instance_generation: pending.instance_generation, effect_id, materialization_id: pending.id.clone(), owner: "same-owner".into(), attempt: second_attempt };
-        let mut stale = effect(1); stale.attempt = first_attempt;
-        assert!(!store.begin_materialization_effect(stale).await?);
-        assert!(store.begin_materialization_effect(effect(1)).await?, "production retry wrapper forwards begin");
-        assert!(store.begin_materialization_effect(effect(1)).await?, "exact begin replay is idempotent");
-        let mut different = effect(1); different.object.name = "other".into();
-        assert!(!store.begin_materialization_effect(different).await?, "same token with different operation is refused");
-        assert!(store.acknowledge_materialization_effect(ack(1)).await?);
-        assert!(store.begin_materialization_effect(effect(2)).await?);
-        assert!(!store.acknowledge_materialization_effect(ack(1)).await?, "late ACK A cannot clear B");
-        assert_eq!(raw.query_one("SELECT effect_id FROM materialization_effects WHERE materialization_id = $1", &[&pending.id.as_str()]).await?.get::<_,i64>(0), 2);
-        assert!(!store.release_materialization_reconciliation_lease(ReleaseMaterializationReconciliationLeaseRequest::new(
-pending.id.clone(),
-"same-owner",
-second_attempt,
-pending.instance_generation,
-)).await?);
-        assert!(matches!(store.complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(pending.id.clone(), "same-owner", second_attempt, complete_for_reconciled_pending(&pending, "http://ready:80"))).await, Err(StoreError::LeaseConflict { .. })));
-        raw.execute("UPDATE materializations SET reconcile_lease_expires_at_unix_millis = 1 WHERE materialization_id = $1", &[&pending.id.as_str()]).await?;
-        assert!(store.claim_materialization_reconciliation(claim("new-owner")).await?.is_none(), "unresolved create blocks transfer even if Kubernetes name is absent");
-        assert!(store.list_materialization_reconciliation_candidates(ListMaterializationReconciliationCandidatesRequest::new(32)).await?.is_empty());
-        // The old API response finally arrives: only exact acknowledgement removes
-        // uncertainty. A fresh driver may then inspect/delete the late created UID.
-        assert!(store.acknowledge_materialization_effect(ack(2)).await?);
+        let class = workload_class("fence-class", 1);
+        store
+            .create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone()))
+            .await?;
+        let cold = store
+            .create_instance(create_instance_request(
+                "fence-instance",
+                class.reference.clone(),
+                vec![],
+            ))
+            .await?
+            .instance;
+        let target = MaterializationTarget::new("fence-cluster", "apps")?;
+        let pending = accept_projection(
+            store.as_ref(),
+            &cold,
+            &target,
+            vec![object_ref("v1", "Service", "apps", "fence-service")],
+            vec![RenderedExclusivityKey::new("singleton", "fence")],
+        )
+        .await?;
+        let claim = || {
+            claim_next(
+                store.as_ref(),
+                MaterializationState::Pending,
+                &target,
+                "same-owner",
+                Duration::from_secs(30),
+            )
+        };
+        let renew = |attempt| {
+            store.renew_materialization_reconciliation_lease(
+                RenewMaterializationReconciliationLeaseRequest::new(
+                    pending.id.clone(),
+                    "same-owner",
+                    attempt,
+                    pending.instance_generation,
+                    Duration::from_secs(30),
+                    MaterializationState::Pending,
+                ),
+            )
+        };
+        let release = |attempt| {
+            store.release_materialization_reconciliation_lease(
+                ReleaseMaterializationReconciliationLeaseRequest::new(
+                    pending.id.clone(),
+                    "same-owner",
+                    attempt,
+                    pending.instance_generation,
+                ),
+            )
+        };
 
-        // Reproduce an uncommitted begin followed by a lease-expiry claim. Claim's
-        // pre-lock snapshot sees no effect; its post-lock fresh statement must see it.
-        let third = store.claim_materialization_reconciliation(claim("same-owner")).await?.unwrap();
-        let third_attempt = third.reconciliation_lease.as_ref().unwrap().attempt as i64;
-        let transaction = raw.transaction().await?;
-        transaction.query_one("SELECT materialization_id FROM materializations WHERE materialization_id = $1 FOR UPDATE", &[&pending.id.as_str()]).await?;
-        transaction.execute("INSERT INTO materialization_effects(materialization_id,effect_id,lease_owner,lease_attempt,instance_generation,operation,object_ref) VALUES ($1,3,'same-owner',$2,$3,'apply','{}')", &[&pending.id.as_str(), &third_attempt, &(pending.instance_generation.get() as i64)]).await?;
-        transaction.execute("UPDATE materializations SET reconcile_lease_expires_at_unix_millis = 1 WHERE materialization_id = $1", &[&pending.id.as_str()]).await?;
-        let other_store = store.clone(); let takeover_request = claim("new-owner");
-        let takeover = tokio::spawn(async move { other_store.claim_materialization_reconciliation(takeover_request).await });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let waiting: bool = admin.query_one("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%SELECT materialization_id FROM materializations%' AND pid <> pg_backend_pid())", &[]).await.unwrap().get(0);
-                if waiting { break; }
-                tokio::task::yield_now().await;
-            }
-        }).await?;
-        transaction.commit().await?;
-        assert!(takeover.await??.is_none(), "claim must recheck barrier after its row lock wait");
-        let still_held = store.load_materialization(LoadMaterializationRequest::new(pending.id.clone())).await?.unwrap();
-        assert_eq!(still_held.exclusivity_keys, pending.exclusivity_keys);
-        // Known-not-dispatched ACK waits for a still-uncommitted begin. Its
-        // fresh snapshot must clear the eventual commit rather than miss it.
-        let mut third_ack = ack(3); third_ack.attempt = third_attempt as u64;
-        assert!(store.acknowledge_materialization_effect(third_ack.clone()).await?);
-        let fourth = store.claim_materialization_reconciliation(claim("same-owner")).await?.unwrap();
-        let fourth_attempt = fourth.reconciliation_lease.as_ref().unwrap().attempt as i64;
-        let transaction = raw.transaction().await?;
-        transaction.query_one("SELECT materialization_id FROM materializations WHERE materialization_id = $1 FOR UPDATE", &[&pending.id.as_str()]).await?;
-        transaction.execute("INSERT INTO materialization_effects(materialization_id,effect_id,lease_owner,lease_attempt,instance_generation,operation,object_ref) VALUES ($1,4,'same-owner',$2,$3,'apply','{}')", &[&pending.id.as_str(), &fourth_attempt, &(pending.instance_generation.get() as i64)]).await?;
-        let mut fourth_ack = ack(4); fourth_ack.attempt = fourth_attempt as u64;
-        let ack_store = store.clone(); let acknowledgement = tokio::spawn(async move { ack_store.acknowledge_materialization_effect(fourth_ack).await });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let waiting: bool = admin.query_one("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%SELECT materialization_id FROM materializations%' AND pid <> pg_backend_pid())", &[]).await.unwrap().get(0);
-                if waiting { break; }
-                tokio::task::yield_now().await;
-            }
-        }).await?;
-        transaction.commit().await?;
-        assert!(acknowledgement.await??, "ACK sees the begin commit after its row lock wait");
-        assert!(raw.query_opt("SELECT 1 FROM materialization_effects WHERE materialization_id = $1", &[&pending.id.as_str()]).await?.is_none());
-        // Leave another deliberately unresolved operation for force recovery.
-        let mut unresolved = effect(5); unresolved.attempt = fourth_attempt as u64;
-        assert!(store.begin_materialization_effect(unresolved).await?);
-        // Existing force API is the explicitly audited recovery boundary after
-        // operators have fenced the old process/request and cleaned the cluster.
-        store.force_delete_materialization(control_plane::ForceDeleteMaterializationRequest::new(pending.id.clone(), "test-operator", "old driver and API request fenced; actual cluster cleanup independently confirmed")).await?;
-        assert!(raw.query_opt("SELECT 1 FROM materialization_effects WHERE materialization_id = $1", &[&pending.id.as_str()]).await?.is_none());
-        store.request_instance_deletion(control_plane::instance::RequestInstanceDeletion { instance_id: pending.instance_id.clone(), expected_generation: pending.instance_generation }).await?;
+        // The same owner's earlier attempt is fenced by its later one.
+        let first_attempt = claim().await?.unwrap().reconciliation_lease.unwrap().attempt;
+        raw.execute(
+            "UPDATE materializations SET reconcile_lease_expires_at_unix_millis = 1 WHERE materialization_id = $1",
+            &[&pending.id.as_str()],
+        )
+        .await?;
+        let second_attempt = claim().await?.unwrap().reconciliation_lease.unwrap().attempt;
+        assert!(second_attempt > first_attempt);
+        assert!(!renew(first_attempt).await?);
+        assert!(!release(first_attempt).await?);
+        assert!(matches!(
+            store
+                .complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(
+                    pending.id.clone(),
+                    "same-owner",
+                    first_attempt,
+                    complete_for_reconciled_pending(&pending, "http://ready:80"),
+                ))
+                .await,
+            Err(StoreError::LeaseConflict { .. })
+        ));
+        assert!(matches!(
+            store
+                .delete_materialization_reconciliation(
+                    DeleteMaterializationReconciliationRequest::new(
+                        pending.id.clone(),
+                        "same-owner",
+                        first_attempt,
+                        pending.state,
+                        pending.instance_id.clone(),
+                        pending.instance_generation,
+                        target.clone(),
+                    )
+                )
+                .await,
+            Err(StoreError::LeaseConflict { .. })
+        ));
+        assert!(renew(second_attempt).await?, "the live attempt keeps its lease");
+
+        // A recreated instance reuses the deterministic materialization ID and
+        // may reuse the attempt number. Its generation fences the old lease.
+        store
+            .force_delete_materialization(control_plane::ForceDeleteMaterializationRequest::new(
+                pending.id.clone(),
+                "test-operator",
+                "old driver fenced; cluster cleanup confirmed",
+            ))
+            .await?;
+        let settled = store
+            .get_instance(GetInstanceRequest::new(pending.instance_id.clone()))
+            .await?
+            .unwrap();
+        assert_eq!(settled.state, InstanceState::Failed);
+        store
+            .request_instance_deletion(control_plane::instance::RequestInstanceDeletion {
+                instance_id: pending.instance_id.clone(),
+                expected_generation: settled.generation,
+            })
+            .await?;
         store.finalize_instance_deletions(10).await?;
-        assert!(store.get_instance(GetInstanceRequest::new(pending.instance_id.clone())).await?.is_none());
-        let recreated = store.create_instance(create_instance_request("effect-recreate", pending.instance_id.as_str(), workload_class("effect-class",1).reference, vec![])).await?.instance;
-        let recreated_waking = store.compare_and_swap_instance_state(CompareAndSwapInstanceStateRequest::new(recreated.id, recreated.generation, InstanceState::Waking, StateTransitionReason::WakeRequested)).await?;
-        let mut new_request = RecordMaterializationRequest::new(recreated_waking.id, recreated_waking.generation, pending.target.clone(), MaterializationState::Pending, BackendGeneration::new(1));
-        new_request.rendered_objects = pending.rendered_objects.clone(); new_request.exclusivity_keys = pending.exclusivity_keys.clone();
-        let recreated_pending = store.record_materialization(new_request).await?;
-        assert_eq!(recreated_pending.id, pending.id, "materialization names are deterministic across ID reuse");
+        assert!(store
+            .get_instance(GetInstanceRequest::new(pending.instance_id.clone()))
+            .await?
+            .is_none());
+        let recreated = store
+            .create_instance(create_instance_request(
+                pending.instance_id.as_str(),
+                class.reference,
+                vec![],
+            ))
+            .await?
+            .instance;
+        let recreated_pending = accept_projection(
+            store.as_ref(),
+            &recreated,
+            &pending.target,
+            pending.rendered_objects.clone(),
+            pending.exclusivity_keys.clone(),
+        )
+        .await?;
+        assert_eq!(
+            recreated_pending.id, pending.id,
+            "materialization names are deterministic across ID reuse"
+        );
         assert!(recreated_pending.instance_generation > pending.instance_generation);
-        let reused_claim = store.claim_materialization_reconciliation(claim("same-owner")).await?.unwrap();
-        assert_eq!(reused_claim.reconciliation_lease.as_ref().unwrap().attempt, first_attempt, "attempt counter may restart after row deletion");
-        assert!(!store.renew_materialization_reconciliation_lease(RenewMaterializationReconciliationLeaseRequest::new(pending.id.clone(), "same-owner", first_attempt, pending.instance_generation, Duration::from_secs(30), MaterializationState::Pending)).await?);
-        assert!(!store.release_materialization_reconciliation_lease(ReleaseMaterializationReconciliationLeaseRequest::new(pending.id.clone(), "same-owner", first_attempt, pending.instance_generation)).await?);
-        let new_effect = MaterializationEffectRequest { instance_generation: recreated_pending.instance_generation, attempt: first_attempt, ..effect(1) };
-        assert!(store.begin_materialization_effect(new_effect).await?);
-        let old_ack = AcknowledgeMaterializationEffectRequest { attempt: first_attempt, ..ack(1) };
-        assert!(!store.acknowledge_materialization_effect(old_ack).await?, "old incarnation ACK cannot erase same numeric effect token after ID reuse");
-        assert!(raw.query_opt("SELECT 1 FROM materialization_effects WHERE materialization_id = $1", &[&pending.id.as_str()]).await?.is_some());
+        let reused = claim().await?.unwrap();
+        assert_eq!(
+            reused.reconciliation_lease.as_ref().unwrap().attempt,
+            first_attempt,
+            "attempt counter may restart after row deletion"
+        );
+        assert!(!renew(first_attempt).await?);
+        assert!(!release(first_attempt).await?);
+        assert!(
+            store
+                .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
+                .await?
+                .unwrap()
+                .reconciliation_lease
+                .is_some(),
+            "the old incarnation's stamp cannot release the new lease"
+        );
         Ok(())
-    }.await;
+    }
+    .await;
     drop(store);
     drop(raw);
     raw_task.abort();
@@ -4846,6 +4442,9 @@ mod runtime_work;
 #[path = "postgres_store/retry_boundaries.rs"]
 mod retry_boundaries;
 
+#[path = "postgres_store/create_repeat.rs"]
+mod create_repeat;
+
 #[path = "postgres_store/activation_idle.rs"]
 mod activation_idle;
 
@@ -4857,3 +4456,12 @@ mod certificates;
 
 #[path = "postgres_store/crash_boundaries.rs"]
 mod crash_boundaries;
+
+#[path = "postgres_store/host_rule_bounds.rs"]
+mod host_rule_bounds;
+#[path = "postgres_store/lifecycle_recovery.rs"]
+mod lifecycle_recovery;
+#[path = "postgres_store/replay_policy.rs"]
+mod replay_policy;
+#[path = "postgres_store/round_trips.rs"]
+mod round_trips;

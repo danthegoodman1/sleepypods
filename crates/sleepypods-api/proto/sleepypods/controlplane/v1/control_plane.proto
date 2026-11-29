@@ -14,6 +14,7 @@ service OperatorControlPlane {
   rpc GetTlsBinding(GetTlsBindingRequest) returns (TlsBinding);
   rpc RemoveCertificate(RemoveCertificateRequest) returns (CertificateMetadata);
   rpc ReencryptCertificate(ReencryptCertificateRequest) returns (CertificateMetadata);
+  rpc ReencryptCertificates(ReencryptCertificatesRequest) returns (ReencryptCertificatesResponse);
   rpc CreateWorkloadClassVersion(CreateWorkloadClassVersionRequest) returns (WorkloadClassVersion);
   rpc GetWorkloadClassVersion(GetWorkloadClassVersionRequest) returns (WorkloadClassVersion);
   rpc CreateInstance(CreateInstanceRequest) returns (Instance);
@@ -24,7 +25,6 @@ service OperatorControlPlane {
   rpc DeleteRouteBinding(DeleteRouteBindingRequest) returns (DeleteRouteBindingResponse);
   rpc PutHttp01Challenge(PutHttp01ChallengeRequest) returns (Http01Challenge);
   rpc DeleteHttp01Challenge(DeleteHttp01ChallengeRequest) returns (DeleteHttp01ChallengeResponse);
-  rpc ExpireHttp01Challenges(ExpireHttp01ChallengesRequest) returns (ExpireHttp01ChallengesResponse);
   rpc ReconcileMaterialization(ReconcileMaterializationRequest) returns (ReconcileMaterializationResponse);
   rpc ForceDeleteMaterialization(ForceDeleteMaterializationRequest) returns (ForceDeleteMaterializationResponse);
   rpc ForceReleaseExclusivityKey(ForceReleaseExclusivityKeyRequest) returns (ForceReleaseExclusivityKeyResponse);
@@ -50,28 +50,40 @@ service SidecarControlPlane {
 
 message SidecarReportIdleRequest {
   string instance_id = 1;
+  // The projection generation the sidecar was rendered with. It is fixed for
+  // the Pod's life, a revive during drain included, while the instance
+  // generation advances with every transition.
   uint64 expected_generation = 2;
   uint64 active_count = 3;
   // Required for automatic sleep. Legacy reports without a member identity fail closed.
   string pod_uid = 4;
 }
 
+// A sidecar keeps reporting while it stays idle after accepted or
+// already_draining: a wake before the drain deadline returns its Pod to
+// Running, and a later idle interval starts the next sleep.
 message SidecarReportIdleResponse {
   oneof outcome {
+    // The report started the drain.
     SidecarReportIdleAccepted accepted = 1;
+    // The instance is draining on the reporting projection.
     SidecarReportIdleAlreadyDraining already_draining = 2;
+    // The report names a projection other than the instance's active one.
     SidecarReportIdleGenerationConflict generation_conflict = 3;
+    // The instance has no Running projection to sleep; reason names its state.
     SidecarReportIdleUnavailable unavailable = 4;
   }
 }
 
 message SidecarReportIdleAccepted {
   string instance_id = 1;
+  // The instance's generation as Draining.
   uint64 instance_generation = 2;
 }
 
 message SidecarReportIdleAlreadyDraining {
   string instance_id = 1;
+  // The instance's generation as Draining.
   uint64 instance_generation = 2;
 }
 
@@ -119,9 +131,7 @@ message ProxyWakeReadyResult {
   uint64 instance_generation = 2;
   string backend_uri = 3;
   uint64 backend_generation = 4;
-  // The address the ready backend was observed at, as IP and port with IPv6
-  // bracketed. Present when the materializer resolved one; clients that cannot
-  // route to it directly keep using backend_uri.
+  // The ready backend's Pod address, as IP and port with IPv6 bracketed.
   optional string backend_address = 5;
 }
 
@@ -150,62 +160,64 @@ message ProxyWakeGenerationConflictResult {
 
 message ProxySubscribeRequest {
   oneof input {
-    ProxySubscribeRouteRequest subscribe_route = 1;
+    ProxySubscribeHostRequest subscribe = 1;
     ProxyUnsubscribeRequest unsubscribe = 2;
   }
 }
 
-message ProxySubscribeRouteRequest {
-  string request_id = 1;
-  RouteIdentity identity = 2;
+// Subscribes to the complete rule set for one exact host. The proxy chooses
+// subscription_id, which names this subscription in every later message and is
+// unique among the stream's live subscriptions.
+message ProxySubscribeHostRequest {
+  uint64 subscription_id = 1;
+  RouteKind kind = 2;
+  string host = 3;
 }
 
 message ProxyUnsubscribeRequest {
-  string subscription_id = 1;
+  uint64 subscription_id = 1;
 }
 
 message ProxySubscribeResponse {
   oneof output {
-    ProxyRouteResolvedResponse route_resolved = 1;
-    ProxyRouteMissResponse route_miss = 2;
-    ProxyRouteUpdatedResponse route_updated = 3;
-    ProxyRouteInvalidatedResponse route_invalidated = 4;
+    ProxyHostRulesResponse rules = 1;
+    ProxySubscribeErrorResponse error = 2;
   }
 }
 
-message ProxyRouteResolvedResponse {
-  string request_id = 1;
-  string subscription_id = 2;
-  RouteIdentity matched_identity = 3;
-  ProxyRouteEntry route = 4;
-  ProxyCachePolicy cache_policy = 5;
+// The complete rule set for a subscribed host, most specific rule first. It
+// answers the subscribe and follows every change to a binding or instance the
+// set depends on. An empty set means no binding applies to the host; the
+// control plane holds no subscription for it.
+message ProxyHostRulesResponse {
+  uint64 subscription_id = 1;
+  repeated ProxyRouteRule rules = 2;
+  ProxyCachePolicy cache_policy = 3;
 }
 
-message ProxyRouteMissResponse {
-  string request_id = 1;
-  RouteIdentity request_identity = 2;
-  ProxyCachePolicy negative_cache_policy = 3;
+message ProxyRouteRule {
+  RouteIdentity identity = 1;
+  ProxyRouteEntry route = 2;
 }
 
-message ProxyRouteUpdatedResponse {
-  string subscription_id = 1;
-  RouteIdentity matched_identity = 2;
-  ProxyRouteEntry route = 3;
-  ProxyCachePolicy cache_policy = 4;
+// Ends one subscription. The stream and its other subscriptions continue.
+message ProxySubscribeErrorResponse {
+  uint64 subscription_id = 1;
+  ProxySubscribeErrorCode code = 2;
+  string message = 3;
 }
 
-message ProxyRouteInvalidatedResponse {
-  string subscription_id = 1;
-  ProxyRouteInvalidationReason reason = 2;
+enum ProxySubscribeErrorCode {
+  PROXY_SUBSCRIBE_ERROR_CODE_UNSPECIFIED = 0;
+  PROXY_SUBSCRIBE_ERROR_CODE_INVALID_ARGUMENT = 1;
+  PROXY_SUBSCRIBE_ERROR_CODE_RESOURCE_EXHAUSTED = 2;
+  PROXY_SUBSCRIBE_ERROR_CODE_UNAVAILABLE = 3;
 }
 
-enum ProxyRouteInvalidationReason {
-  PROXY_ROUTE_INVALIDATION_REASON_UNSPECIFIED = 0;
-  PROXY_ROUTE_INVALIDATION_REASON_ROUTE_REMOVED = 1;
-  PROXY_ROUTE_INVALIDATION_REASON_ROUTE_CHANGED = 2;
-  PROXY_ROUTE_INVALIDATION_REASON_INSTANCE_CHANGED = 3;
-  PROXY_ROUTE_INVALIDATION_REASON_BACKEND_CHANGED = 4;
-  PROXY_ROUTE_INVALIDATION_REASON_STREAM_CLOSED = 5;
+enum RouteKind {
+  ROUTE_KIND_UNSPECIFIED = 0;
+  ROUTE_KIND_HTTP = 1;
+  ROUTE_KIND_SNI = 2;
 }
 
 message ProxyRouteEntry {
@@ -213,11 +225,12 @@ message ProxyRouteEntry {
   string instance_id = 2;
   InstanceState instance_state = 3;
   uint64 instance_generation = 4;
+  // The ready backend's Service address.
   optional string backend_uri = 5;
   optional uint64 backend_generation = 6;
-  // The address the ready backend was observed at, as IP and port with IPv6
-  // bracketed. Present when the materializer resolved one; clients that cannot
-  // route to it directly keep using backend_uri.
+  // The ready backend's Pod address, as IP and port with IPv6 bracketed: the
+  // ready endpoint's IP on the sidecar's listen port. HTTP and WebSocket
+  // forwarding try it before backend_uri.
   optional string backend_address = 7;
 }
 
@@ -286,6 +299,9 @@ message WorkloadTemplate {
   TemplateText name = 2;
   optional uint32 replicas = 3;
   ContainerTemplate app_container = 4;
+  // Seconds Kubernetes waits between SIGTERM and SIGKILL when the pod stops.
+  // Unset means 30; the maximum is 300.
+  optional uint32 termination_grace_period_seconds = 5;
 }
 
 enum WorkloadKind {
@@ -316,6 +332,15 @@ message SidecarTemplate {
   TemplateText image = 2;
   uint32 listen_port = 3;
   optional string mode = 4;
+  // The protocol the sidecar speaks to the app container in http mode.
+  AppProtocol app_protocol = 5;
+}
+
+enum AppProtocol {
+  // HTTP/1.1, the default.
+  APP_PROTOCOL_HTTP1 = 0;
+  // HTTP/2 without TLS, for apps such as gRPC servers.
+  APP_PROTOCOL_H2C = 1;
 }
 
 message ServiceTemplate {
@@ -386,24 +411,21 @@ message HostPathVolumeSourceTemplate {
 
 message WorkloadClassVersion {
   WorkloadClassVersionRef reference = 1;
-  uint64 template_generation = 2;
-  map<string, string> default_values = 3;
-  WorkloadValueSchema value_schema = 4;
-  ManifestTemplate template = 5;
-  WorkloadSleepPolicy sleep_policy = 6;
-  repeated WorkloadExclusivityKey exclusivity_keys = 7;
+  WorkloadValueSchema value_schema = 2;
+  ManifestTemplate template = 3;
+  WorkloadSleepPolicy sleep_policy = 4;
+  repeated WorkloadExclusivityKey exclusivity_keys = 5;
 }
 
+// Creating a version that already exists succeeds when the request matches the
+// stored version, and fails with AlreadyExists when it differs.
 message CreateWorkloadClassVersionRequest {
-  string idempotency_key = 1;
-  string class_id = 2;
-  uint64 version = 3;
-  map<string, string> default_values = 4;
-  WorkloadValueSchema value_schema = 5;
-  uint64 template_generation = 6;
-  ManifestTemplate template = 7;
-  WorkloadSleepPolicy sleep_policy = 8;
-  repeated WorkloadExclusivityKey exclusivity_keys = 9;
+  string class_id = 1;
+  uint64 version = 2;
+  WorkloadValueSchema value_schema = 3;
+  ManifestTemplate template = 4;
+  WorkloadSleepPolicy sleep_policy = 5;
+  repeated WorkloadExclusivityKey exclusivity_keys = 6;
 }
 
 message GetWorkloadClassVersionRequest {
@@ -429,11 +451,19 @@ enum InstanceState {
   INSTANCE_STATE_DELETED = 7;
 }
 
+// Creates the instance and its routes in one transaction. A repeat that names
+// the same class, values and routes returns the stored instance; any other
+// request for an existing instance_id returns ALREADY_EXISTS.
 message CreateInstanceRequest {
-  string idempotency_key = 1;
-  string instance_id = 2;
-  WorkloadClassVersionRef workload_class = 3;
-  map<string, string> values = 4;
+  string instance_id = 1;
+  WorkloadClassVersionRef workload_class = 2;
+  map<string, string> values = 3;
+  repeated InstanceRoute routes = 4;
+}
+
+message InstanceRoute {
+  string route_binding_id = 1;
+  RouteIdentity identity = 2;
 }
 
 message GetInstanceRequest {
@@ -454,12 +484,14 @@ message DeleteInstanceResponse {
   bool accepted = 2;
 }
 
+// A repeat that names the same instance and identity returns the stored
+// binding; any other request for an existing route_binding_id returns
+// ALREADY_EXISTS. A binding that would give any host more than 256 rules, or
+// rules counting over 1 MiB, returns INVALID_ARGUMENT.
 message CreateRouteBindingRequest {
-  string idempotency_key = 1;
-  string route_binding_id = 2;
-  string instance_id = 3;
-  RouteIdentity identity = 4;
-  ProtocolRoute protocol = 5;
+  string route_binding_id = 1;
+  string instance_id = 2;
+  RouteIdentity identity = 3;
 }
 
 message GetRouteBindingRequest {
@@ -478,7 +510,6 @@ message RouteBinding {
   string route_binding_id = 1;
   string instance_id = 2;
   RouteIdentity identity = 3;
-  ProtocolRoute protocol = 4;
 }
 
 message RouteIdentity {
@@ -490,6 +521,7 @@ message RouteIdentity {
 
 message HttpRouteIdentity {
   RouteHost host = 1;
+  // Starts with "/" and is at most 4,096 bytes.
   optional string path_prefix = 2;
 }
 
@@ -506,12 +538,6 @@ enum RouteHostKind {
   ROUTE_HOST_KIND_UNSPECIFIED = 0;
   ROUTE_HOST_KIND_EXACT = 1;
   ROUTE_HOST_KIND_WILDCARD_SUFFIX = 2;
-}
-
-enum ProtocolRoute {
-  PROTOCOL_ROUTE_UNSPECIFIED = 0;
-  PROTOCOL_ROUTE_HTTP = 1;
-  PROTOCOL_ROUTE_TLS_SNI = 2;
 }
 
 message Http01ChallengeKey {
@@ -547,17 +573,9 @@ message DeleteHttp01ChallengeResponse {
   bool deleted = 1;
 }
 
-message ExpireHttp01ChallengesRequest {
-  int64 now_unix_millis = 1;
-  optional uint64 limit = 2;
-}
-
-message ExpireHttp01ChallengesResponse {
-  uint64 expired = 1;
-}
-
+// Addresses the instance's materialization in this control plane's target.
 message ReconcileMaterializationRequest {
-  string materialization_id = 1;
+  string instance_id = 1;
   bool status_only = 2;
 }
 
@@ -565,6 +583,9 @@ message ReconcileMaterializationResponse {
   bool found = 1;
   string materialization_id = 2;
   string state = 3;
+  // The request scheduled the work again, no earlier than its drain deadline.
+  // False with status_only, for another target, for a Ready or Deleted
+  // materialization, and while an attempt holds the lease.
   bool attempted = 4;
   string lease_owner = 5;
   int64 lease_expires_at_unix_millis = 6;
@@ -574,34 +595,32 @@ message ReconcileMaterializationResponse {
   int64 next_attempt_at_unix_millis = 10;
   int64 operation_deadline_unix_millis = 11;
   uint32 failure_count = 12;
+  // transient: the work retries after a backoff. permanent: a wake that cannot
+  // succeed, or a cleanup parked by an object another owner holds. deadline: a
+  // wake that passed its operation deadline. Empty when no failure is recorded.
   string failure_kind = 13;
   string failure_message = 14;
-  UncertainMaterializationEffect uncertain_effect = 15;
-  string wake_failure_message = 16;
+  // Why the last wake ended in failure; kept while its cleanup retries.
+  string wake_failure_message = 15;
 }
 
-message UncertainMaterializationEffect {
-  uint64 instance_generation = 1;
-  string owner = 2;
-  uint64 lease_attempt = 3;
-  uint64 effect_id = 4;
-  string operation = 5;
-  RenderedObjectRef object = 6;
-  string expected_uid = 7;
-  string expected_resource_version = 8;
-  int64 started_at_unix_millis = 9;
-}
-
+// Addresses the instance's materialization in this control plane's target.
 message ForceDeleteMaterializationRequest {
-  string materialization_id = 1;
+  string instance_id = 1;
   string operator = 2;
   string reason = 3;
 }
 
+// The materialization's record, inventory and exclusivity keys are removed
+// without touching Kubernetes, and its instance is left where the next wake
+// can start: Waking becomes Failed, Running becomes Cold, and Draining becomes
+// Cold with its deferred wake started.
 message ForceDeleteMaterializationResponse {
   bool found = 1;
   string materialization_id = 2;
+  // The refs recorded before the row was cleared.
   repeated RenderedObjectRef observed_refs = 3;
+  // Best-effort live observations of those refs.
   repeated ProjectionObservation projection_observations = 4;
 }
 
@@ -677,6 +696,15 @@ message ReencryptCertificateRequest {
   string certificate_id = 1;
   optional uint64 expected_version = 2;
   optional uint64 expected_sealing_revision = 3;
+}
+// Re-seals a batch of the active certificates held under one sealing key with
+// the key ring's active key. Repeat the call until `remaining` is zero; the key
+// can then leave the ring.
+message ReencryptCertificatesRequest { string sealing_key_id = 1; }
+message ReencryptCertificatesResponse {
+  uint32 reencrypted = 1;
+  // Active certificates still sealed under the key.
+  uint64 remaining = 2;
 }
 message ResolveTlsCertificateRequest {
   string server_name = 1;

@@ -23,6 +23,8 @@ const HOST: &str = "dynamic.sleepypods.test";
 const IDS: [&str; 2] = ["dynamic-a", "dynamic-b"];
 const CP: &str = "sleepypods-control-plane";
 const FP: &str = "sleepypods-frontline";
+/// The control plane serves the operator service on its own listener.
+const OPERATOR_PORT: u16 = 50053;
 
 fn now() -> i64 {
     SystemTime::now()
@@ -98,12 +100,18 @@ async fn instance(operator: &mut Operator, id: &str) -> TestResult<Instance> {
         .into_inner())
 }
 async fn create(operator: &mut Operator, config: &E2eConfig) -> TestResult<()> {
+    // The protocol fixture serves HTTP/2 without TLS, so the class declares an
+    // h2c app port and HTTP/2 reaches the app on both hops.
+    let mut template = manifest_template(config, "http", None);
+    template
+        .sidecar
+        .as_mut()
+        .ok_or("manifest template has a sidecar")?
+        .app_protocol = pb::AppProtocol::H2c as i32;
     operator
         .create_workload_class_version(CreateWorkloadClassVersionRequest {
-            idempotency_key: "dynamic-class".into(),
             class_id: "dynamic-web".into(),
             version: 1,
-            default_values: HashMap::new(),
             value_schema: Some(WorkloadValueSchema {
                 fields: HashMap::from([(
                     "target".into(),
@@ -114,8 +122,7 @@ async fn create(operator: &mut Operator, config: &E2eConfig) -> TestResult<()> {
                 )]),
                 allow_extra: false,
             }),
-            template_generation: 1,
-            template: Some(manifest_template(config, "http", None)),
+            template: Some(template),
             sleep_policy: Some(WorkloadSleepPolicy {
                 idle_timeout_ms: 1000,
                 idle_retry_backoff_ms: 500,
@@ -128,13 +135,13 @@ async fn create(operator: &mut Operator, config: &E2eConfig) -> TestResult<()> {
     for (index, id) in IDS.iter().enumerate() {
         operator
             .create_instance(CreateInstanceRequest {
-                idempotency_key: format!("create-{id}"),
                 instance_id: (*id).into(),
                 workload_class: Some(WorkloadClassVersionRef {
                     class_id: "dynamic-web".into(),
                     version: 1,
                 }),
                 values: HashMap::from([("target".into(), (*id).into())]),
+                routes: Vec::new(),
             })
             .await?;
         let mut identity = http_route_identity(RouteHostKind::Exact as i32, HOST);
@@ -143,11 +150,9 @@ async fn create(operator: &mut Operator, config: &E2eConfig) -> TestResult<()> {
         }
         operator
             .create_route_binding(CreateRouteBindingRequest {
-                idempotency_key: format!("route-{id}"),
                 route_binding_id: format!("route-{id}"),
                 instance_id: (*id).into(),
                 identity: Some(identity),
-                protocol: ProtocolRoute::Http as i32,
             })
             .await?;
     }
@@ -332,7 +337,7 @@ async fn dynamic_certificate_lifecycle_through_exact_replicas() -> TestResult<()
     }
     control_plane::install_rustls_crypto_provider();
     let mut config = E2eConfig::from_env()?;
-    // HTTP/2 is preserved upstream; use the existing H1/H2/WS backend fixture.
+    // The H1/H2/WS protocol fixture, behind an h2c app port.
     config.app_image = env::var("SLEEPYPODS_E2E_PROTOCOL_APP_IMAGE")?;
     let kube = Client::try_default().await?;
     let mut artifact = Artifact::new()?;
@@ -354,7 +359,7 @@ async fn dynamic_certificate_lifecycle_through_exact_replicas() -> TestResult<()
     Ok(())
 }
 async fn run(config: &E2eConfig, kube: Client, artifact: &mut Artifact) -> TestResult<()> {
-    let mut cp = peers(kube.clone(), &config.namespace, CP, 2, &[50051]).await?;
+    let mut cp = peers(kube.clone(), &config.namespace, CP, 2, &[OPERATOR_PORT]).await?;
     let mut fronts = peers(
         kube.clone(),
         &config.namespace,
@@ -379,10 +384,16 @@ async fn run(config: &E2eConfig, kube: Client, artifact: &mut Artifact) -> TestR
             .iter()
             .all(|v| !v.name.contains("TLS_TERMINATION_CERTS"))));
     }
-    let mut first =
-        connect_operator(&format!("https://localhost:{}", cp[0].addr(50051).port())).await?;
-    let mut second =
-        connect_operator(&format!("https://localhost:{}", cp[1].addr(50051).port())).await?;
+    let mut first = connect_operator(&format!(
+        "https://localhost:{}",
+        cp[0].addr(OPERATOR_PORT).port()
+    ))
+    .await?;
+    let mut second = connect_operator(&format!(
+        "https://localhost:{}",
+        cp[1].addr(OPERATOR_PORT).port()
+    ))
+    .await?;
     create(&mut first, config).await?;
     expect_state(&mut second, PbInstanceState::Cold, 0).await?;
     let challenge = pb::Http01ChallengeKey {
@@ -621,12 +632,20 @@ async fn run(config: &E2eConfig, kube: Client, artifact: &mut Artifact) -> TestR
     delivery_service(kube.clone(), &config.namespace, false).await?;
     scale(kube.clone(), &config.namespace, CP, 2).await?;
     let old_cp_uids = cp.iter().map(|p| p.uid().to_owned()).collect::<Vec<_>>();
-    cp = peers(kube.clone(), &config.namespace, CP, 2, &[50051]).await?;
+    cp = peers(kube.clone(), &config.namespace, CP, 2, &[OPERATOR_PORT]).await?;
     assert!(cp
         .iter()
         .all(|p| !old_cp_uids.iter().any(|uid| uid == p.uid())));
-    first = connect_operator(&format!("https://localhost:{}", cp[0].addr(50051).port())).await?;
-    second = connect_operator(&format!("https://localhost:{}", cp[1].addr(50051).port())).await?;
+    first = connect_operator(&format!(
+        "https://localhost:{}",
+        cp[0].addr(OPERATOR_PORT).port()
+    ))
+    .await?;
+    second = connect_operator(&format!(
+        "https://localhost:{}",
+        cp[1].addr(OPERATOR_PORT).port()
+    ))
+    .await?;
     no_delivery_endpoints(kube.clone(), &config.namespace).await?;
     publish(&mut second, "dynamic-cert-a", 3, &a4).await?;
     for front in &fronts {
@@ -773,7 +792,7 @@ async fn run(config: &E2eConfig, kube: Client, artifact: &mut Artifact) -> TestR
     );
     artifact.record("default-lease-outage-refusal",serde_json::json!({"elapsed_millis":outage.elapsed().as_millis(),"warm_pod_uid":fronts[0].uid()}))?;
     scale(kube.clone(), &config.namespace, CP, 2).await?;
-    cp = peers(kube.clone(), &config.namespace, CP, 2, &[50051]).await?;
+    cp = peers(kube.clone(), &config.namespace, CP, 2, &[OPERATOR_PORT]).await?;
     fronts = peers(
         kube.clone(),
         &config.namespace,

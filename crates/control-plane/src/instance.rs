@@ -3,8 +3,12 @@ pub use sleepypods_api::InstanceState;
 use std::{collections::BTreeMap, error::Error, fmt};
 
 use crate::{
-    ids::{Generation, IdempotencyKey, InstanceId},
-    route::{RouteBindingRecord, RouteBindingSpec},
+    ids::{Generation, InstanceId, RouteBindingId},
+    manifest::{
+        render_manifests_with_options, ManifestRenderError, RenderManifestOptions,
+        RenderManifestRequest,
+    },
+    route::{RouteBindingRecord, RouteIdentity},
     sleep_policy::SleepPolicyError,
     workload::{ValueSchemaError, WorkloadClassVersion, WorkloadClassVersionRef},
 };
@@ -22,18 +26,23 @@ pub struct InstanceRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateInstanceRequest {
-    pub idempotency_key: IdempotencyKey,
     pub instance_id: InstanceId,
     pub workload_class: WorkloadClassVersionRef,
     pub values: InstanceValues,
-    pub route_bindings: Vec<RouteBindingSpec>,
+    pub route_bindings: Vec<InstanceRoute>,
+}
+
+/// A route binding created in the same transaction as its instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstanceRoute {
+    pub id: RouteBindingId,
+    pub identity: RouteIdentity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateInstanceResult {
     pub instance: InstanceRecord,
     pub route_bindings: Vec<RouteBindingRecord>,
-    pub idempotency_replayed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,132 +56,9 @@ pub struct RequestInstanceDeletion {
     pub expected_generation: Generation,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeleteInstanceRequest {
-    pub instance_id: InstanceId,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompareAndSwapInstanceStateRequest {
-    pub instance_id: InstanceId,
-    pub expected_generation: Generation,
-    pub next_state: InstanceState,
-    pub reason: StateTransitionReason,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StateTransitionReason {
-    OperatorRequested,
-    WakeRequested,
-    MaterializationReady,
-    SleepRequested,
-    IdleReported,
-    DrainCompleted,
-    FailureReported(String),
-    DeleteRequested,
-    DeleteFinalized,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InvalidStateTransition {
-    pub current: InstanceState,
-    pub next: InstanceState,
-    pub reason: StateTransitionReason,
-}
-
-pub fn validate_instance_state_transition(
-    current: InstanceState,
-    next: InstanceState,
-    reason: &StateTransitionReason,
-) -> Result<(), InvalidStateTransition> {
-    let valid = matches!(
-        (current, next, reason),
-        (
-            InstanceState::Cold,
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested
-        ) | (
-            InstanceState::Cold,
-            InstanceState::Deleting,
-            StateTransitionReason::DeleteRequested
-        ) | (
-            InstanceState::Waking,
-            InstanceState::Running,
-            StateTransitionReason::MaterializationReady
-        ) | (
-            InstanceState::Waking,
-            InstanceState::Failed,
-            StateTransitionReason::FailureReported(_)
-        ) | (
-            InstanceState::Waking,
-            InstanceState::Deleting,
-            StateTransitionReason::DeleteRequested
-        ) | (
-            InstanceState::Running,
-            InstanceState::Draining,
-            StateTransitionReason::SleepRequested | StateTransitionReason::IdleReported
-        ) | (
-            InstanceState::Running,
-            InstanceState::Deleting,
-            StateTransitionReason::DeleteRequested
-        ) | (
-            InstanceState::Draining,
-            InstanceState::Cold,
-            StateTransitionReason::DrainCompleted
-        ) | (
-            InstanceState::Draining,
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested
-        ) | (
-            InstanceState::Draining,
-            InstanceState::Deleting,
-            StateTransitionReason::DeleteRequested
-        ) | (
-            InstanceState::Failed,
-            InstanceState::Waking,
-            StateTransitionReason::WakeRequested
-        ) | (
-            InstanceState::Failed,
-            InstanceState::Deleting,
-            StateTransitionReason::DeleteRequested
-        ) | (
-            InstanceState::Deleting,
-            InstanceState::Deleted,
-            StateTransitionReason::DeleteFinalized
-        )
-    );
-
-    if valid {
-        Ok(())
-    } else {
-        Err(InvalidStateTransition {
-            current,
-            next,
-            reason: reason.clone(),
-        })
-    }
-}
-
-impl fmt::Display for InvalidStateTransition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "invalid instance state transition: {:?} -> {:?} for {:?}",
-            self.current, self.next, self.reason
-        )
-    }
-}
-
-impl Error for InvalidStateTransition {}
-
 impl CreateInstanceRequest {
-    pub fn new(
-        idempotency_key: IdempotencyKey,
-        instance_id: InstanceId,
-        workload_class: WorkloadClassVersionRef,
-    ) -> Self {
+    pub fn new(instance_id: InstanceId, workload_class: WorkloadClassVersionRef) -> Self {
         Self {
-            idempotency_key,
             instance_id,
             workload_class,
             values: InstanceValues::new(),
@@ -185,7 +71,7 @@ impl CreateInstanceRequest {
         self
     }
 
-    pub fn with_route_bindings(mut self, route_bindings: Vec<RouteBindingSpec>) -> Self {
+    pub fn with_route_bindings(mut self, route_bindings: Vec<InstanceRoute>) -> Self {
         self.route_bindings = route_bindings;
         self
     }
@@ -201,6 +87,37 @@ impl CreateInstanceRequest {
         workload_class.sleep_policy.resolve(&self.values)?;
         Ok(self)
     }
+
+    /// Renders the instance as its first wake will. Call it on a request whose
+    /// values `validate_values_against` has completed.
+    pub(crate) fn validate_renders(
+        &self,
+        workload_class: &WorkloadClassVersion,
+        namespace: &str,
+        options: RenderManifestOptions<'_>,
+    ) -> Result<(), CreateInstanceValidationError> {
+        let instance = InstanceRecord {
+            id: self.instance_id.clone(),
+            workload_class: self.workload_class.clone(),
+            values: self.values.clone(),
+            state: InstanceState::Cold,
+            generation: Generation::new(1),
+        };
+        render_manifests_with_options(
+            RenderManifestRequest {
+                template: &workload_class.template,
+                instance: &instance,
+                sleep_policy: workload_class.sleep_policy.resolve(&self.values)?,
+                namespace,
+            },
+            options,
+        )
+        .map_err(CreateInstanceValidationError::Render)?;
+        workload_class
+            .render_exclusivity_keys(&self.values)
+            .map_err(CreateInstanceValidationError::Render)?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,6 +125,7 @@ pub enum CreateInstanceValidationError {
     WorkloadClass(crate::workload::WorkloadClassValidationError),
     ValueSchema(ValueSchemaError),
     SleepPolicy(SleepPolicyError),
+    Render(ManifestRenderError),
 }
 
 impl fmt::Display for CreateInstanceValidationError {
@@ -216,6 +134,7 @@ impl fmt::Display for CreateInstanceValidationError {
             Self::WorkloadClass(error) => error.fmt(f),
             Self::ValueSchema(error) => error.fmt(f),
             Self::SleepPolicy(error) => error.fmt(f),
+            Self::Render(error) => error.fmt(f),
         }
     }
 }
@@ -240,34 +159,10 @@ impl GetInstanceRequest {
     }
 }
 
-impl DeleteInstanceRequest {
-    pub fn new(instance_id: InstanceId) -> Self {
-        Self { instance_id }
-    }
-}
-
-impl CompareAndSwapInstanceStateRequest {
-    pub fn new(
-        instance_id: InstanceId,
-        expected_generation: Generation,
-        next_state: InstanceState,
-        reason: StateTransitionReason,
-    ) -> Self {
-        Self {
-            instance_id,
-            expected_generation,
-            next_state,
-            reason,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use crate::{
-        ids::{Generation, IdempotencyKey, InstanceId, WorkloadClassId},
+        ids::{Generation, InstanceId, WorkloadClassId},
         manifest::{
             ContainerPortTemplate, ContainerTemplate, ManifestTemplate, ServicePortTemplate,
             ServiceTemplate, SidecarTemplate, TemplateText, WorkloadKind, WorkloadTemplate,
@@ -279,10 +174,7 @@ mod tests {
         },
     };
 
-    use super::{
-        validate_instance_state_transition, CreateInstanceRequest, InstanceState, InstanceValues,
-        StateTransitionReason,
-    };
+    use super::{CreateInstanceRequest, InstanceValues};
 
     #[test]
     fn create_instance_validation_applies_schema_defaults() {
@@ -427,137 +319,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn instance_state_validator_accepts_lifecycle_edges() {
-        for (current, next, reason) in [
-            (
-                InstanceState::Cold,
-                InstanceState::Waking,
-                StateTransitionReason::WakeRequested,
-            ),
-            (
-                InstanceState::Cold,
-                InstanceState::Deleting,
-                StateTransitionReason::DeleteRequested,
-            ),
-            (
-                InstanceState::Waking,
-                InstanceState::Running,
-                StateTransitionReason::MaterializationReady,
-            ),
-            (
-                InstanceState::Waking,
-                InstanceState::Deleting,
-                StateTransitionReason::DeleteRequested,
-            ),
-            (
-                InstanceState::Running,
-                InstanceState::Draining,
-                StateTransitionReason::SleepRequested,
-            ),
-            (
-                InstanceState::Running,
-                InstanceState::Draining,
-                StateTransitionReason::IdleReported,
-            ),
-            (
-                InstanceState::Running,
-                InstanceState::Deleting,
-                StateTransitionReason::DeleteRequested,
-            ),
-            (
-                InstanceState::Draining,
-                InstanceState::Cold,
-                StateTransitionReason::DrainCompleted,
-            ),
-            (
-                InstanceState::Draining,
-                InstanceState::Waking,
-                StateTransitionReason::WakeRequested,
-            ),
-            (
-                InstanceState::Draining,
-                InstanceState::Deleting,
-                StateTransitionReason::DeleteRequested,
-            ),
-            (
-                InstanceState::Failed,
-                InstanceState::Waking,
-                StateTransitionReason::WakeRequested,
-            ),
-            (
-                InstanceState::Failed,
-                InstanceState::Deleting,
-                StateTransitionReason::DeleteRequested,
-            ),
-            (
-                InstanceState::Deleting,
-                InstanceState::Deleted,
-                StateTransitionReason::DeleteFinalized,
-            ),
-        ] {
-            validate_instance_state_transition(current, next, &reason)
-                .expect("transition should be allowed");
-        }
-
-        validate_instance_state_transition(
-            InstanceState::Waking,
-            InstanceState::Failed,
-            &StateTransitionReason::FailureReported("readiness timeout".to_owned()),
-        )
-        .expect("waking failures should be allowed");
-    }
-
-    #[test]
-    fn instance_state_validator_rejects_nonsensical_edges() {
-        for (current, next, reason) in [
-            (
-                InstanceState::Cold,
-                InstanceState::Running,
-                StateTransitionReason::MaterializationReady,
-            ),
-            (
-                InstanceState::Running,
-                InstanceState::Waking,
-                StateTransitionReason::WakeRequested,
-            ),
-            (
-                InstanceState::Failed,
-                InstanceState::Running,
-                StateTransitionReason::MaterializationReady,
-            ),
-            (
-                InstanceState::Deleting,
-                InstanceState::Running,
-                StateTransitionReason::MaterializationReady,
-            ),
-            (
-                InstanceState::Waking,
-                InstanceState::Draining,
-                StateTransitionReason::SleepRequested,
-            ),
-            (
-                InstanceState::Deleted,
-                InstanceState::Waking,
-                StateTransitionReason::WakeRequested,
-            ),
-            (
-                InstanceState::Deleting,
-                InstanceState::Deleted,
-                StateTransitionReason::DeleteRequested,
-            ),
-        ] {
-            let error = validate_instance_state_transition(current, next, &reason)
-                .expect_err("transition should be rejected");
-            assert_eq!(error.current, current);
-            assert_eq!(error.next, next);
-            assert_eq!(error.reason, reason);
-        }
-    }
-
     fn create_request() -> CreateInstanceRequest {
         CreateInstanceRequest::new(
-            IdempotencyKey::new("key-1").expect("valid key"),
             InstanceId::new("instance-1").expect("valid instance ID"),
             WorkloadClassVersionRef::new(
                 WorkloadClassId::new("class-1").expect("valid class ID"),
@@ -579,9 +342,7 @@ mod tests {
                 WorkloadClassId::new("class-1").expect("valid class ID"),
                 Generation::new(1),
             ),
-            template_generation: Generation::new(1),
             template: test_manifest_template(),
-            default_values: BTreeMap::new(),
             value_schema,
             sleep_policy,
             exclusivity_keys: vec![],
@@ -616,12 +377,14 @@ mod tests {
                     }],
                     env: Vec::new(),
                 },
+                termination_grace_period_seconds: None,
             },
             sidecar: SidecarTemplate {
                 name: "sleepypods-sidecar".to_owned(),
                 image: TemplateText::literal("sleepypods/sidecar:test"),
                 listen_port: 15000,
                 mode: None,
+                app_protocol: Default::default(),
             },
             service: Some(ServiceTemplate {
                 name: TemplateText::literal("app"),

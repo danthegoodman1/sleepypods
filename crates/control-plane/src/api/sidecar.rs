@@ -5,45 +5,34 @@ use tonic::{Request, Response, Status};
 use crate::{
     api::{
         pb::{self, sidecar_control_plane_server::SidecarControlPlaneServer},
-        route_events::RouteSubscriptionBroker,
+        store_error_to_status,
     },
     idle::{self, ReportIdleError, ReportIdleResult, ReportIdleUnavailableReason},
     ids::{Generation, InstanceId},
     materialization::MaterializationTarget,
     materializer::{KubernetesMaterializer, KubernetesMaterializerClient},
-    store::{ControlPlaneStore, StoreError},
+    store::SleepStore,
 };
 
 pub const SIDECAR_SERVICE_NAME: &str = "sleepypods.controlplane.v1.SidecarControlPlane";
 
 #[derive(Clone)]
 pub struct StoreBackedSidecarApi<C> {
-    store: Arc<dyn ControlPlaneStore>,
+    store: Arc<dyn SleepStore>,
     materializer: KubernetesMaterializer<C>,
     target: MaterializationTarget,
-    route_events: RouteSubscriptionBroker,
 }
 
 impl<C> StoreBackedSidecarApi<C> {
     pub fn new(
-        store: Arc<dyn ControlPlaneStore>,
+        store: Arc<dyn SleepStore>,
         materializer: KubernetesMaterializer<C>,
         target: MaterializationTarget,
-    ) -> Self {
-        Self::with_route_events(store, materializer, target, RouteSubscriptionBroker::new())
-    }
-
-    pub fn with_route_events(
-        store: Arc<dyn ControlPlaneStore>,
-        materializer: KubernetesMaterializer<C>,
-        target: MaterializationTarget,
-        route_events: RouteSubscriptionBroker,
     ) -> Self {
         Self {
             store,
             materializer,
             target,
-            route_events,
         }
     }
 }
@@ -51,7 +40,7 @@ impl<C> StoreBackedSidecarApi<C> {
 pub type StoreBackedSidecarGrpcService<C> = SidecarControlPlaneServer<StoreBackedSidecarApi<C>>;
 
 pub fn sidecar_grpc_service_with_store<C>(
-    store: Arc<dyn ControlPlaneStore>,
+    store: Arc<dyn SleepStore>,
     materializer: KubernetesMaterializer<C>,
     target: MaterializationTarget,
 ) -> StoreBackedSidecarGrpcService<C>
@@ -59,25 +48,8 @@ where
     C: KubernetesMaterializerClient + Clone + 'static,
 {
     SidecarControlPlaneServer::new(StoreBackedSidecarApi::new(store, materializer, target))
-}
-
-pub fn sidecar_grpc_service_with_store_and_route_events<C>(
-    store: Arc<dyn ControlPlaneStore>,
-    materializer: KubernetesMaterializer<C>,
-    target: MaterializationTarget,
-    route_events: RouteSubscriptionBroker,
-) -> StoreBackedSidecarGrpcService<C>
-where
-    C: KubernetesMaterializerClient + Clone + 'static,
-{
-    SidecarControlPlaneServer::new(StoreBackedSidecarApi::with_route_events(
-        store,
-        materializer,
-        target,
-        route_events,
-    ))
-    .max_decoding_message_size(256 * 1024)
-    .max_encoding_message_size(1024 * 1024)
+        .max_decoding_message_size(256 * 1024)
+        .max_encoding_message_size(1024 * 1024)
 }
 
 #[tonic::async_trait]
@@ -100,29 +72,10 @@ where
         )
         .await
         {
-            Ok(result) => {
-                if let ReportIdleResult::Accepted { instance } = &result {
-                    notify_instance_routes_changed(
-                        self.store.as_ref(),
-                        &self.route_events,
-                        instance.id.clone(),
-                    )
-                    .await?;
-                }
-                Ok(Response::new(report_idle_result_to_proto(result)))
-            }
+            Ok(result) => Ok(Response::new(report_idle_result_to_proto(result))),
             Err(error) => report_idle_error_response(request_instance_id, error).map(Response::new),
         }
     }
-}
-
-async fn notify_instance_routes_changed(
-    _store: &dyn ControlPlaneStore,
-    route_events: &RouteSubscriptionBroker,
-    instance_id: InstanceId,
-) -> Result<(), Status> {
-    route_events.notify_instance_changed(instance_id);
-    Ok(())
 }
 
 fn report_idle_request_from_proto(
@@ -219,60 +172,4 @@ fn report_idle_unavailable_reason_to_proto(
 
 fn invalid_argument_status(error: impl std::fmt::Display) -> Status {
     Status::invalid_argument(error.to_string())
-}
-
-fn store_error_to_status(error: StoreError) -> Status {
-    match error {
-        StoreError::SleepDeferred { retry_after } => {
-            let mut status = Status::failed_precondition(format!(
-                "automatic sleep deferred for {} ms after activation",
-                retry_after.as_millis()
-            ));
-            status.metadata_mut().insert(
-                sleepypods_api::IDLE_RETRY_AFTER_METADATA,
-                retry_after
-                    .as_millis()
-                    .min(sleepypods_api::INITIAL_ACTIVATION_TIMEOUT.as_millis())
-                    .to_string()
-                    .parse()
-                    .expect("decimal metadata"),
-            );
-            status
-        }
-        StoreError::InvalidArgument { message } => Status::invalid_argument(message),
-        StoreError::NotFound { resource } => Status::not_found(format!("{resource} not found")),
-        StoreError::AlreadyExists { resource } => {
-            Status::already_exists(format!("{resource} already exists"))
-        }
-        StoreError::GenerationConflict { expected, actual } => Status::failed_precondition(
-            format!("generation conflict: expected generation {expected}, found {actual}"),
-        ),
-        StoreError::ExclusivityConflict {
-            cluster_id,
-            namespace,
-            key_name,
-            owner_instance_id,
-            owner_generation,
-        } => {
-            let mut message = format!(
-                "exclusivity key {key_name:?} is already held for target {cluster_id}/{namespace}"
-            );
-            if let Some(owner_instance_id) = owner_instance_id {
-                message.push_str(&format!(" by instance {owner_instance_id}"));
-            }
-            if let Some(owner_generation) = owner_generation {
-                message.push_str(&format!(" generation {owner_generation}"));
-            }
-            Status::failed_precondition(message)
-        }
-        StoreError::LeaseConflict { message } => Status::aborted(message),
-        StoreError::IdempotencyResourceDeleted { resource } => {
-            Status::failed_precondition(format!("idempotent replay refers to a deleted {resource}"))
-        }
-        StoreError::IdempotencyConflict => {
-            Status::already_exists("idempotency key was already used for a different request")
-        }
-        StoreError::Unavailable { message } => Status::unavailable(message),
-        StoreError::Internal { message } => Status::internal(message),
-    }
 }

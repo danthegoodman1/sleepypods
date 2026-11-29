@@ -8,7 +8,7 @@ use crate::{
         MaterializationTarget,
     },
     materializer::{KubernetesMaterializer, KubernetesMaterializerClient},
-    store::{ControlPlaneStore, StoreError},
+    store::{SleepStore, StoreError},
     workload::LoadWorkloadClassVersionRequest,
 };
 
@@ -82,7 +82,7 @@ pub async fn report_idle<S, C>(
     request: ReportIdleRequest,
 ) -> Result<ReportIdleResult, ReportIdleError>
 where
-    S: ControlPlaneStore + ?Sized,
+    S: SleepStore + ?Sized,
     C: KubernetesMaterializerClient,
 {
     if request.active_count > 0 {
@@ -92,16 +92,13 @@ where
     }
 
     let current = load_instance(store, request.instance_id.clone()).await?;
-    if current.state == InstanceState::Running {
-        verify_idle_member(store, materializer, &target, &request, &current).await?;
-        return begin_running_sleep(store, target, request, &current).await;
-    }
-    if current.generation != request.expected_generation {
-        return generation_mismatch_result(&request, current);
-    }
-
     match current.state {
-        InstanceState::Running => unreachable!("running generation handled above"),
+        InstanceState::Running => {
+            let policy =
+                verify_idle_member(store, materializer, &target, &request, &current).await?;
+            begin_running_sleep(store, target, request, &current, policy).await
+        }
+        InstanceState::Draining => already_draining(store, &target, &request, current).await,
         state => Ok(ReportIdleResult::Unavailable {
             instance: current,
             reason: unavailable_reason_for_state(state),
@@ -109,16 +106,56 @@ where
     }
 }
 
+/// Answers a report for an instance that is already draining.
+///
+/// A sidecar holds its projection generation for the Pod's life, while the
+/// instance's revision advances with every transition, a revive included. The
+/// report is the draining Pod's own when the projection matches.
+async fn already_draining<S>(
+    store: &S,
+    target: &MaterializationTarget,
+    request: &ReportIdleRequest,
+    current: InstanceRecord,
+) -> Result<ReportIdleResult, ReportIdleError>
+where
+    S: SleepStore + ?Sized,
+{
+    let projection = store
+        .load_active_materialization(LoadActiveMaterializationRequest::new(
+            current.id.clone(),
+            target.clone(),
+        ))
+        .await
+        .map_err(ReportIdleError::Store)?
+        .map(|materialization| materialization.projection_generation);
+    match projection {
+        Some(projection) if projection == request.expected_generation => {
+            Ok(ReportIdleResult::AlreadyDraining { instance: current })
+        }
+        Some(actual) => Err(ReportIdleError::GenerationConflict {
+            expected: request.expected_generation,
+            actual,
+        }),
+        None => Ok(ReportIdleResult::Unavailable {
+            instance: current,
+            reason: ReportIdleUnavailableReason::Draining,
+        }),
+    }
+}
+
+/// Begins the drain. The store refuses it, and names when to report again,
+/// until the Ready projection has been up for the idle timeout and the initial
+/// activation window.
 async fn begin_running_sleep<S>(
     store: &S,
     target: MaterializationTarget,
     request: ReportIdleRequest,
     current: &InstanceRecord,
+    sleep_policy: crate::sleep_policy::ResolvedSleepPolicy,
 ) -> Result<ReportIdleResult, ReportIdleError>
 where
-    S: ControlPlaneStore + ?Sized,
+    S: SleepStore + ?Sized,
 {
-    let sleep_policy = sleep_policy(store, current).await?;
     let minimum_ready_age = Duration::from_millis(sleep_policy.idle_timeout_ms)
         .max(sleepypods_api::INITIAL_ACTIVATION_TIMEOUT);
     let begin = match store
@@ -135,14 +172,12 @@ where
     {
         Ok(begin) => Ok(begin),
         Err(StoreError::NotFound { .. }) => Err(ReportIdleError::NotFound),
+        // Another report or lifecycle request moved the instance first.
         Err(StoreError::GenerationConflict { expected, actual }) => {
-            if actual == expected.next() {
-                let current = load_instance(store, request.instance_id.clone()).await?;
-                if current.generation == actual {
-                    return generation_mismatch_result(&request, current);
-                }
+            let current = load_instance(store, request.instance_id.clone()).await?;
+            if current.state == InstanceState::Draining {
+                return already_draining(store, &target, &request, current).await;
             }
-
             Err(ReportIdleError::GenerationConflict { expected, actual })
         }
         Err(error) => Err(ReportIdleError::Store(error)),
@@ -153,42 +188,22 @@ where
     })
 }
 
-fn generation_mismatch_result(
-    request: &ReportIdleRequest,
-    current: InstanceRecord,
-) -> Result<ReportIdleResult, ReportIdleError> {
-    if Some(current.generation.get()) == request.expected_generation.get().checked_add(1)
-        && current.state == InstanceState::Draining
-    {
-        return Ok(ReportIdleResult::AlreadyDraining { instance: current });
-    }
-
-    if Some(current.generation.get()) == request.expected_generation.get().checked_add(2)
-        && current.state == InstanceState::Cold
-    {
-        return Ok(ReportIdleResult::Accepted { instance: current });
-    }
-
-    Err(ReportIdleError::GenerationConflict {
-        expected: request.expected_generation,
-        actual: current.generation,
-    })
-}
-
+/// Checks that the report comes from a member of the running projection, and
+/// resolves the sleep policy the drain follows.
 async fn verify_idle_member<S, C>(
     store: &S,
     materializer: &KubernetesMaterializer<C>,
     target: &MaterializationTarget,
     request: &ReportIdleRequest,
     current: &InstanceRecord,
-) -> Result<(), ReportIdleError>
+) -> Result<crate::sleep_policy::ResolvedSleepPolicy, ReportIdleError>
 where
-    S: ControlPlaneStore + ?Sized,
+    S: SleepStore + ?Sized,
     C: KubernetesMaterializerClient,
 {
     if request.pod_uid.trim().is_empty() {
         return Err(ReportIdleError::UnsupportedSleep(
-            "pod_uid is required; legacy sidecars cannot authorize automatic sleep".to_owned(),
+            "pod_uid is required to authorize automatic sleep".to_owned(),
         ));
     }
     let class = store
@@ -230,20 +245,6 @@ where
         .sleep_policy
         .resolve(&current.values)
         .map_err(|error| ReportIdleError::SleepPolicy(error.to_string()))?;
-    let minimum_ready_age = Duration::from_millis(policy.idle_timeout_ms)
-        .max(sleepypods_api::INITIAL_ACTIVATION_TIMEOUT);
-    if let Some(age) = store
-        .load_materialization_work_status(materialization.id.clone())
-        .await
-        .map_err(ReportIdleError::Store)?
-        .and_then(|status| status.ready_age)
-    {
-        if age < minimum_ready_age {
-            return Err(ReportIdleError::Store(StoreError::SleepDeferred {
-                retry_after: minimum_ready_age - age,
-            }));
-        }
-    }
 
     let identity = crate::materializer::IdleMemberIdentity {
         instance_id: current.id.clone(),
@@ -255,28 +256,8 @@ where
         .client()
         .verify_idle_member(&materialization.rendered_objects, &identity)
         .await
-        .map_err(|error| ReportIdleError::UnsupportedSleep(error.to_string()))
-}
-
-async fn sleep_policy<S>(
-    store: &S,
-    instance: &InstanceRecord,
-) -> Result<crate::sleep_policy::ResolvedSleepPolicy, ReportIdleError>
-where
-    S: ControlPlaneStore + ?Sized,
-{
-    let workload_class = store
-        .load_workload_class_version(LoadWorkloadClassVersionRequest::new(
-            instance.workload_class.clone(),
-        ))
-        .await
-        .map_err(ReportIdleError::Store)?
-        .ok_or(ReportIdleError::WorkloadClassNotFound)?;
-    let sleep_policy = workload_class
-        .sleep_policy
-        .resolve(&instance.values)
-        .map_err(|error| ReportIdleError::SleepPolicy(error.to_string()))?;
-    Ok(sleep_policy)
+        .map_err(|error| ReportIdleError::UnsupportedSleep(error.to_string()))?;
+    Ok(policy)
 }
 
 async fn load_instance<S>(
@@ -284,7 +265,7 @@ async fn load_instance<S>(
     instance_id: InstanceId,
 ) -> Result<InstanceRecord, ReportIdleError>
 where
-    S: ControlPlaneStore + ?Sized,
+    S: SleepStore + ?Sized,
 {
     store
         .get_instance(GetInstanceRequest::new(instance_id))

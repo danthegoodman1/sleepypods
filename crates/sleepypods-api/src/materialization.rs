@@ -1,10 +1,5 @@
-use sleepypods_types::{EmptyStringError, NonEmptyString};
-use std::{
-    error::Error,
-    fmt,
-    net::{IpAddr, SocketAddr},
-    str::FromStr,
-};
+use crate::ids::{EmptyStringError, NonEmptyString};
+use std::{error::Error, fmt, net::SocketAddr, str::FromStr};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MaterializationTarget {
@@ -18,9 +13,9 @@ pub struct BackendEndpoint {
     address: Option<BackendAddress>,
 }
 
-/// The routable address a ready backend was observed at, alongside the URI a
-/// client would otherwise resolve. Callers that can route to it directly skip
-/// name resolution; callers that cannot keep using [`BackendEndpoint::uri`].
+/// The Pod address of a ready backend: the ready endpoint's IP on the
+/// sidecar's listen port. HTTP forwarding connects to it before the Service
+/// address in [`BackendEndpoint::uri`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BackendAddress(SocketAddr);
 
@@ -89,7 +84,7 @@ impl BackendEndpoint {
         self.uri.as_str()
     }
 
-    /// The observed backend address, when the materializer resolved one.
+    /// The Pod address, when the ready endpoint had one.
     pub fn address(&self) -> Option<BackendAddress> {
         self.address
     }
@@ -118,23 +113,11 @@ impl BackendAddress {
     pub fn socket_addr(&self) -> SocketAddr {
         self.0
     }
-
-    pub fn ip(&self) -> IpAddr {
-        self.0.ip()
-    }
-
-    pub fn port(&self) -> u16 {
-        self.0.port()
-    }
 }
 
 impl InvalidBackendAddress {
     pub fn field(&self) -> &'static str {
         "backend.address"
-    }
-
-    pub fn value(&self) -> &str {
-        &self.value
     }
 }
 
@@ -161,17 +144,11 @@ impl FromStr for BackendAddress {
 
 impl fmt::Display for InvalidBackendAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.field(), self.message)
+        write!(f, "{} {:?}: {}", self.field(), self.value, self.message)
     }
 }
 
 impl Error for InvalidBackendAddress {}
-
-impl InvalidMaterializationTarget {
-    pub fn field(&self) -> &'static str {
-        self.field
-    }
-}
 
 impl fmt::Display for InvalidMaterializationTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -190,7 +167,10 @@ mod tests {
     fn target_requires_cluster_and_namespace() {
         let error = MaterializationTarget::new("cluster-a", "").expect_err("namespace required");
 
-        assert_eq!(error.field(), "namespace");
+        assert_eq!(
+            error.to_string(),
+            "materialization target namespace must not be empty"
+        );
     }
 
     #[test]
@@ -247,14 +227,14 @@ mod tests {
             .parse::<BackendAddress>()
             .expect("valid IPv4 address");
 
-        assert_eq!(v4.port(), 8080);
+        assert_eq!(v4.socket_addr().port(), 8080);
         assert_eq!(v4.to_string(), "10.244.1.7:8080");
 
         let v6 = "[fd00::7]:8080"
             .parse::<BackendAddress>()
             .expect("valid IPv6 address");
 
-        assert_eq!(v6.port(), 8080);
+        assert_eq!(v6.socket_addr().port(), 8080);
         assert_eq!(v6.to_string(), "[fd00::7]:8080");
         assert_eq!(
             v6.socket_addr(),
@@ -276,7 +256,7 @@ mod tests {
                 .expect_err("address is not dialable");
 
             assert_eq!(error.field(), "backend.address");
-            assert_eq!(error.value(), value);
+            assert!(error.to_string().contains(&format!("{value:?}")), "{error}");
         }
     }
 
@@ -293,7 +273,7 @@ mod tests {
                 .expect_err("value is not an address and port");
 
             assert_eq!(error.field(), "backend.address");
-            assert_eq!(error.value(), value);
+            assert!(error.to_string().contains(&format!("{value:?}")), "{error}");
         }
     }
 }

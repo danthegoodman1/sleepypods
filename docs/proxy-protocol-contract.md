@@ -6,45 +6,150 @@ upgrade. Normal upstream HTTP connections remain pooled, including the separate
 HTTP/2 prior-knowledge client used for h2c and gRPC. An idle HTTP keep-alive
 connection does not hold an active-work drain permit.
 
+## Protocol per hop
+
+The protocol a client speaks to frontline is independent of the protocol the
+app serves.
+
+| Hop | Protocol |
+| --- | --- |
+| Client to frontline | HTTP/1.1 or HTTP/2, chosen by the client. TLS-terminated listeners offer `h2` and `http/1.1`. |
+| Frontline to sidecar | The client's HTTP version. The sidecar serves both. |
+| Sidecar to app | The protocol declared for the app port: `http1` (the default) or `h2c`. |
+
+The sidecar reads the app protocol from `SLEEPYPODS_APP_PROTOCOL`, which the
+control plane renders from the workload class.
+
+- An `http1` port receives every request as HTTP/1.1. A request from an
+  HTTP/2 client carries the client's authority as `Host`.
+- An `h2c` port receives every request as prior-knowledge HTTP/2, including
+  requests from HTTP/1.1 clients. `:authority` is the client's authority.
+- gRPC needs HTTP/2 to the app. On an `http1` port the sidecar answers a
+  request with content type `application/grpc` (or a `+codec` form) itself:
+  HTTP 200 with `grpc-status: 12` (unimplemented) and a `grpc-message`.
+  gRPC-Web uses its own content type and travels over HTTP/1.1.
+- A request that asked for trailers keeps `TE: trailers` on every HTTP/2 hop,
+  which gRPC servers require. An HTTP/1.1 hop removes it.
+- WebSocket upgrades use HTTP/1.1 on every hop, on either app protocol. An
+  `h2c` app that accepts WebSockets also serves HTTP/1.1 upgrades on its port.
+
+Frontline replaces spoofable `Forwarded` and `X-Forwarded-*` fields using the
+peer address, the listener scheme and the client's authority: the `Host` field,
+or the request target for an HTTP/2 client. The sidecar preserves that trusted
+edge output and takes the client's authority from `Host`, then
+`X-Forwarded-Host`, then the request target without its userinfo.
+
+## Pod address first
+
+A ready route carries two addresses for its sidecar: the Service address and
+the Pod address, which is the ready endpoint's IP on the sidecar's listen port.
+HTTP and WebSocket forwarding connect to the Pod address first. The Service
+accepts connections only once kube-proxy has programmed it, up to a second
+after the endpoint turns ready; the Pod address answers at once. TLS
+passthrough connects to the Service address only.
+
+Pod addresses are reused, and every sidecar of a class listens on the same
+port, so a connection to a Pod address opens with an instance claim:
+
+```text
+frontline -> sidecar   \0sleepypods-instance <instance-id>\n
+sidecar -> frontline   the same line
+```
+
+- The sidecar echoes a claim that names its own `SLEEPYPODS_INSTANCE_ID` and
+  then serves the connection as HTTP/1.1 or HTTP/2. It closes a connection
+  whose claim names another instance, is malformed, is followed by other bytes
+  before the echo, or misses the setup deadline, so its app never sees a
+  request meant for another instance. The close is the one an excess socket
+  gets: FIN, then the unread input discarded. A connection whose first byte is
+  not `\0` is plain HTTP; Service connections are plain HTTP. The first
+  request's headers have their own setup deadline after the claim.
+- Frontline sends no request byte until it has read the exact echo. The TCP
+  connect and the echo share a 250 ms deadline, or the remaining setup budget
+  when that is shorter. A refused connection, a missing or different echo, or
+  the deadline sends the connection to the Service under the rest of the setup
+  deadline, with the connect recovery described below. The choice is made
+  before a request is written, so no request is replayed.
+- Frontline remembers a failed Pod address with its instance and backend
+  generation, and connects through the Service until the control plane
+  certifies a new backend generation. A stale Pod address therefore costs a
+  frontline one HTTP attempt and one WebSocket attempt. Each remembers up to
+  4,096 failed addresses and starts over when full.
+- `sleepypods_runtime_pod_route_connects_total` counts every attempt by
+  outcome: `pod`, `refused`, `timeout`, `claim_rejected`, `error`, or
+  `known_failed` for an address skipped because it already failed.
+- Pooled upstream connections are keyed by Service address, instance, Pod
+  address and backend generation, so a pool never mixes instances. A
+  connection that fell back to the Service stays in its pool and serves later
+  requests for the same route.
+
 ## WebSocket handshakes
 
-Each proxy validates the client handshake and completes the upstream handshake
-before returning `101 Switching Protocols`. A persistently refused connection
-exhausts the shared setup deadline and returns 504; other connection failures
-return 502. Upstream handshake timeouts return 504. An upstream HTTP rejection retains its
-status, end-to-end response headers and complete body, up to 64 KiB. A larger or
-incomplete rejection body fails with 502 or 504 instead of returning a truncated
-representation. Upgrade response bodies are empty.
+Each proxy completes the upstream handshake before returning `101 Switching
+Protocols`. A persistently refused connection exhausts the shared setup
+deadline and returns 504; other connection failures return 502. Upstream
+handshake timeouts return 504. An upstream HTTP rejection retains its status,
+end-to-end response headers and complete body, up to 64 KiB. A larger or
+incomplete rejection body fails with 502 or 504 instead of returning a
+truncated representation. An upstream that switches to a protocol other than
+WebSocket returns 502. Upgrade response bodies are empty.
 
-Authorization, Cookie, Origin, the original Host, custom application headers,
-offered subprotocols and relevant response headers (including repeated Set-Cookie)
-are preserved. Standard hop-by-hop headers and headers named by Connection are
-removed. Each hop generates its own challenge and validates its own response;
-an upstream can select at most one subprotocol actually offered by the client.
-Frontline replaces spoofable Forwarded and X-Forwarded-* fields using the peer
-address, listener scheme and original Host. Sidecar preserves that trusted edge
-output.
+The handshake passes through unchanged in both directions. The upstream
+receives the client's `Sec-WebSocket-Key`, version, offered subprotocols and
+extensions with Authorization, Cookie, Origin, the original Host and custom
+application headers. The client receives the upstream's
+`Sec-WebSocket-Accept`, selected subprotocol, accepted extensions and other
+response headers, including repeated Set-Cookie. Standard hop-by-hop headers
+and headers named by Connection are removed, and each hop writes its own
+`Connection: upgrade` and `Upgrade: websocket`. The peers validate the
+negotiation; a proxy forwards it.
 
-The relay supports plain RFC 6455 frames. Client extension offers are omitted
-when dialing upstream, so clients offering compression can negotiate an
-uncompressed connection. An upstream claiming any extension is rejected before
-101. HTTP/2 extended CONNECT WebSockets and encrypted `wss` backend origins are
-not supported. HTTPS clients can use frontline TLS termination and the ordinary
-HTTP/1.1 WebSocket upgrade path.
+After the 101 each proxy relays the upgraded bytes and parses no frame.
+Extensions such as permessage-deflate therefore work end to end, a message
+has no proxy size limit, and a session holds two fixed 16 KiB relay buffers
+per hop whatever its peers send. Each direction is relayed independently, so
+a peer that stops reading stalls only its own direction. HTTP/2 extended
+CONNECT WebSockets and encrypted `wss` backend origins are not supported;
+frontline does not advertise the extended CONNECT setting, so HTTP/2 clients
+open WebSockets over HTTP/1.1. HTTPS clients can use frontline TLS termination
+and the ordinary HTTP/1.1 WebSocket upgrade path.
+
+## Listeners and sockets
+
+Every listener runs one accept loop. A failed `accept` never ends it: an error
+that belongs to one connection (aborted, reset, unreachable peer) is skipped,
+and any other error, such as an exhausted file-descriptor table, pauses the
+loop for 100 ms. When shutdown starts the listening socket closes first, so
+new connections are refused while admitted work drains.
+
+Every accepted and dialled socket has Nagle disabled and TCP keepalive enabled:
+probes start after 60 seconds of silence and repeat every 10 seconds, and
+three unanswered probes end the connection. A peer that vanishes without
+closing is found after about 90 seconds on any protocol.
 
 ## Setup and progress deadlines
 
 - The first incoming HTTP request must finish headers within 10 seconds,
   including a silent connection or incomplete HTTP/2 preface. HTTP/1.1 headers
-  have a 64 KiB buffer limit and a 10-second per-request read deadline.
-- Ordinary HTTP upstream connection establishment has a 10-second deadline.
+  have a 64 KiB buffer limit.
+- An HTTP/1.1 server connection waits up to 90 seconds for each later request
+  (`SLEEPYPODS_PROXY_KEEPALIVE_IDLE_TIMEOUT_MS`), measured until that request's
+  headers are complete. The upstream pool idle timeout must be shorter, so a
+  proxy retires a pooled connection before the next hop closes it; startup
+  rejects configuration where it is not.
+- Ordinary HTTP upstream connection establishment has a 10-second deadline,
+  which includes the Pod attempt of at most 250 ms.
   HTTP/1, HTTP/2, WebSocket, TCP and SNI share pre-dispatch connection recovery.
   Completed connect-stage errors containing `ConnectionRefused` or `TimedOut`
   may retry, at most once per 50 ms; other errors return immediately. The
   initial probing window lasts the smaller of one second and a quarter of
-  the available setup budget. During that window each TCP cap is bounded by
-  the remaining probing time; later attempts get the remaining overall
-  budget. This does not depend on which per-address error Hyper preserves.
+  the available setup budget. During that window TCP attempts are short
+  probes: the first is capped at 100 ms and each later cap doubles, bounded by
+  the remaining probing time. A backend whose address starts answering a
+  moment after it turns ready is therefore reached about one short probe
+  later. Attempts after the window get the remaining overall budget, so a
+  slow path can still complete. This does not depend on which per-address
+  error Hyper preserves.
   Attempts retain the same admission/pool permit and total deadline.
   Each old TCP attempt is dropped before its replacement starts. This can
   recover a transient stale Service flow while allowing a slower replacement;
@@ -56,29 +161,80 @@ HTTP/1.1 WebSocket upgrade path.
   platform blocking DNS work may still outlive caller cancellation until the
   OS resolver returns. Protocol handshakes, HTTP requests, bodies and
   established streams are never replayed by this connection policy.
-- HTTP/2 uses a 30-second keepalive interval and a 10-second acknowledgement
-  timeout to detect an unresponsive peer.
+- HTTP/2 server connections use a 30-second keepalive interval and the setup
+  timeout (10 seconds by default) as the acknowledgement timeout to detect an
+  unresponsive peer. Frontline's HTTP/2
+  connections to a sidecar use the same interval, also while idle, with the
+  setup timeout as the acknowledgement timeout. The sidecar sends no HTTP/2
+  pings to the app: gRPC servers close a connection that pings too often, and
+  the app shares the pod.
 - WebSocket upstream connection and handshake, including a rejection body,
   has a 10-second deadline. Completing the downstream upgrade also has a
-  10-second deadline. Established frame writes have a 60-second deadline;
-  close writes, flushes and waiting for a close response use 10 seconds.
-- TCP's existing stream-idle deadline now covers reads, partial writes and
-  shutdown. Progress in either direction keeps the session alive. Two blocked
-  writers cannot bypass the deadline. The default is one hour.
+  10-second deadline. In an established session a pending write or shutdown
+  has the 60-second write deadline. A quiet session has no idle deadline; TCP
+  keepalive ends it when a peer is lost. After one peer closes its stream the
+  other has 10 seconds to finish before the session ends.
+- TCP's stream-idle deadline covers reads, partial writes and shutdown.
+  Progress in either direction keeps the session alive. Two blocked writers
+  cannot bypass the deadline. The default is one hour. A half-closed TCP
+  session stays open until that deadline.
 
-The WebSocket library API allows callers to configure handshake, write and close
-durations. The production listeners allow the validated environment overrides below. There is
+The production listeners allow the validated environment overrides below. There is
 no total lifetime deadline on an active HTTP request/body, gRPC stream, TCP
 session or WebSocket session. Setup deadlines do not turn a long stream into a
 short request. HTTP response headers must arrive within 60 seconds without actual
 upload-byte progress. Each nonempty buffer advancement resets that clock; an
 empty frame or a stalled upload does not. Long-poll endpoints must return headers
-within this budget, then may keep the body open indefinitely.
+within this budget, then may keep the body open indefinitely. A pooled
+connection whose request timed out waiting for headers serves no later
+request; streams already on it continue.
 
 The drain permit covers a WebSocket's upstream setup and entire upgraded
 session. Cancellation drops the permit and aborts an unfinished upstream HTTP
 driver. Production listeners own their upgrade tasks, reap completed tasks and
 abort remaining tasks after the shared drain grace period.
+
+## Route resolution
+
+Frontline routes a request by its exact host: the HTTP Host without port, or
+the TLS SNI name, in lower case without trailing dots. The first request for a
+host fetches the host's complete rule set from the control plane; every later
+request for that host, on any path, is matched locally against the cached set.
+The first rule whose path prefix covers the request path is the route. An exact
+host ranks before a wildcard suffix, a longer suffix before a shorter one, and
+a longer path prefix before a shorter one. A prefix matches itself and whole
+path segments below it.
+
+| Request | Response |
+| --- | --- |
+| Missing or malformed Host, or a host over 253 bytes | 400, with no lookup |
+| Path over 4,096 bytes | 414, with no lookup |
+| No rule covers the host and path | 404 |
+| The rule's instance is being deleted | 503 |
+| The lookup failed, timed out or found 64 other hosts already resolving | 503 |
+| 256 requests are already waiting for a lookup or a wake | 503 |
+| The control plane refused the wake, or the wake left the instance Failed | 503 |
+| The instance did not run within the route timeout | 503 |
+
+A lookup failure affects only requests for its own host; hosts already cached
+keep serving. A request for an instance that is not running waits for it under
+the route timeout, and the proxy asks the control plane to wake each instance
+generation once. A wake call that times out, fails in transport, or meets a
+control plane that answers `UNAVAILABLE` or `DEADLINE_EXCEEDED` is repeated
+after 250 ms, doubling to 2 seconds, while any request still waits. A request
+that has waited on a wake also keeps waiting when its host's lookup fails as
+`UNAVAILABLE` or times out, as after a failed stream emptied the cache, and
+asks again on the same backoff. A control-plane or store outage shorter than
+the route timeout therefore only delays a cold request. Any other failed call
+answers the waiting requests at once. Requests waiting on a wake that leaves
+the instance Failed get 503 and start no further wake; a later request wakes it
+again. Requests waiting on a wake hold no lookup slot, so lookups for other
+hosts proceed. A passthrough or terminated TLS connection whose SNI name
+has no route, or cannot be routed, is closed.
+
+The control plane sends a host's rule set again whenever a binding or instance
+it depends on changes, and the proxy replaces the cached set. A proxy that may
+have missed a change discards its whole cache before it serves another request.
 
 ## Activation and automatic idle sleep
 
@@ -89,9 +245,8 @@ with no active work. The floor is unconditional: a quick successful request does
 not release protection for another first request still establishing its backend
 connection. Restarting a control plane does not restart the floor. A wake with
 no application request still becomes eligible after this finite interval; a
-300-second class idle interval continues to dominate the default minimum uptime.
-The internal explicit `BeginSleep` operation can bypass the automatic-idle floor;
-there is currently no public operator Sleep RPC.
+class idle interval longer than 190 seconds sets the minimum uptime instead.
+There is no operator Sleep RPC.
 
 Supported frontline listener configuration must satisfy:
 
@@ -114,14 +269,25 @@ never enter this accounting. The runtime drain gauge can therefore briefly read
 two for one first HTTP request: it counts admitted setup and stream work, not an
 exact number of concurrent user streams.
 
-Known activation deferral uses an advisory database-clock age check before
-Kubernetes membership reads, followed by an authoritative generation-fenced
-transaction when eligible. `FailedPrecondition` may include
-`sleepypods-idle-retry-after-ms` in the range `1..=190000`. Updated sidecars defer
-that next report without polling Kubernetes; real activity interrupts the wait
-and starts a complete new idle interval. Missing, malformed or oversized hints
-use the ordinary configured retry policy. A deferral is not an acknowledgement
-of Pod membership or permission to sleep.
+An idle report first verifies Kubernetes membership, then begins sleep in one
+generation-fenced transaction that checks the Ready age on the database clock.
+A report inside the activation floor receives `FailedPrecondition`, which may
+carry `sleepypods-idle-retry-after-ms` in the range `1..=190000`. The sidecar
+defers its next report by that hint; real activity interrupts the wait and
+starts a complete new idle interval. Missing, malformed or oversized hints use
+the ordinary configured retry policy. A deferral is not an acknowledgement of
+Pod membership or permission to sleep.
+
+The sidecar reports for as long as it runs. After any answer, including an
+accepted report, it reports again every retry backoff while the pod stays
+quiet, and any activity starts a complete new idle interval. An accepted report
+changes nothing in the sidecar: it keeps accepting connections until SIGTERM
+starts its drain, so an instance that a wake returns to Running during drain
+serves on the same pod and can sleep again later. One `ReportIdle` call has the
+setup timeout as its deadline, and the control-plane channel uses HTTP/2
+keepalive (30-second interval, 10-second acknowledgement timeout, also while
+idle) and TCP keepalive, so a control plane that stops answering costs one
+retry.
 
 ## Data-plane resource limits
 
@@ -139,16 +305,19 @@ termination and SNI passthrough listeners.
 | `SLEEPYPODS_PROXY_MAX_UPSTREAM_CONNECTIONS` | 1024 | Active plus idle pooled HTTP upstream sockets across origins |
 | `SLEEPYPODS_PROXY_MAX_IDLE_PER_HOST` | 8 | Idle HTTP sockets per origin in each protocol pool |
 | `SLEEPYPODS_PROXY_POOL_IDLE_TIMEOUT_MS` | 30000 | Idle pooled HTTP socket eviction |
-| `SLEEPYPODS_PROXY_SETUP_TIMEOUT_MS` | 10000 | Initial protocol setup, HTTP/1 headers, upstream connects and WS negotiation |
+| `SLEEPYPODS_PROXY_SETUP_TIMEOUT_MS` | 10000 | Initial protocol setup, the first request's headers, upstream connects and WS negotiation |
+| `SLEEPYPODS_PROXY_KEEPALIVE_IDLE_TIMEOUT_MS` | 90000 | Wait for the next request on an HTTP/1.1 server connection; must exceed the pool idle timeout |
 | `SLEEPYPODS_PROXY_UPSTREAM_HEADER_IDLE_TIMEOUT_MS` | 60000 | Response-header wait without upload-byte progress |
 | `SLEEPYPODS_PROXY_WRITE_IDLE_TIMEOUT_MS` | 60000 | Pending socket/stream delivery writes, including TCP/SNI |
 
-Admission has no wait queue: excess accepted sockets are closed before spawning
-connection work; excess HTTP requests return 503 with Retry-After: 1. Hyper also
-limits h2 streams before service dispatch. Pooled HTTP upstream saturation returns
-503 until an active socket closes or idle eviction frees a slot. WS/TCP/SNI
-upstream sockets follow their admitted active sessions and are separate from the
-HTTP pool cap.
+Admission has no wait queue. An excess accepted socket closes before any
+connection work starts: it sends FIN, then discards up to 64 KiB the client has
+already sent, such as a ClientHello, so the client and any relay in front of the
+proxy, such as `kubectl port-forward`, read end of stream. Excess HTTP requests
+return 503 with Retry-After: 1. Hyper also limits h2 streams before service
+dispatch. Pooled HTTP upstream saturation returns 503 until an active socket
+closes or idle eviction frees a slot. WS/TCP/SNI upstream sockets follow their
+admitted active sessions and are separate from the HTTP pool cap.
 
 Both the upload body and produced response buffers retain request admission and
 drain activity until their queued bytes are delivered or canceled, even for a
@@ -166,6 +335,10 @@ upstream HTTP connection; other requests sharing that upstream h2 connection may
 also fail. The selected connection is poisoned so the pool does not reuse it.
 Application waits with no produced upload bytes are exempt after early response
 headers, and there is no universal active-body lifetime limit.
+
+The delivery deadline for an HTTP/1.1 body is its socket's write deadline: a
+stalled HTTP/1.1 peer stalls the socket. Only HTTP/2 bodies run the separate
+per-stream watchdog described above.
 
 TCP/SNI retain their separate one-hour stream-idle policy. The write override
 bounds pending writes and shutdown, not quiet but established sessions. Metrics

@@ -17,12 +17,12 @@ use control_plane::api::pb::{
     CreateRouteBindingRequest, CreateWorkloadClassVersionRequest, DeleteInstanceRequest,
     DeleteRouteBindingRequest, HostPathVolumeSourceTemplate, HttpRouteIdentity, Instance,
     InstanceState as PbInstanceState, ManifestTemplate, PersistentVolumeAccessMode,
-    PersistentVolumeReclaimPolicy, PersistentVolumeSourceTemplate, ProtocolRoute,
-    ProxyRouteInvalidationReason, ProxySubscribeRequest, ProxySubscribeRouteRequest,
-    ProxyWakeInstanceRequest, ReconcileMaterializationRequest, RouteHost, RouteHostKind,
-    RouteIdentity, ServicePortTemplate, ServiceTemplate, SidecarReportIdleRequest, SidecarTemplate,
-    TemplateText, TemplateTextPart, VolumeTemplate, WorkloadClassVersionRef, WorkloadKind,
-    WorkloadSleepPolicy, WorkloadTemplate, WorkloadValueFieldRule, WorkloadValueSchema,
+    PersistentVolumeReclaimPolicy, PersistentVolumeSourceTemplate, ProxySubscribeHostRequest,
+    ProxySubscribeRequest, ProxyWakeInstanceRequest, ReconcileMaterializationRequest, RouteHost,
+    RouteHostKind, RouteIdentity, RouteKind, ServicePortTemplate, ServiceTemplate,
+    SidecarReportIdleRequest, SidecarTemplate, TemplateText, TemplateTextPart, VolumeTemplate,
+    WorkloadClassVersionRef, WorkloadKind, WorkloadSleepPolicy, WorkloadTemplate,
+    WorkloadValueFieldRule, WorkloadValueSchema,
 };
 use k8s_openapi::api::{
     apps::v1::{Deployment, StatefulSet},
@@ -49,6 +49,7 @@ const SLEEP_WHILE_WAKING_CLASS_ID: &str = "lifecycle-sleep-waking";
 const DELETE_WHILE_WAKING_CLASS_ID: &str = "lifecycle-delete-waking";
 const DELETE_WHILE_DRAINING_CLASS_ID: &str = "lifecycle-delete-draining";
 const FAILED_RETRY_CLASS_ID: &str = "lifecycle-failed-retry";
+const REVIVE_CLASS_ID: &str = "lifecycle-revive";
 const SIDECAR_PORT: u32 = 15_000;
 const APP_PORT: u32 = 8080;
 const APP_MARKER: &str = "sleepypods-routing-app";
@@ -80,7 +81,6 @@ async fn lifecycle_races_through_deployed_platform() -> TestResult<()> {
             kind: WorkloadKind::Deployment,
             workload_name: "lifecycle-normal-app",
             volumes: Vec::new(),
-            idempotency_suffix: "normal",
         },
     )
     .await?;
@@ -93,7 +93,6 @@ async fn lifecycle_races_through_deployed_platform() -> TestResult<()> {
             kind: WorkloadKind::Deployment,
             workload_name: "lifecycle-sleep-waking-app",
             volumes: Vec::new(),
-            idempotency_suffix: "sleep-waking",
         },
     )
     .await?;
@@ -110,7 +109,6 @@ async fn lifecycle_races_through_deployed_platform() -> TestResult<()> {
                 "lifecycle-delete-waking-pvc",
                 "/tmp/sleepypods-kind-e2e-lifecycle-races/delete-waking",
             ),
-            idempotency_suffix: "delete-waking",
         },
     )
     .await?;
@@ -127,7 +125,6 @@ async fn lifecycle_races_through_deployed_platform() -> TestResult<()> {
                 "lifecycle-delete-draining-pvc",
                 "/tmp/sleepypods-kind-e2e-lifecycle-races/delete-draining",
             ),
-            idempotency_suffix: "delete-draining",
         },
     )
     .await?;
@@ -140,7 +137,6 @@ async fn lifecycle_races_through_deployed_platform() -> TestResult<()> {
             kind: WorkloadKind::Deployment,
             workload_name: "lifecycle-failed-retry-app",
             volumes: Vec::new(),
-            idempotency_suffix: "failed-retry",
         },
     )
     .await?;
@@ -156,6 +152,10 @@ async fn lifecycle_races_through_deployed_platform() -> TestResult<()> {
 
     eprintln!("==> lifecycle race E2E: delete while draining");
     delete_while_draining_cleans_deleting_materialization(&mut operator, kube.clone(), &config)
+        .await?;
+
+    eprintln!("==> lifecycle race E2E: wake during drain grace");
+    wake_during_drain_grace_is_served_by_the_running_pod(&mut operator, kube.clone(), &config)
         .await?;
 
     eprintln!("==> lifecycle race E2E: failed wake retry");
@@ -239,7 +239,6 @@ async fn concurrent_wake_calls_converge(
         "lifecycle-concurrent-route",
         "concurrent.lifecycle.sleepypods.test",
         "concurrent",
-        "concurrent",
     )
     .await?;
     let created =
@@ -313,7 +312,7 @@ async fn concurrent_wake_calls_converge(
     assert_workload_generation(
         kube,
         &config.namespace,
-        "lifecycle-concurrent-6fce159e",
+        "lifecycle-concurrent-6fce159ec951c7bc",
         running.generation,
     )
     .await?;
@@ -344,7 +343,6 @@ async fn report_idle_while_waking_cannot_finalize_cleanup(
         "lifecycle-sleep-waking",
         "lifecycle-sleep-waking-route",
         "sleep-waking.lifecycle.sleepypods.test",
-        "sleep-waking",
         "sleep-waking",
     )
     .await?;
@@ -390,7 +388,7 @@ async fn report_idle_while_waking_cannot_finalize_cleanup(
     delete_workload_pods(
         kube.clone(),
         &config.namespace,
-        "lifecycle-sleep-waking-aea16aec",
+        "lifecycle-sleep-waking-aea16aec68686788",
     )
     .await?;
     let _ = timeout(Duration::from_secs(5), wake).await;
@@ -413,7 +411,7 @@ async fn report_idle_while_waking_cannot_finalize_cleanup(
     assert_workload_generation(
         kube,
         &config.namespace,
-        "lifecycle-sleep-waking-aea16aec",
+        "lifecycle-sleep-waking-aea16aec68686788",
         running.generation,
     )
     .await?;
@@ -432,7 +430,6 @@ async fn delete_while_waking_cleans_pending_objects(
         "lifecycle-delete-waking",
         "lifecycle-delete-waking-route",
         "delete-waking.lifecycle.sleepypods.test",
-        "delete-waking",
         "delete-waking",
     )
     .await?;
@@ -456,9 +453,9 @@ async fn delete_while_waking_cleans_pending_objects(
     wait_for_stateful_objects_present(
         kube.clone(),
         &config.namespace,
-        "lifecycle-delete-waking-0b1fe29d",
-        "lifecycle-delete-waking-pvc-0b1fe29d",
-        "lifecycle-delete-waking-pv-0b1fe29d",
+        "lifecycle-delete-waking-0b1fe29dcffd6483",
+        "lifecycle-delete-waking-pvc-0b1fe29dcffd6483",
+        "lifecycle-delete-waking-pv-0b1fe29dcffd6483",
         60,
     )
     .await?;
@@ -468,9 +465,9 @@ async fn delete_while_waking_cleans_pending_objects(
     wait_for_stateful_objects_absent(
         kube,
         &config.namespace,
-        "lifecycle-delete-waking-0b1fe29d",
-        "lifecycle-delete-waking-pvc-0b1fe29d",
-        "lifecycle-delete-waking-pv-0b1fe29d",
+        "lifecycle-delete-waking-0b1fe29dcffd6483",
+        "lifecycle-delete-waking-pvc-0b1fe29dcffd6483",
+        "lifecycle-delete-waking-pv-0b1fe29dcffd6483",
         60,
     )
     .await?;
@@ -497,7 +494,6 @@ async fn delete_while_draining_cleans_deleting_materialization(
         "lifecycle-delete-draining-route",
         "delete-draining.lifecycle.sleepypods.test",
         "delete-draining",
-        "delete-draining",
     )
     .await?;
     wait_for_instance_response(
@@ -519,22 +515,17 @@ async fn delete_while_draining_cleans_deleting_materialization(
     wait_for_stateful_objects_present(
         kube.clone(),
         &config.namespace,
-        "lifecycle-delete-draining-3cf19f0e",
-        "lifecycle-delete-draining-pvc-3cf19f0e",
-        "lifecycle-delete-draining-pv-3cf19f0e",
+        "lifecycle-delete-draining-3cf19f0ede4c361d",
+        "lifecycle-delete-draining-pvc-3cf19f0ede4c361d",
+        "lifecycle-delete-draining-pv-3cf19f0ede4c361d",
         60,
     )
     .await?;
 
     let workloads: Api<StatefulSet> = Api::namespaced(kube.clone(), &config.namespace);
-    let workload = workloads.get("lifecycle-delete-draining-3cf19f0e").await?;
-    let materialization_id = workload
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|annotations| annotations.get("sleepypods.io/materialization-id"))
-        .ok_or("current StatefulSet has no materialization identity")?
-        .clone();
+    workloads
+        .get("lifecycle-delete-draining-3cf19f0ede4c361d")
+        .await?;
     let mut removed_delete_permission = false;
     let blocked_result: TestResult<()> = async {
         // Record the owned change before dispatch so an ambiguous Role update
@@ -606,32 +597,30 @@ async fn delete_while_draining_cleans_deleting_materialization(
         if deleting.generation != draining.generation + 1 {
             return Err("Delete acceptance must advance the draining generation once".into());
         }
-        // A definite forbidden delete is permanent until an operator corrects
-        // permissions and explicitly enqueues recovery. Wait until no old denied
-        // attempt can publish a later failure over that recovery enqueue.
+        // A forbidden delete fails the attempt and keeps the inventory;
+        // cleanup stays scheduled and retries after its backoff.
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let status = operator
                 .reconcile_materialization(ReconcileMaterializationRequest {
-                    materialization_id: materialization_id.clone(),
+                    instance_id: "lifecycle-delete-draining".to_owned(),
                     status_only: true,
                 })
                 .await?
                 .into_inner();
             if status.found
                 && status.state == "Deleting"
-                && status.failure_kind == "permanent"
+                && status.failure_kind == "transient"
                 && status.lease_owner.is_empty()
-                && status.uncertain_effect.is_none()
                 && !status.observed_refs.is_empty()
             {
                 let message = status.failure_message.to_ascii_lowercase();
                 if !message.contains("failed to delete statefulset")
-                    || !message.contains("lifecycle-delete-draining-3cf19f0e")
+                    || !message.contains("lifecycle-delete-draining-3cf19f0ede4c361d")
                     || !(message.contains("forbidden") || message.contains("403"))
                 {
                     return Err(format!(
-                        "terminal cleanup failed for an unexpected reason: {}",
+                        "denied cleanup failed for an unexpected reason: {}",
                         status.failure_message
                     )
                     .into());
@@ -670,26 +659,17 @@ async fn delete_while_draining_cleans_deleting_materialization(
             .into());
         }
     }
-    // Resume the permanent permission failure through the ordinary scheduler,
-    // then observe completion without replaying DeleteInstance.
-    let recovery = operator
-        .reconcile_materialization(ReconcileMaterializationRequest {
-            materialization_id,
-            status_only: false,
-        })
-        .await?
-        .into_inner();
-    if !recovery.attempted {
-        return Err("corrected permanent cleanup failure must accept scheduler recovery".into());
-    }
-    wait_for_instance_deleted(operator, "lifecycle-delete-draining", 60).await?;
+    // With the permission restored, the next scheduled attempt finishes the
+    // deletion: no operator call, and no replay of DeleteInstance. The backoff
+    // between attempts is at most 32 seconds.
+    wait_for_instance_deleted(operator, "lifecycle-delete-draining", 120).await?;
     assert_instance_not_found(operator, "lifecycle-delete-draining").await?;
     wait_for_stateful_objects_absent(
         kube,
         &config.namespace,
-        "lifecycle-delete-draining-3cf19f0e",
-        "lifecycle-delete-draining-pvc-3cf19f0e",
-        "lifecycle-delete-draining-pv-3cf19f0e",
+        "lifecycle-delete-draining-3cf19f0ede4c361d",
+        "lifecycle-delete-draining-pvc-3cf19f0ede4c361d",
+        "lifecycle-delete-draining-pv-3cf19f0ede4c361d",
         60,
     )
     .await?;
@@ -704,6 +684,143 @@ async fn delete_while_draining_cleans_deleting_materialization(
     Ok(())
 }
 
+/// A request that arrives inside the drain grace returns the instance to
+/// Running on the Pod that is still up, under the projection generation that
+/// Pod's sidecar holds.
+async fn wake_during_drain_grace_is_served_by_the_running_pod(
+    operator: &mut OperatorControlPlaneClient<Channel>,
+    kube: Client,
+    config: &E2eConfig,
+) -> TestResult<()> {
+    const INSTANCE: &str = "lifecycle-revive";
+    const HOST: &str = "revive.lifecycle.sleepypods.test";
+    operator
+        .create_workload_class_version(CreateWorkloadClassVersionRequest {
+            class_id: REVIVE_CLASS_ID.to_owned(),
+            version: 1,
+            value_schema: Some(WorkloadValueSchema {
+                fields: HashMap::from([(
+                    "target".to_owned(),
+                    WorkloadValueFieldRule {
+                        required: true,
+                        default_value: None,
+                    },
+                )]),
+                allow_extra: false,
+            }),
+            template: Some(ManifestTemplate {
+                workload: Some(workload_template(
+                    WorkloadKind::Deployment,
+                    "lifecycle-revive-app",
+                    &config.app_image,
+                )),
+                sidecar: Some(sidecar_template(&config.sidecar_image)),
+                service: Some(service_template("lifecycle-revive-app")),
+                volumes: Vec::new(),
+                raw_objects: vec![],
+            }),
+            // The drain grace outlasts this case, so teardown never starts.
+            sleep_policy: Some(WorkloadSleepPolicy {
+                drain_grace_timeout_ms: 300_000,
+                ..sleep_policy()
+            }),
+            exclusivity_keys: vec![],
+        })
+        .await?;
+    create_instance_and_route(
+        operator,
+        REVIVE_CLASS_ID,
+        INSTANCE,
+        "lifecycle-revive-route",
+        HOST,
+        "revive",
+    )
+    .await?;
+    wait_for_instance_response(config, "revive first wake", HOST, "/", "revive", 180).await?;
+    let running = wait_for_instance_state(operator, INSTANCE, PbInstanceState::Running, 30).await?;
+    let (pod_uid, pod_generation) =
+        current_idle_member(kube.clone(), &config.namespace, INSTANCE).await?;
+    age_ready_for_controlled_lifecycle_case(config, INSTANCE, running.generation, pod_generation)
+        .await?;
+
+    let mut sidecar = connect_sidecar(&config.workload_endpoint).await?;
+    let report = || SidecarReportIdleRequest {
+        pod_uid: pod_uid.clone(),
+        instance_id: INSTANCE.to_owned(),
+        expected_generation: pod_generation,
+        active_count: 0,
+    };
+    let accepted = sidecar.report_idle(report()).await?.into_inner();
+    if !matches!(
+        accepted.outcome,
+        Some(sidecar_report_idle_response::Outcome::Accepted(_))
+    ) {
+        return Err(format!("idle report was not accepted: {accepted:?}").into());
+    }
+    let draining =
+        wait_for_instance_state(operator, INSTANCE, PbInstanceState::Draining, 30).await?;
+    // The instance revision moved; the Pod's own repeated report still names
+    // its projection and is answered as the draining member's.
+    let repeated = sidecar.report_idle(report()).await?.into_inner();
+    if !matches!(
+        repeated.outcome,
+        Some(sidecar_report_idle_response::Outcome::AlreadyDraining(_))
+    ) {
+        return Err(format!("repeated idle report while draining: {repeated:?}").into());
+    }
+
+    // Every request in the grace is served by the running Pod. One that
+    // frontline resolves after the drain's invalidation wakes the instance.
+    let asked = Instant::now();
+    let revived = loop {
+        let response = http_get(config.frontline_addr, HOST, "/").await?;
+        assert_response_identifies(&response, "revive")?;
+        let instance = get_instance(operator, INSTANCE).await?;
+        if instance_state(&instance) == PbInstanceState::Running {
+            break instance;
+        }
+        if asked.elapsed() > Duration::from_secs(10) {
+            return Err(format!(
+                "requests during drain grace did not return the instance to Running: {instance:?}"
+            )
+            .into());
+        }
+        sleep(Duration::from_millis(100)).await;
+    };
+    if revived.generation != draining.generation + 1 {
+        return Err(format!(
+            "revive must advance the draining generation {} once, got {}",
+            draining.generation, revived.generation
+        )
+        .into());
+    }
+    let (revived_uid, revived_generation) =
+        current_idle_member(kube.clone(), &config.namespace, INSTANCE).await?;
+    if revived_uid != pod_uid || revived_generation != pod_generation {
+        return Err("a revive must keep the Pod and its projection generation".into());
+    }
+
+    // The revive restarts the activation floor, so the same Pod's next report
+    // is deferred and the instance stays up.
+    let deferred = sidecar
+        .report_idle(report())
+        .await
+        .expect_err("an idle report inside the restarted activation floor is deferred");
+    if deferred.code() != tonic::Code::FailedPrecondition
+        || deferred
+            .metadata()
+            .get(sleepypods_api::IDLE_RETRY_AFTER_METADATA)
+            .is_none()
+    {
+        return Err(format!("idle report after a revive was not deferred: {deferred:?}").into());
+    }
+    assert_state(
+        &get_instance(operator, INSTANCE).await?,
+        PbInstanceState::Running,
+    )?;
+    delete_instance_until_deleted(operator, INSTANCE, 120).await
+}
+
 async fn failed_wake_retry_rejects_stale_generation(
     operator: &mut OperatorControlPlaneClient<Channel>,
     kube: Client,
@@ -715,7 +832,6 @@ async fn failed_wake_retry_rejects_stale_generation(
         "lifecycle-failed-retry",
         "lifecycle-failed-retry-route",
         "failed-retry.lifecycle.sleepypods.test",
-        "failed-retry",
         "failed-retry",
     )
     .await?;
@@ -739,7 +855,7 @@ async fn failed_wake_retry_rejects_stale_generation(
     delete_workload_pods(
         kube.clone(),
         &config.namespace,
-        "lifecycle-failed-retry-8f1a6842",
+        "lifecycle-failed-retry-8f1a684251a07297",
     )
     .await?;
     wait_for_instance_response(
@@ -783,7 +899,7 @@ async fn failed_wake_retry_rejects_stale_generation(
     assert_workload_generation(
         kube,
         &config.namespace,
-        "lifecycle-failed-retry-8f1a6842",
+        "lifecycle-failed-retry-8f1a684251a07297",
         running.generation,
     )
     .await?;
@@ -802,7 +918,6 @@ async fn stale_sidecar_report_is_rejected(
         "lifecycle-stale-sidecar",
         "lifecycle-stale-sidecar-route",
         "stale-sidecar.lifecycle.sleepypods.test",
-        "stale-sidecar",
         "stale-sidecar",
     )
     .await?;
@@ -843,7 +958,7 @@ async fn stale_sidecar_report_is_rejected(
     wait_for_workload_absent(
         kube.clone(),
         &config.namespace,
-        "lifecycle-stale-sidecar-7f9f001b",
+        "lifecycle-stale-sidecar-7f9f001b25a83ecd",
         60,
     )
     .await?;
@@ -911,7 +1026,6 @@ async fn idle_report_requires_current_single_member(
         instance_id,
         "lifecycle-membership-route",
         "membership.lifecycle.sleepypods.test",
-        "membership",
         "membership",
     )
     .await?;
@@ -1083,28 +1197,13 @@ async fn route_reassignment_invalidates_active_subscription(
     _kube: Client,
     config: &E2eConfig,
 ) -> TestResult<()> {
-    create_instance(
-        operator,
-        NORMAL_CLASS_ID,
-        "lifecycle-reassign-old",
-        "old",
-        "reassign-old",
-    )
-    .await?;
-    create_instance(
-        operator,
-        NORMAL_CLASS_ID,
-        "lifecycle-reassign-new",
-        "new",
-        "reassign-new",
-    )
-    .await?;
+    create_instance(operator, NORMAL_CLASS_ID, "lifecycle-reassign-old", "old").await?;
+    create_instance(operator, NORMAL_CLASS_ID, "lifecycle-reassign-new", "new").await?;
     create_route(
         operator,
         "lifecycle-reassign-old-route",
         "lifecycle-reassign-old",
         "reassign.lifecycle.sleepypods.test",
-        "reassign-old",
     )
     .await?;
     let aliases = [
@@ -1122,7 +1221,7 @@ async fn route_reassignment_invalidates_active_subscription(
         ),
     ];
     for (route_id, instance_id, host, _) in aliases {
-        create_route(operator, route_id, instance_id, host, route_id).await?;
+        create_route(operator, route_id, instance_id, host).await?;
     }
     // Prewarm through durable acceptance and read-only state observation. Never
     // resolve this frontend host until both backends can already serve traffic.
@@ -1169,19 +1268,15 @@ async fn route_reassignment_invalidates_active_subscription(
         .subscribe(ReceiverStream::new(request_stream))
         .await?
         .into_inner();
+    let mut subscription_id = 1;
     requests
-        .send(subscribe_route_request(
-            "lifecycle-reassign-old-subscribe",
+        .send(subscribe_host_request(
+            subscription_id,
             "reassign.lifecycle.sleepypods.test",
         ))
         .await?;
-    let resolved = expect_route_resolved(next_subscribe_response(&mut responses).await?);
-    if resolved
-        .route
-        .as_ref()
-        .map(|route| route.instance_id.as_str())
-        != Some("lifecycle-reassign-old")
-    {
+    let resolved = expect_rules(next_subscribe_response(&mut responses).await?);
+    if routed_instance(&resolved) != Some("lifecycle-reassign-old") {
         return Err(format!("active subscription did not resolve old route: {resolved:?}").into());
     }
 
@@ -1213,7 +1308,6 @@ async fn route_reassignment_invalidates_active_subscription(
             "lifecycle-reassign-new-route",
             "lifecycle-reassign-new",
             "reassign.lifecycle.sleepypods.test",
-            "reassign-new",
         )
         .await?;
         Ok::<_, Box<dyn Error + Send + Sync>>(())
@@ -1221,31 +1315,32 @@ async fn route_reassignment_invalidates_active_subscription(
     .await
     .map_err(|_| "healthy route cutover commits exceeded1s fixture budget")??;
 
-    // Direct subscription delivery and the independently delivered frontend
-    // invalidation share a bounded window; one does not imply the other arrived.
+    // The direct subscription and the frontend's own subscription are told
+    // independently within one bounded window; one does not imply the other.
     timeout(Duration::from_secs(3), async {
-        let invalidated = expect_route_invalidated(next_subscribe_response(&mut responses).await?);
-        if invalidated.subscription_id != resolved.subscription_id
-            || invalidated.reason != ProxyRouteInvalidationReason::RouteRemoved as i32
-        {
-            return Err(format!("unexpected route invalidation: {invalidated:?}").into());
-        }
-        requests
-            .send(subscribe_route_request(
-                "lifecycle-reassign-new-subscribe",
-                "reassign.lifecycle.sleepypods.test",
-            ))
-            .await?;
-        let new_resolved = expect_route_resolved(next_subscribe_response(&mut responses).await?);
-        if new_resolved
-            .route
-            .as_ref()
-            .map(|route| route.instance_id.as_str())
-            != Some("lifecycle-reassign-new")
-        {
-            return Err(
-                format!("new subscription did not resolve new route: {new_resolved:?}").into(),
-            );
+        loop {
+            let rules = expect_rules(next_subscribe_response(&mut responses).await?);
+            if rules.subscription_id != subscription_id {
+                continue;
+            }
+            match routed_instance(&rules) {
+                Some("lifecycle-reassign-new") => break,
+                Some("lifecycle-reassign-old") => {}
+                None => {
+                    // The removal arrived before the new binding was committed
+                    // and ended the subscription. Ask again.
+                    subscription_id += 1;
+                    requests
+                        .send(subscribe_host_request(
+                            subscription_id,
+                            "reassign.lifecycle.sleepypods.test",
+                        ))
+                        .await?;
+                }
+                Some(other) => {
+                    return Err(format!("cutover resolved an unknown instance: {other}").into())
+                }
+            }
         }
         loop {
             let response = http_get_with_timeout(
@@ -1300,7 +1395,6 @@ struct WorkloadClassFixture<'a> {
     kind: WorkloadKind,
     workload_name: &'a str,
     volumes: Vec<VolumeTemplate>,
-    idempotency_suffix: &'a str,
 }
 
 async fn create_workload_class(
@@ -1309,10 +1403,8 @@ async fn create_workload_class(
 ) -> TestResult<()> {
     operator
         .create_workload_class_version(CreateWorkloadClassVersionRequest {
-            idempotency_key: format!("kind-e2e-lifecycle-{}-class", fixture.idempotency_suffix),
             class_id: fixture.class_id.to_owned(),
             version: 1,
-            default_values: Default::default(),
             value_schema: Some(WorkloadValueSchema {
                 fields: HashMap::from([(
                     "target".to_owned(),
@@ -1323,7 +1415,6 @@ async fn create_workload_class(
                 )]),
                 allow_extra: false,
             }),
-            template_generation: 1,
             template: Some(ManifestTemplate {
                 workload: Some(workload_template(
                     fixture.kind,
@@ -1349,10 +1440,9 @@ async fn create_instance_and_route(
     route_id: &str,
     host: &str,
     target: &str,
-    idempotency_suffix: &str,
 ) -> TestResult<()> {
-    create_instance(operator, class_id, instance_id, target, idempotency_suffix).await?;
-    create_route(operator, route_id, instance_id, host, idempotency_suffix).await
+    create_instance(operator, class_id, instance_id, target).await?;
+    create_route(operator, route_id, instance_id, host).await
 }
 
 async fn create_instance(
@@ -1360,17 +1450,16 @@ async fn create_instance(
     class_id: &str,
     instance_id: &str,
     target: &str,
-    idempotency_suffix: &str,
 ) -> TestResult<()> {
     operator
         .create_instance(CreateInstanceRequest {
-            idempotency_key: format!("kind-e2e-lifecycle-{idempotency_suffix}-instance"),
             instance_id: instance_id.to_owned(),
             workload_class: Some(WorkloadClassVersionRef {
                 class_id: class_id.to_owned(),
                 version: 1,
             }),
             values: HashMap::from([("target".to_owned(), target.to_owned())]),
+            routes: Vec::new(),
         })
         .await?;
     Ok(())
@@ -1381,15 +1470,12 @@ async fn create_route(
     route_id: &str,
     instance_id: &str,
     host: &str,
-    idempotency_suffix: &str,
 ) -> TestResult<()> {
     operator
         .create_route_binding(CreateRouteBindingRequest {
-            idempotency_key: format!("kind-e2e-lifecycle-{idempotency_suffix}-route"),
             route_binding_id: route_id.to_owned(),
             instance_id: instance_id.to_owned(),
             identity: Some(http_route_identity(host)),
-            protocol: ProtocolRoute::Http as i32,
         })
         .await?;
     Ok(())
@@ -1688,34 +1774,34 @@ async fn next_subscribe_response(
         .map_err(|error| error.into())
 }
 
-fn subscribe_route_request(request_id: &str, host: &str) -> ProxySubscribeRequest {
+fn subscribe_host_request(subscription_id: u64, host: &str) -> ProxySubscribeRequest {
     ProxySubscribeRequest {
-        input: Some(proxy_subscribe_request::Input::SubscribeRoute(
-            ProxySubscribeRouteRequest {
-                request_id: request_id.to_owned(),
-                identity: Some(http_route_identity(host)),
+        input: Some(proxy_subscribe_request::Input::Subscribe(
+            ProxySubscribeHostRequest {
+                subscription_id,
+                kind: RouteKind::Http as i32,
+                host: host.to_owned(),
             },
         )),
     }
 }
 
-fn expect_route_resolved(
+fn expect_rules(
     response: control_plane::api::pb::ProxySubscribeResponse,
-) -> control_plane::api::pb::ProxyRouteResolvedResponse {
-    let Some(proxy_subscribe_response::Output::RouteResolved(resolved)) = response.output else {
-        panic!("expected route resolved response");
-    };
-    resolved
+) -> control_plane::api::pb::ProxyHostRulesResponse {
+    match response.output {
+        Some(proxy_subscribe_response::Output::Rules(rules)) => rules,
+        other => panic!("expected a rule set, got {other:?}"),
+    }
 }
 
-fn expect_route_invalidated(
-    response: control_plane::api::pb::ProxySubscribeResponse,
-) -> control_plane::api::pb::ProxyRouteInvalidatedResponse {
-    let Some(proxy_subscribe_response::Output::RouteInvalidated(invalidated)) = response.output
-    else {
-        panic!("expected route invalidated response");
-    };
-    invalidated
+/// The instance the host's most specific rule routes to.
+fn routed_instance(rules: &control_plane::api::pb::ProxyHostRulesResponse) -> Option<&str> {
+    rules
+        .rules
+        .first()
+        .and_then(|rule| rule.route.as_ref())
+        .map(|route| route.instance_id.as_str())
 }
 
 fn load_image_into_kind(config: &E2eConfig, image: &str) -> TestResult<()> {
@@ -1949,6 +2035,7 @@ fn workload_template(kind: WorkloadKind, _name: &str, image: &str) -> WorkloadTe
                 value: Some(target_text("", "")),
             }],
         }),
+        termination_grace_period_seconds: None,
     }
 }
 
@@ -1958,6 +2045,7 @@ fn sidecar_template(image: &str) -> SidecarTemplate {
         image: Some(literal_text(image)),
         listen_port: SIDECAR_PORT,
         mode: None,
+        app_protocol: Default::default(),
     }
 }
 

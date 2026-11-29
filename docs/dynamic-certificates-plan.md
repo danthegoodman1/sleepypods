@@ -38,7 +38,7 @@ only to its recorded source, images and workload.
   conditional re-encryption preserves certificate and hostname view revisions.
 - Keep parsing, cryptography and network calls off warm handshakes. Reuse the
   existing TLS configuration replacement, admission and deadline mechanisms.
-- Bound entries, bytes, fetches, decoded messages, queues and server work. A
+- Bound entries, fetches, decoded messages, queues and server work. A
   canceled operation retains capacity until blocking work or SQL cleanup ends.
   Preserve capacity for ordinary routing and lifecycle requests.
 - Use one metadata-only certificate watch response containing a registration ID
@@ -73,14 +73,15 @@ monotonic time. A partition may delay invalidation until the original lease ends
 TLS 1.2 and 1.3 use full handshakes; sessions, tickets and early data cannot bypass
 current SNI authorization.
 
-Resource limits remain 1,024 hostname views, 64 MiB accounted cache memory, three
-concurrent fetches, 128 KiB bundles, 16 chain entries and 100 SANs. Accounted memory
-includes conservative decoding/validation reservations and configurations retained
-by live connections; it is not a process RSS prediction. The watch admits at most
-16 streams per control plane, 1,024 interests per stream, 512 KiB messages and two
-queued responses. Registration/query work has a three-second bound, delivery one
-second, and a server session at most 60 seconds. Polls occur at most once per 250 ms
-per stream through the existing single watch SQL slot and bounded FIFO admission.
+Resource limits are 1,024 hostnames with a certificate, a separate 1,024
+hostnames without one, three concurrent fetches, 64 handshakes waiting on
+lookups, 128 KiB bundles, 16 chain entries and 100 SANs. These counts and the 256 KiB resolve and 512 KiB watch
+message caps bound cache memory at about 220 MiB in the worst case; the operator
+guide derives it. The watch admits at most 16 streams per control plane, 1,024
+interests per stream, 512 KiB messages and two queued responses.
+Registration/query work has a three-second bound, delivery one second, and a
+server session at most 60 seconds. Polls occur at most once per 250 ms per
+stream through the existing single watch SQL slot and bounded FIFO admission.
 These bounds do not promise database throughput.
 
 ## Testing strategy
@@ -106,12 +107,12 @@ the simplified protocol.
 
 | Phase | Delivered | Evidence |
 | --- | --- | --- |
-| 1 | Validated encrypted resources, conditional atomic storage, immutable warm TLS baseline | [Storage and baseline](review-evidence/dynamic-certificates/phase1/README.md) |
-| 2 | Native encrypted/authenticated publication and resolution, proxy HTTP-01 | [API and transport](review-evidence/dynamic-certificates/phase2/README.md) |
-| 3 | Bounded dynamic-only cache, real TLS handshakes, removal of static loading | [Cache and TLS](review-evidence/dynamic-certificates/phase3/README.md) |
-| 4 | Push synchronization, ordering fences, bounded watch admission | [Propagation](review-evidence/dynamic-certificates/phase4/README.md) |
-| 5 | Production-image lifecycle, resource, performance and recovery proof | [Deployed behavior](review-evidence/dynamic-certificates/phase5/README.md) |
-| 6 | Required CI, operational docs and independent whole-feature corrections | [Integration at `15a308e`](review-evidence/dynamic-certificates/phase6/README.md) |
+| 1 | Validated encrypted resources, conditional atomic storage, immutable warm TLS baseline | [Storage and baseline](https://github.com/danthegoodman1/sleepypods/blob/1a472fd/docs/review-evidence/dynamic-certificates/phase1/README.md) |
+| 2 | Native encrypted/authenticated publication and resolution, proxy HTTP-01 | [API and transport](https://github.com/danthegoodman1/sleepypods/blob/1a472fd/docs/review-evidence/dynamic-certificates/phase2/README.md) |
+| 3 | Bounded dynamic-only cache, real TLS handshakes, removal of static loading | [Cache and TLS](https://github.com/danthegoodman1/sleepypods/blob/1a472fd/docs/review-evidence/dynamic-certificates/phase3/README.md) |
+| 4 | Push synchronization, ordering fences, bounded watch admission | [Propagation](https://github.com/danthegoodman1/sleepypods/blob/1a472fd/docs/review-evidence/dynamic-certificates/phase4/README.md) |
+| 5 | Production-image lifecycle, resource, performance and recovery proof | [Deployed behavior](https://github.com/danthegoodman1/sleepypods/blob/1a472fd/docs/review-evidence/dynamic-certificates/phase5/README.md) |
+| 6 | Required CI, operational docs and independent whole-feature corrections | [Integration at `15a308e`](https://github.com/danthegoodman1/sleepypods/blob/1a472fd/docs/review-evidence/dynamic-certificates/phase6/README.md) |
 
 ## Phase 7: Authoritative snapshot simplification
 
@@ -135,7 +136,7 @@ the final implementation; hosted CI passes the pushed branch. Do not merge.
 
 | Status | Item | Required evidence |
 | --- | --- | --- |
-| Complete | Atomic storage and simpler protocol | Independent source/focused approval; real PostgreSQL CAS/rollback, conditional snapshots, same-ID binding, shared revisions, watermark and coalescing tests. [Evidence](review-evidence/dynamic-certificates/phase7/README.md). |
+| Complete | Atomic storage and simpler protocol | Independent source/focused approval; real PostgreSQL CAS/rollback, conditional snapshots, same-ID binding, shared revisions, watermark and coalescing tests. [Evidence](https://github.com/danthegoodman1/sleepypods/blob/1a472fd/docs/review-evidence/dynamic-certificates/phase7/README.md). |
 | Complete | Cache and registration correctness | 26 focused cache cases pass, including original-lease retention, destructive watermark fencing, held stale responses, whole-message validation and registration/incarnation races; independently approved. |
 | Complete | Database work and bounds | Exact production EXPLAIN skips idle host scan; 16×1,024 disjoint native interests pass idle/churn/ordinary-progress and fixed-deadline checks. Maximum wire/decoded-memory proof passes; independently approved with measured workload limits. |
 | Complete | Final local and image validation | All twelve local gates and all six final checks pass; rebuilt production images/packaging, multi-replica dynamic TLS lifecycle, real five-minute outage and sleep/re-wake, sampled RSS, routing/protocol/restart/libpq and unchanged performance budgets. |
