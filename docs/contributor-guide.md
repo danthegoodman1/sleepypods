@@ -200,16 +200,17 @@ unreported instance, then wakes bursts of 1, 10, 25 and 50 instances
 nodes' allocatable Pods, CPU or memory cannot hold, and one that would exhaust
 the kernel key quota (`kernel.keys.maxkeys`, 200 by default) of the user who
 runs a rootless container runtime, which gives every container a session
-keyring; it prints what limited each burst.
-One watch per namespace on each of Secrets, Deployments, Pods and
-EndpointSlices times every wake, and the driver polls an instance's state only
-from its ready endpoint to `Running`. Each wake prints a `wake-burst:` line
-with the added latency and its phases: request to first object created, first
-object to workload scaled up, Pod start (split at Pod creation), Pod ready to
-ready endpoint, ready endpoint to `Running`, and `Running` to first byte. Each burst
-then prints the median, 95th percentile and worst of every phase, the spread of
-its send times and frontline's WakeInstance call outcomes. Each burst deletes
-its instances and waits for their objects to go before the next starts.
+keyring; it prints what limited each burst. One watch per namespace on each of
+Secrets, Deployments, Pods and EndpointSlices times every wake, and the driver
+polls an instance's state only from its ready endpoint to `Running`. Each wake
+prints a `wake-burst:` line with the added latency and its phases: request to
+first object created, first object to workload scaled up, Pod start (split at
+Pod creation), Pod ready to ready endpoint, ready endpoint to `Running`, and
+`Running` to first byte. The state poll runs every 10 ms, so a wake whose first
+byte beats the poll counts `Running` at its first byte. Each burst then prints
+the median, 95th percentile and worst of every phase, the spread of its send
+times and frontline's WakeInstance call outcomes. Each burst deletes its
+instances and waits for their objects to go before the next starts.
 
 ## Invariants
 
