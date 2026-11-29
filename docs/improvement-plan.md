@@ -710,6 +710,6 @@ Status ledger:
 
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
-| Incomplete | Test | 9A: Burst wake gate | Missing: gate script, driver and two runs' measurements. |
-| Incomplete | Decision | 9B: Early Pod signal | Missing: 9A measurements against the threshold. |
-| Incomplete | Gate | HTTP waits for the Pod, not the EndpointSlice | Missing: burst gate after 9B, or the recorded decline. |
+| Complete | Test | 9A: Burst wake gate | Commits `bf27c94`, `05cf17d`: `scripts/test-kind-e2e-wake-burst.sh` wakes bursts of 1, 10, 25 and 35 instances (35 is the most this host's kernel key quota fits for rootless Docker; the gate fits each burst to the quota). Three runs: the Pod Ready to EndpointSlice gap stayed at a median of 7–11 ms and a 95th percentile of 14–25 ms at every size, with one 71 ms 95th percentile and 256 ms worst when about ten stalled Pods turned Ready together. Added latency at 35: median 392–432 ms, 95th percentile 645–670 ms, mostly request to first object (median about 200 ms, rising evenly across a burst) and the five Kubernetes calls of each apply (median about 180 ms). |
+| Complete | Decision | 9B: Early Pod signal | Declined: at the largest burst the gap's median was 7–9 ms and its 95th percentile 18–23 ms, against thresholds of 50 and 200 ms. |
+| Complete | Gate | HTTP waits for the Pod, not the EndpointSlice | Decline recorded with 9A's measurements; Running keeps its meaning and the EndpointSlice adds about 10 ms to a wake. |
