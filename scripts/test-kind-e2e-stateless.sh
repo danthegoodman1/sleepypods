@@ -375,6 +375,7 @@ frontline_pf=$!
 run_driver() {
   local filter="$1"
   local wake_latency="$2"
+  local driver="${SLEEPYPODS_KIND_E2E_DRIVER:-kind_e2e_stateless}"
 
   KUBECONFIG="${kubeconfig}" \
     SLEEPYPODS_KIND_E2E_STATELESS=1 \
@@ -390,17 +391,23 @@ run_driver() {
     SLEEPYPODS_E2E_PROXY_TOKEN="${proxy_token}" \
     SLEEPYPODS_E2E_SIDECAR_TOKEN="${sidecar_token}" \
     SLEEPYPODS_E2E_INVALID_TOKEN="${invalid_token}" \
-    cargo test -p control-plane --test kind_e2e_stateless "${filter}" -- --ignored --nocapture
+    cargo test -p control-plane --test "${driver}" "${filter}" -- --ignored --nocapture
 }
 
+# A wrapper script names its own driver and test through
+# SLEEPYPODS_KIND_E2E_DRIVER and SLEEPYPODS_KIND_E2E_TEST_FILTER.
 # SLEEPYPODS_KIND_E2E_WAKE_LATENCY_ONLY=1 skips the lifecycle test, which
 # waits out the activation floor.
-if [[ "${SLEEPYPODS_KIND_E2E_WAKE_LATENCY_ONLY:-0}" != "1" ]]; then
-  echo "==> Running stateless kind E2E driver"
-  run_driver stateless_http_lifecycle_through_deployed_platform 0
+if [[ -n "${SLEEPYPODS_KIND_E2E_TEST_FILTER:-}" ]]; then
+  echo "==> Running ${SLEEPYPODS_KIND_E2E_DRIVER:-kind_e2e_stateless} on the stateless platform"
+  run_driver "${SLEEPYPODS_KIND_E2E_TEST_FILTER}" 0
+else
+  if [[ "${SLEEPYPODS_KIND_E2E_WAKE_LATENCY_ONLY:-0}" != "1" ]]; then
+    echo "==> Running stateless kind E2E driver"
+    run_driver stateless_http_lifecycle_through_deployed_platform 0
+  fi
+  echo "==> Measuring stateless wake latency"
+  run_driver stateless_wake_latency_through_deployed_platform 1
 fi
-
-echo "==> Measuring stateless wake latency"
-run_driver stateless_wake_latency_through_deployed_platform 1
 
 echo "stateless full-platform kind E2E completed"

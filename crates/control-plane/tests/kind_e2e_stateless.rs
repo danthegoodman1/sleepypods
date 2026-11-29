@@ -1,3 +1,5 @@
+#[path = "support/stateless_platform.rs"]
+mod stateless_platform;
 #[path = "support/wake_latency.rs"]
 mod wake_latency;
 
@@ -14,15 +16,13 @@ use control_plane::{
         operator_control_plane_client::OperatorControlPlaneClient,
         proxy_control_plane_client::ProxyControlPlaneClient, proxy_wake_instance_response,
         route_identity, sidecar_control_plane_client::SidecarControlPlaneClient,
-        template_text_part, ContainerPortTemplate, ContainerTemplate, CreateInstanceRequest,
-        CreateRouteBindingRequest, CreateWorkloadClassVersionRequest, DeleteInstanceRequest,
-        GetInstanceRequest, HttpRouteIdentity, Instance, InstanceState as PbInstanceState,
-        ManifestTemplate, ProxyWakeInstanceRequest, RouteHost, RouteHostKind, RouteIdentity,
-        ServicePortTemplate, ServiceTemplate, SidecarReportIdleRequest, SidecarTemplate,
-        TemplateText, TemplateTextPart, WorkloadClassVersionRef, WorkloadKind, WorkloadSleepPolicy,
-        WorkloadTemplate, WorkloadValueSchema,
+        CreateInstanceRequest, CreateRouteBindingRequest, CreateWorkloadClassVersionRequest,
+        DeleteInstanceRequest, GetInstanceRequest, HttpRouteIdentity, Instance,
+        InstanceState as PbInstanceState, ProxyWakeInstanceRequest, RouteHost, RouteHostKind,
+        RouteIdentity, SidecarReportIdleRequest, WorkloadClassVersionRef, WorkloadSleepPolicy,
+        WorkloadValueSchema,
     },
-    render_instance_scoped_name, BearerToken, InstanceId, OptionalBearerTokenInterceptor,
+    render_instance_scoped_name, InstanceId,
 };
 use k8s_openapi::{
     api::{
@@ -32,12 +32,12 @@ use k8s_openapi::{
     apimachinery::pkg::util::intstr::IntOrString,
 };
 use kube::{Api, Client, Error as KubeError};
-use tokio::time::{sleep, Instant};
-use tonic::{
-    service::interceptor::InterceptedService,
-    transport::{Channel, Endpoint},
-    Code,
+use stateless_platform::{
+    connect_operator, manifest_template, prometheus_counter, token_interceptor,
+    AuthenticatedChannel, E2eConfig, SIDECAR_PORT, WORKLOAD_NAME,
 };
+use tokio::time::{sleep, Instant};
+use tonic::{transport::Endpoint, Code};
 
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -46,14 +46,11 @@ const INSTANCE_ID: &str = "e2e-stateless";
 const ABANDONED_INSTANCE_ID: &str = "e2e-stateless-abandoned";
 const ROUTE_ID: &str = "e2e-stateless-route";
 const ROUTE_HOST: &str = "e2e.sleepypods.test";
-const WORKLOAD_NAME: &str = "e2e-app";
 // Expected suffix: first eight SHA-256 hex digits of the complete INSTANCE_ID.
 const RENDERED_WORKLOAD_NAME: &str = "e2e-app-0efa3edd1378f0f8";
 const SIDECAR_TOKEN_SECRET_NAME: &str = "sleepypods-sidecar-token-0efa3edd1378f0f8";
 const APP_RESPONSE: &str = "sleepypods-stateless-app";
 const LATENCY_CLASS_ID: &str = "stateless-wake-latency";
-const SIDECAR_PORT: u32 = 15_000;
-const APP_PORT: u32 = 8080;
 
 #[test]
 fn rendered_name_constants_match_instance_scoped_naming() {
@@ -288,22 +285,6 @@ async fn stateless_wake_latency_through_deployed_platform() -> TestResult<()> {
     wake_latency::report("stateless", &samples)
 }
 
-#[derive(Clone, Debug)]
-struct E2eConfig {
-    namespace: String,
-    operator_endpoint: String,
-    /// The listener carrying the proxy and sidecar services.
-    workload_endpoint: String,
-    frontline_addr: SocketAddr,
-    frontline_metrics_addr: SocketAddr,
-    app_image: String,
-    sidecar_image: String,
-    operator_token: String,
-    proxy_token: String,
-    sidecar_token: String,
-    invalid_token: String,
-}
-
 #[derive(Debug)]
 struct HttpResponse {
     status: u16,
@@ -315,71 +296,6 @@ struct FrontlineMetricCounts {
     subscribe_route_success: f64,
     cache_hits: f64,
     pod_route_connects: f64,
-}
-
-impl E2eConfig {
-    fn from_env() -> TestResult<Self> {
-        Ok(Self {
-            namespace: env::var("SLEEPYPODS_E2E_NAMESPACE")
-                .unwrap_or_else(|_| "sleepypods-e2e-stateless".to_owned()),
-            operator_endpoint: env::var("SLEEPYPODS_E2E_OPERATOR_ENDPOINT")
-                .unwrap_or_else(|_| "http://127.0.0.1:19051".to_owned()),
-            workload_endpoint: env::var("SLEEPYPODS_E2E_WORKLOAD_ENDPOINT")
-                .unwrap_or_else(|_| "http://127.0.0.1:19052".to_owned()),
-            frontline_addr: env::var("SLEEPYPODS_E2E_FRONTLINE_ADDR")
-                .unwrap_or_else(|_| "127.0.0.1:19080".to_owned())
-                .parse()?,
-            frontline_metrics_addr: env::var("SLEEPYPODS_E2E_FRONTLINE_METRICS_ADDR")
-                .unwrap_or_else(|_| "127.0.0.1:19090".to_owned())
-                .parse()?,
-            app_image: env::var("SLEEPYPODS_E2E_APP_IMAGE")
-                .unwrap_or_else(|_| "sleepypods/stateless-app:kind-e2e-stateless".to_owned()),
-            sidecar_image: env::var("SLEEPYPODS_E2E_SIDECAR_IMAGE")
-                .unwrap_or_else(|_| "sleepypods/sidecar:kind-e2e-stateless".to_owned()),
-            operator_token: env::var("SLEEPYPODS_E2E_OPERATOR_TOKEN")
-                .unwrap_or_else(|_| "operator-token".to_owned()),
-            proxy_token: env::var("SLEEPYPODS_E2E_PROXY_TOKEN")
-                .unwrap_or_else(|_| "proxy-token".to_owned()),
-            sidecar_token: env::var("SLEEPYPODS_E2E_SIDECAR_TOKEN")
-                .unwrap_or_else(|_| "sidecar-token".to_owned()),
-            invalid_token: env::var("SLEEPYPODS_E2E_INVALID_TOKEN")
-                .unwrap_or_else(|_| "invalid-token".to_owned()),
-        })
-    }
-}
-
-type AuthenticatedChannel = InterceptedService<Channel, OptionalBearerTokenInterceptor>;
-
-async fn connect_operator(
-    endpoint: &str,
-    token: &str,
-) -> TestResult<OperatorControlPlaneClient<AuthenticatedChannel>> {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let channel = Endpoint::from_shared(endpoint.to_owned())?
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(10))
-            .connect()
-            .await;
-        match channel {
-            Ok(channel) => {
-                return Ok(OperatorControlPlaneClient::with_interceptor(
-                    channel,
-                    token_interceptor(token)?,
-                ));
-            }
-            Err(error) if Instant::now() < deadline => {
-                eprintln!("waiting for operator gRPC endpoint {endpoint}: {error}");
-                sleep(Duration::from_secs(1)).await;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
-fn token_interceptor(token: &str) -> TestResult<OptionalBearerTokenInterceptor> {
-    let token = BearerToken::new("kind_e2e_token", token.to_owned())?;
-    Ok(OptionalBearerTokenInterceptor::new(Some(&token))?)
 }
 
 async fn assert_invalid_control_plane_credentials_fail(config: &E2eConfig) -> TestResult<()> {
@@ -1125,44 +1041,6 @@ async fn frontline_metric_counts(metrics_addr: SocketAddr) -> TestResult<Frontli
     })
 }
 
-fn prometheus_counter(body: &str, name: &str, labels: &[(&str, &str)]) -> TestResult<f64> {
-    let mut total = 0.0;
-    for line in body.lines().filter(|line| !line.starts_with('#')) {
-        let mut parts = line.split_whitespace();
-        let Some(series) = parts.next() else {
-            continue;
-        };
-        let Some((actual_name, actual_labels)) = series.split_once('{') else {
-            continue;
-        };
-        let Some(actual_labels) = actual_labels.strip_suffix('}') else {
-            continue;
-        };
-        if actual_name != name {
-            continue;
-        }
-        let actual_labels = actual_labels.split(',').collect::<Vec<_>>();
-        if actual_labels.len() != labels.len()
-            || !labels.iter().all(|(key, value)| {
-                actual_labels
-                    .iter()
-                    .any(|actual| *actual == format!("{key}=\"{value}\""))
-            })
-        {
-            continue;
-        }
-        let value: f64 = parts
-            .next()
-            .ok_or("matching metric has no counter value")?
-            .parse()?;
-        if !value.is_finite() || value < 0.0 {
-            return Err("matching metric counter is invalid".into());
-        }
-        total += value;
-    }
-    Ok(total)
-}
-
 #[test]
 fn prometheus_metrics_match_exact_counter_labels_and_numeric_values() {
     use sleepypods_observability::{
@@ -1235,51 +1113,6 @@ fn prometheus_metrics_match_exact_counter_labels_and_numeric_values() {
 
 fn is_not_found<T>(result: Result<T, KubeError>) -> bool {
     matches!(result, Err(KubeError::Api(status)) if status.is_not_found())
-}
-
-fn manifest_template(config: &E2eConfig) -> ManifestTemplate {
-    ManifestTemplate {
-        workload: Some(WorkloadTemplate {
-            kind: WorkloadKind::Deployment as i32,
-            name: Some(literal_text(WORKLOAD_NAME)),
-            replicas: Some(1),
-            app_container: Some(ContainerTemplate {
-                name: "app".to_owned(),
-                image: Some(literal_text(&config.app_image)),
-                ports: vec![ContainerPortTemplate {
-                    name: Some("http".to_owned()),
-                    container_port: APP_PORT,
-                }],
-                env: Vec::new(),
-            }),
-            termination_grace_period_seconds: None,
-        }),
-        sidecar: Some(SidecarTemplate {
-            name: "sleepypods-sidecar".to_owned(),
-            image: Some(literal_text(&config.sidecar_image)),
-            listen_port: SIDECAR_PORT,
-            mode: None,
-            app_protocol: Default::default(),
-        }),
-        service: Some(ServiceTemplate {
-            name: Some(literal_text(WORKLOAD_NAME)),
-            ports: vec![ServicePortTemplate {
-                name: Some("http".to_owned()),
-                port: APP_PORT,
-                target_port: APP_PORT,
-            }],
-        }),
-        volumes: Vec::new(),
-        raw_objects: Vec::new(),
-    }
-}
-
-fn literal_text(value: &str) -> TemplateText {
-    TemplateText {
-        parts: vec![TemplateTextPart {
-            kind: Some(template_text_part::Kind::Literal(value.to_owned())),
-        }],
-    }
 }
 
 #[test]

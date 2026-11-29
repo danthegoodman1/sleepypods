@@ -29,10 +29,11 @@ use tokio::sync::oneshot;
 
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-const INSTANCE_LABEL: &str = "sleepypods.io/instance-id";
-const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
-const SAMPLE_DEADLINE: Duration = Duration::from_secs(140);
-const RUNNING_POLL: Duration = Duration::from_millis(10);
+pub const INSTANCE_LABEL: &str = "sleepypods.io/instance-id";
+pub const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
+/// One cold request's bound: frontline's 130-second route wait plus margin.
+pub const SAMPLE_DEADLINE: Duration = Duration::from_secs(140);
+pub const RUNNING_POLL: Duration = Duration::from_millis(10);
 pub const SAMPLES_ENV: &str = "SLEEPYPODS_E2E_WAKE_LATENCY_SAMPLES";
 pub const MEAN_BUDGET_ENV: &str = "SLEEPYPODS_E2E_WAKE_LATENCY_MEAN_BUDGET_MS";
 pub const WORST_BUDGET_ENV: &str = "SLEEPYPODS_E2E_WAKE_LATENCY_WORST_BUDGET_MS";
@@ -110,12 +111,7 @@ where
     let deployment = mark(
         Api::<Deployment>::namespaced(kube.clone(), namespace),
         &by_instance,
-        |deployment| {
-            deployment
-                .spec
-                .as_ref()
-                .is_some_and(|spec| spec.replicas.unwrap_or(1) > 0)
-        },
+        deployment_scaled_up,
     )
     .await?;
     let stateful_set = mark(
@@ -144,31 +140,13 @@ where
     let pod_ready = mark(
         Api::<Pod>::namespaced(kube.clone(), namespace),
         &by_instance,
-        |pod| {
-            pod.status
-                .as_ref()
-                .and_then(|status| status.conditions.as_ref())
-                .is_some_and(|conditions| {
-                    conditions
-                        .iter()
-                        .any(|condition| condition.type_ == "Ready" && condition.status == "True")
-                })
-        },
+        pod_is_ready,
     )
     .await?;
     let endpoint_ready = mark(
         Api::<EndpointSlice>::namespaced(kube, namespace),
         &by_service,
-        |slice| {
-            slice.endpoints.iter().any(|endpoint| {
-                !endpoint.addresses.is_empty()
-                    && endpoint
-                        .conditions
-                        .as_ref()
-                        .and_then(|conditions| conditions.ready)
-                        .unwrap_or(true)
-            })
-        },
+        slice_has_ready_endpoint,
     )
     .await?;
 
@@ -225,6 +203,37 @@ where
         pod_ready_to_endpoint: endpoint_ready.saturating_duration_since(pod_ready),
         endpoint_to_running: running.saturating_duration_since(endpoint_ready),
         running_to_first_byte: first_byte.saturating_duration_since(running),
+    })
+}
+
+/// A workload scaled up from the zero replicas it is created with.
+pub fn deployment_scaled_up(deployment: &Deployment) -> bool {
+    deployment
+        .spec
+        .as_ref()
+        .is_some_and(|spec| spec.replicas.unwrap_or(1) > 0)
+}
+
+pub fn pod_is_ready(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.conditions.as_ref())
+        .is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+        })
+}
+
+/// A slice with an endpoint that has an address and is ready.
+pub fn slice_has_ready_endpoint(slice: &EndpointSlice) -> bool {
+    slice.endpoints.iter().any(|endpoint| {
+        !endpoint.addresses.is_empty()
+            && endpoint
+                .conditions
+                .as_ref()
+                .and_then(|conditions| conditions.ready)
+                .unwrap_or(true)
     })
 }
 
@@ -347,7 +356,16 @@ where
 /// Sends one request and returns the time its first response byte arrived.
 /// The response must be a 200.
 fn first_byte(addr: SocketAddr, host: &str, timeout: Duration) -> TestResult<Instant> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+    first_byte_on(connect(addr)?, host, timeout)
+}
+
+pub fn connect(addr: SocketAddr) -> TestResult<TcpStream> {
+    Ok(TcpStream::connect_timeout(&addr, Duration::from_secs(5))?)
+}
+
+/// Sends one request on an open connection and returns the time its first
+/// response byte arrived. The response must be a 200.
+pub fn first_byte_on(mut stream: TcpStream, host: &str, timeout: Duration) -> TestResult<Instant> {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     write!(
