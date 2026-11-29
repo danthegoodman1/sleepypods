@@ -493,7 +493,12 @@ impl Platform {
                 ));
                 continue;
             }
-            let Some(running) = running.get(&target.instance_id).copied() else {
+            // The poll that saw Running can trail the first byte, which
+            // frontline sends only after Running.
+            let Some(running) = running
+                .get(&target.instance_id)
+                .map(|running| (*running).min(first_byte))
+            else {
                 continue;
             };
             let at = |mark: Option<Instant>| mark.expect("every mark is present");
