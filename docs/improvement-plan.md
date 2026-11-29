@@ -667,3 +667,49 @@ Status ledger:
 | Complete | Decision | 8E: Drop idempotency keys | Accepted and implemented in `0f04eb0`: creates insert under the caller-chosen ID and compare with the stored resource; `postgres_create_after_delete_starts_a_fenced_incarnation`, `postgres_repeat_racing_the_first_create_returns_its_instance`, `postgres_operator_api_answers_repeated_creates`. |
 | Complete | Work | 8F: Evidence out of tree; crate and setting cleanup | Commits `c4f8fe7`, `ee58b62`, `1591fc9`: `docs/review-evidence` is removed and cited at `1a472fd`; `sleepypods-types` is folded into `sleepypods-api::ids` with one `is_dns_label`; `SLEEPYPODS_STORE_PROVIDER` is gone. |
 | Complete | Gate | Production modules hold production code | Commits `fd38074`, `aed8f51`, `d1d09fb`: a symbol-table audit of the three release binaries found every exported function reachable or now gated; unused metric vocabulary, `trace.rs` and dead constructors are deleted; test-only helpers sit behind `#[cfg(test)]` or a `test-support` feature that production builds omit. Criterion: admission 28.9 ns, accounting 24.0 ns, WebSocket round trip 10.8 µs, `route_lookup` single-task hit 75 ns, equal to the base within noise in a same-host A/B. |
+
+## Phase 9: Release HTTP Waiters at Pod Readiness
+
+Goal:
+A cold HTTP or WebSocket request waits for its Pod's readiness, not for
+Kubernetes to publish the Pod's EndpointSlice, in bursts of wakes as well as
+single wakes. Running keeps its meaning: the instance's Service has a ready
+endpoint.
+
+Scope:
+- 9A: A burst wake kind gate: wake 1, 10, 25 and 50 instances at once (as node
+  capacity allows) and record, for each wake, Pod start, the gap from Pod Ready
+  to EndpointSlice ready, and the latency added to the cold request.
+- 9B (decision): An early Pod signal. When the current incarnation's Pod is
+  Ready, not terminating and has an IP, the control plane records its address
+  and pushes the route; frontline releases parked HTTP and WebSocket requests
+  to that address under the instance claim. Passthrough waits for Running, and
+  a failed Pod connect waits for Running before it uses the Service. Build it
+  if, at the largest burst, the median gap exceeds 50 ms or the 95th percentile
+  exceeds 200 ms; otherwise record it as declined with the measurements.
+
+Out of scope:
+- Changing what Running certifies.
+- Pod-first TLS passthrough.
+
+Completion gate:
+9A's measurements are recorded and 9B is decided by them. If 9B is built, the
+burst gate shows the Pod Ready to EndpointSlice gap removed from HTTP added
+latency, and the claim check, exclusivity and passthrough's wait for Running
+are unchanged.
+
+Testing plan:
+- The burst gate twice, before and after 9B.
+- For 9B: coordinator tests for release at the Pod signal, passthrough waiting
+  for Running, a failed Pod connect waiting for Running, and a claim for
+  another instance never reaching its app; control-plane tests that only the
+  current, ready, non-terminating Pod is published; the stateless, stateful,
+  routing, protocols and TLS kind gates.
+
+Status ledger:
+
+| Status | Type | Item | Evidence / Gap |
+| --- | --- | --- | --- |
+| Incomplete | Test | 9A: Burst wake gate | Missing: gate script, driver and two runs' measurements. |
+| Incomplete | Decision | 9B: Early Pod signal | Missing: 9A measurements against the threshold. |
+| Incomplete | Gate | HTTP waits for the Pod, not the EndpointSlice | Missing: burst gate after 9B, or the recorded decline. |
