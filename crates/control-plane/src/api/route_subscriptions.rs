@@ -641,7 +641,7 @@ mod tests {
         api::proxy::MAX_PROXY_RESPONSE_BYTES,
         ids::{BackendGeneration, Generation, InstanceId, RouteBindingId, DNS_LABEL_MAX_LEN},
         instance::InstanceState,
-        materialization::BackendEndpoint,
+        materialization::{BackendAddress, BackendEndpoint},
         route::{
             HostRules, PathPrefix, RouteEntry, RouteHost, RouteIdentity, RouteRule,
             HOST_RULE_OVERHEAD_BYTES, MAX_HOST_RULES, MAX_HOST_RULES_BYTES, MAX_ROUTE_PATH_BYTES,
@@ -667,7 +667,10 @@ mod tests {
             "s".repeat(63),
             "n".repeat(63)
         );
-        let pod_backend = "http://[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535";
+        // The longest Pod address: eight full IPv6 groups that are not multicast.
+        let pod_address = "[fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535"
+            .parse::<BackendAddress>()
+            .unwrap();
         let instance_id = "i".repeat(DNS_LABEL_MAX_LEN);
         for path_bytes in [1, 1024, 3000, MAX_ROUTE_PATH_BYTES] {
             let mut rules = Vec::new();
@@ -694,8 +697,9 @@ mod tests {
                         instance_id: InstanceId::new(instance_id.clone()).unwrap(),
                         instance_state: InstanceState::Running,
                         instance_generation: Generation::new(u64::MAX),
-                        backend: Some(BackendEndpoint::new(backend.clone()).unwrap()),
-                        pod_backend: Some(BackendEndpoint::new(pod_backend).unwrap()),
+                        backend: Some(
+                            BackendEndpoint::with_address(backend.clone(), pod_address).unwrap(),
+                        ),
                         backend_generation: Some(BackendGeneration::new(u64::MAX)),
                     },
                 });

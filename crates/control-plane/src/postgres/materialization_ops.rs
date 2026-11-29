@@ -41,7 +41,7 @@ pub(crate) async fn load_ready_materialization(
     let namespace = request.target.namespace();
     let row = sql::query_opt(&client, "
             SELECT materialization_id, instance_id, instance_generation, projection_generation, cluster_id,
-                namespace, state, backend_uri, pod_backend_uri, backend_generation, rendered_objects,
+                namespace, state, backend_uri, backend_address, backend_generation, rendered_objects,
                 exclusivity_keys, reconcile_owner,
                 reconcile_lease_expires_at_unix_millis, reconcile_attempt
             FROM materializations
@@ -73,7 +73,7 @@ pub(crate) async fn load_materialization(
     let materialization_id = request.materialization_id.as_str();
     let row = sql::query_opt(&client, "
             SELECT materialization_id, instance_id, instance_generation, projection_generation, cluster_id,
-                namespace, state, backend_uri, pod_backend_uri, backend_generation, rendered_objects,
+                namespace, state, backend_uri, backend_address, backend_generation, rendered_objects,
                 exclusivity_keys, reconcile_owner,
                 reconcile_lease_expires_at_unix_millis, reconcile_attempt
             FROM materializations
@@ -154,7 +154,7 @@ pub(crate) async fn begin_sleep(
             AND ($6::bigint IS NULL OR (state = 'ready'
                 AND (extract(epoch from clock_timestamp()) * 1000)::bigint - state_entered_at_unix_millis >= $6))
         RETURNING materialization_id, instance_id, instance_generation, projection_generation, cluster_id,
-            namespace, state, backend_uri, pod_backend_uri, backend_generation, rendered_objects,
+            namespace, state, backend_uri, backend_address, backend_generation, rendered_objects,
             exclusivity_keys, reconcile_owner,
             reconcile_lease_expires_at_unix_millis, reconcile_attempt
         ",
@@ -379,7 +379,7 @@ pub(crate) async fn claim_next_materialization_reconciliation(
                 FOR UPDATE SKIP LOCKED
             )
             RETURNING materialization_id, instance_id, instance_generation, projection_generation, cluster_id,
-                namespace, state, backend_uri, pod_backend_uri, backend_generation, rendered_objects,
+                namespace, state, backend_uri, backend_address, backend_generation, rendered_objects,
                 exclusivity_keys, reconcile_owner,
                 reconcile_lease_expires_at_unix_millis, reconcile_attempt
             ",
@@ -464,6 +464,10 @@ pub(crate) async fn complete_wake_reconciliation(
     };
     let waking = generation_to_i64(complete.expected_waking_generation)?;
     let running = generation_to_i64(complete.expected_waking_generation.next())?;
+    let backend_address = complete
+        .backend
+        .address()
+        .map(|address| address.to_string());
     let backend_generation = backend_generation_to_i64(complete.backend_generation)?;
     let rendered_objects = rendered_objects_to_json(&complete.rendered_objects);
     let exclusivity_keys = rendered_exclusivity_keys_to_json(&complete.exclusivity_keys);
@@ -498,7 +502,7 @@ pub(crate) async fn complete_wake_reconciliation(
         SET state = 'ready',
             instance_generation = $9,
             backend_uri = $10,
-            pod_backend_uri = $11,
+            backend_address = $11,
             backend_generation = $12,
             rendered_objects = $13,
             exclusivity_keys = $14,
@@ -515,7 +519,7 @@ pub(crate) async fn complete_wake_reconciliation(
             AND reconcile_lease_expires_at_unix_millis > (extract(epoch from clock_timestamp()) * 1000)::bigint
             AND backend_generation <= $12
         RETURNING materialization_id, instance_id, instance_generation, projection_generation, cluster_id,
-            namespace, state, backend_uri, pod_backend_uri, backend_generation, rendered_objects,
+            namespace, state, backend_uri, backend_address, backend_generation, rendered_objects,
             exclusivity_keys, reconcile_owner,
             reconcile_lease_expires_at_unix_millis, reconcile_attempt
         ",
@@ -530,7 +534,7 @@ pub(crate) async fn complete_wake_reconciliation(
             &lease.attempt,
             &running,
             &complete.backend.uri(),
-            &complete.pod_backend.as_ref().map(|backend| backend.uri()),
+            &backend_address,
             &backend_generation,
             &rendered_objects,
             &exclusivity_keys,
@@ -608,7 +612,7 @@ pub(crate) async fn finalize_sleep_reconciliation(
         SET state = 'deleted',
             instance_generation = $9,
             backend_uri = NULL,
-            pod_backend_uri = NULL,
+            backend_address = NULL,
             rendered_objects = '[]'::jsonb,
             exclusivity_keys = '[]'::jsonb,
             reconcile_owner = NULL,
@@ -623,7 +627,7 @@ pub(crate) async fn finalize_sleep_reconciliation(
             AND reconcile_attempt = $8
             AND reconcile_lease_expires_at_unix_millis > (extract(epoch from clock_timestamp()) * 1000)::bigint
         RETURNING materialization_id, instance_id, instance_generation, projection_generation, cluster_id,
-            namespace, state, backend_uri, pod_backend_uri, backend_generation, rendered_objects,
+            namespace, state, backend_uri, backend_address, backend_generation, rendered_objects,
             exclusivity_keys, reconcile_owner,
             reconcile_lease_expires_at_unix_millis, reconcile_attempt
         ",
@@ -683,7 +687,7 @@ pub(crate) async fn delete_materialization_reconciliation(
         UPDATE materializations
         SET state = 'deleted',
             backend_uri = NULL,
-            pod_backend_uri = NULL,
+            backend_address = NULL,
             rendered_objects = '[]'::jsonb,
             exclusivity_keys = '[]'::jsonb,
             reconcile_owner = NULL,
@@ -698,7 +702,7 @@ pub(crate) async fn delete_materialization_reconciliation(
             AND reconcile_attempt = $8
             AND reconcile_lease_expires_at_unix_millis > (extract(epoch from clock_timestamp()) * 1000)::bigint
         RETURNING materialization_id, instance_id, instance_generation, projection_generation, cluster_id,
-            namespace, state, backend_uri, pod_backend_uri, backend_generation, rendered_objects,
+            namespace, state, backend_uri, backend_address, backend_generation, rendered_objects,
             exclusivity_keys, reconcile_owner,
             reconcile_lease_expires_at_unix_millis, reconcile_attempt
         ",
@@ -820,7 +824,7 @@ pub(crate) async fn force_delete_materialization(
     .await?;
     let existing = sql::query_opt(&transaction, "
             SELECT materialization_id, instance_id, instance_generation, projection_generation, cluster_id,
-                namespace, state, backend_uri, pod_backend_uri, backend_generation, rendered_objects,
+                namespace, state, backend_uri, backend_address, backend_generation, rendered_objects,
                 exclusivity_keys, reconcile_owner,
                 reconcile_lease_expires_at_unix_millis, reconcile_attempt
             FROM materializations
@@ -842,7 +846,7 @@ pub(crate) async fn force_delete_materialization(
                 UPDATE materializations
                 SET state = 'deleted',
                     backend_uri = NULL,
-                pod_backend_uri = NULL,
+                backend_address = NULL,
                     rendered_objects = '[]'::jsonb,
                     exclusivity_keys = '[]'::jsonb,
                     reconcile_owner = NULL,
@@ -916,7 +920,7 @@ pub(crate) async fn force_release_exclusivity_key(
     let key_value = request.key_value.as_str();
     let affected_rows = sql::query(&transaction, "
             SELECT materialization_id, instance_id, instance_generation, projection_generation, cluster_id,
-                namespace, state, backend_uri, pod_backend_uri, backend_generation, rendered_objects,
+                namespace, state, backend_uri, backend_address, backend_generation, rendered_objects,
                 exclusivity_keys, reconcile_owner,
                 reconcile_lease_expires_at_unix_millis, reconcile_attempt
             FROM materializations
@@ -1064,7 +1068,11 @@ pub(super) async fn upsert_materialization(
     let namespace = request.target.namespace();
     let state = materialization_state_to_db(request.state);
     let backend_uri = request.backend.as_ref().map(|backend| backend.uri());
-    let pod_backend_uri = request.pod_backend.as_ref().map(|backend| backend.uri());
+    let backend_address = request
+        .backend
+        .as_ref()
+        .and_then(|backend| backend.address())
+        .map(|address| address.to_string());
     let backend_generation = backend_generation_to_i64(request.backend_generation)?;
     let rendered_objects = rendered_objects_to_json(&request.rendered_objects);
     let exclusivity_keys = rendered_exclusivity_keys_to_json(&request.exclusivity_keys);
@@ -1083,7 +1091,7 @@ pub(super) async fn upsert_materialization(
                 rendered_objects,
                 exclusivity_keys,
                 projection_generation,
-                pod_backend_uri
+                backend_address
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             ON CONFLICT (instance_id, cluster_id, namespace)
@@ -1093,7 +1101,7 @@ pub(super) async fn upsert_materialization(
                 projection_generation = EXCLUDED.projection_generation,
                 state = EXCLUDED.state,
                 backend_uri = EXCLUDED.backend_uri,
-                pod_backend_uri = EXCLUDED.pod_backend_uri,
+                backend_address = EXCLUDED.backend_address,
                 backend_generation = EXCLUDED.backend_generation,
                 rendered_objects = EXCLUDED.rendered_objects,
                 exclusivity_keys = EXCLUDED.exclusivity_keys,
@@ -1101,7 +1109,7 @@ pub(super) async fn upsert_materialization(
                 reconcile_lease_expires_at_unix_millis = NULL
             WHERE materializations.backend_generation <= EXCLUDED.backend_generation
             RETURNING materialization_id, instance_id, instance_generation, projection_generation, cluster_id,
-                namespace, state, backend_uri, pod_backend_uri, backend_generation, rendered_objects,
+                namespace, state, backend_uri, backend_address, backend_generation, rendered_objects,
                 exclusivity_keys, reconcile_owner,
                 reconcile_lease_expires_at_unix_millis, reconcile_attempt
             ",
@@ -1117,7 +1125,7 @@ pub(super) async fn upsert_materialization(
                 &rendered_objects,
                 &exclusivity_keys,
                 &projection_generation,
-                &pod_backend_uri,
+                &backend_address,
             ],).await?;
 
     let Some(row) = row else {
@@ -1143,7 +1151,7 @@ async fn load_active_materialization_from_client(
     let namespace = request.target.namespace();
     let row = sql::query_opt(client, "
             SELECT materialization_id, instance_id, instance_generation, projection_generation, cluster_id,
-                namespace, state, backend_uri, pod_backend_uri, backend_generation, rendered_objects,
+                namespace, state, backend_uri, backend_address, backend_generation, rendered_objects,
                 exclusivity_keys, reconcile_owner,
                 reconcile_lease_expires_at_unix_millis, reconcile_attempt
             FROM materializations

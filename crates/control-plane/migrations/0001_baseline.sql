@@ -77,8 +77,10 @@ CREATE TABLE materializations (
     cluster_id text NOT NULL,
     namespace text NOT NULL,
     state text NOT NULL CHECK (state IN ('pending', 'ready', 'deleting', 'deleted')),
+    -- The ready backend's Service address and its Pod address, which is the
+    -- ready endpoint's IP and port, IPv6 bracketed.
     backend_uri text,
-    pod_backend_uri text,
+    backend_address text,
     backend_generation bigint NOT NULL CHECK (backend_generation >= 0),
     rendered_objects jsonb NOT NULL,
     exclusivity_keys jsonb NOT NULL,
@@ -286,7 +288,7 @@ BEGIN
     IF TG_OP = 'UPDATE' AND TG_TABLE_NAME = 'instances' THEN
         source_query = 'SELECT to_jsonb(n) AS value FROM new_rows n JOIN old_rows o USING(instance_id) WHERE (n.state, n.generation) IS DISTINCT FROM (o.state, o.generation)';
     ELSIF TG_OP = 'UPDATE' AND TG_TABLE_NAME = 'materializations' THEN
-        source_query = 'SELECT to_jsonb(n) AS value FROM new_rows n JOIN old_rows o USING(materialization_id) WHERE (n.state, n.backend_uri, n.backend_generation, n.instance_generation, n.failure_kind) IS DISTINCT FROM (o.state, o.backend_uri, o.backend_generation, o.instance_generation, o.failure_kind)';
+        source_query = 'SELECT to_jsonb(n) AS value FROM new_rows n JOIN old_rows o USING(materialization_id) WHERE (n.state, n.backend_uri, n.backend_address, n.backend_generation, n.instance_generation, n.failure_kind) IS DISTINCT FROM (o.state, o.backend_uri, o.backend_address, o.backend_generation, o.instance_generation, o.failure_kind)';
     END IF;
     IF TG_TABLE_NAME = 'route_bindings' THEN
         payload_query = format('SELECT jsonb_build_object(''kind'', ''route'', ''removed'', %L::boolean,

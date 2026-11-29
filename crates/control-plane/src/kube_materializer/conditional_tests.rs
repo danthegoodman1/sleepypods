@@ -20,9 +20,7 @@ use crate::{
         ServicePortTemplate, ServiceTemplate, SidecarTemplate, TemplateText, WorkloadKind,
         WorkloadTemplate,
     },
-    materialization::{
-        BackendEndpoint, MaterializationRecord, MaterializationState, MaterializationTarget,
-    },
+    materialization::{MaterializationRecord, MaterializationState, MaterializationTarget},
     materializer::{KubernetesMaterializer, KubernetesMaterializerClient},
     projection::{
         LiveObjectIdentity, ProjectionError, ProjectionPlan, ProjectionReadinessInspection,
@@ -46,7 +44,6 @@ fn plan() -> ProjectionPlan {
     }))
     .unwrap();
     let record = MaterializationRecord {
-        pod_backend: None,
         id: MaterializationId::new("mat").unwrap(),
         instance_id: InstanceId::new("app").unwrap(),
         instance_generation: generation,
@@ -627,7 +624,6 @@ async fn legacy_and_raw_storage_cleanup_refuses_before_any_pvc_delete() {
         }
         let generation = Generation::new(2);
         let record = MaterializationRecord {
-            pod_backend: None,
             id: MaterializationId::new("mat").unwrap(),
             instance_id: InstanceId::new("app").unwrap(),
             instance_generation: generation,
@@ -799,9 +795,11 @@ async fn readiness_returns_when_the_watch_delivers_a_ready_slice_the_service_own
                 // The watch resumes from the list it follows.
                 assert!(query.contains("resourceVersion=41"), "{query}");
                 assert!(query.contains("service-name"), "{query}");
+                let mut ready = ready_slice("current-service");
+                ready["ports"] = json!([{"port": 15000, "protocol": "TCP"}]);
                 [
                     json!({"type":"ADDED","object":ready_slice("old-same-name-service")}),
-                    json!({"type":"MODIFIED","object":ready_slice("current-service")}),
+                    json!({"type":"MODIFIED","object":ready}),
                 ]
                 .map(|event| format!("{event}\n"))
                 .concat()
@@ -825,6 +823,10 @@ async fn readiness_returns_when_the_watch_delivers_a_ready_slice_the_service_own
         .unwrap();
 
     assert_eq!(backend.uri(), "http://10.96.0.10:80");
+    assert_eq!(
+        backend.address(),
+        Some("10.0.0.1:15000".parse().expect("Pod address"))
+    );
     assert_eq!(*requests.lock().unwrap(), ["service", "list", "watch"]);
 }
 
@@ -874,10 +876,8 @@ async fn readiness_paces_its_rounds_when_watches_end_at_once() {
     );
 }
 
-/// An EndpointSlice of Service `app` with one ready endpoint, owned by the
-/// Service with the given UID.
 #[tokio::test]
-async fn ready_pod_backend_is_the_ready_endpoint_of_a_slice_the_service_owns() {
+async fn readiness_carries_the_pod_address_of_a_ready_endpoint_the_service_owns() {
     fn client(slices: Vec<Value>) -> KubeMaterializerClient {
         let service = service_fn(move |request: Request<kube::client::Body>| {
             let slices = slices.clone();
@@ -905,12 +905,16 @@ async fn ready_pod_backend_is_the_ready_endpoint_of_a_slice_the_service_owns() {
         slice("old-same-name-service", "10.0.0.9"),
         slice("current-service", "10.0.0.1"),
     ])
-    .ready_pod_backend(&refs)
+    .inspect_readiness(&refs)
     .await
     .unwrap();
+    let ProjectionReadinessInspection::Ready(backend) = observed else {
+        panic!("expected a ready backend, got {observed:?}");
+    };
+    assert_eq!(backend.uri(), "http://10.96.0.10:80");
     assert_eq!(
-        observed.as_ref().map(BackendEndpoint::uri),
-        Some("http://10.0.0.1:15000")
+        backend.address(),
+        Some("10.0.0.1:15000".parse().expect("Pod address"))
     );
 
     let mut unready = slice("current-service", "10.0.0.1");
@@ -920,10 +924,17 @@ async fn ready_pod_backend_is_the_ready_endpoint_of_a_slice_the_service_owns() {
         vec![slice("old-same-name-service", "10.0.0.9")],
         vec![unready],
     ] {
-        assert_eq!(client(slices).ready_pod_backend(&refs).await.unwrap(), None);
+        assert_eq!(
+            client(slices).inspect_readiness(&refs).await.unwrap(),
+            ProjectionReadinessInspection::Unready {
+                reason: "no_ready_endpoints".to_owned()
+            }
+        );
     }
 }
 
+/// An EndpointSlice of Service `app` with one ready endpoint, owned by the
+/// Service with the given UID.
 fn ready_slice(owner_uid: &str) -> Value {
     json!({"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","addressType":"IPv4","metadata":{"name":"app-slice","namespace":"apps","labels":{"kubernetes.io/service-name":"app"},"ownerReferences":[{"apiVersion":"v1","kind":"Service","name":"app","uid":owner_uid,"controller":true}]},"endpoints":[{"addresses":["10.0.0.1"],"conditions":{"ready":true,"terminating":false}}]})
 }

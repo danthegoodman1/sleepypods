@@ -753,7 +753,7 @@ impl FakeProxyControlPlane {
             instance_state: pb::InstanceState::Running as i32,
             instance_generation: 1,
             backend_uri: Some(backend_uri.to_owned()),
-            pod_backend_uri: None,
+            backend_address: None,
             backend_generation: Some(1),
         }
     }
@@ -773,7 +773,7 @@ impl FakeProxyControlPlane {
             instance_state: pb::InstanceState::Cold as i32,
             instance_generation: 1,
             backend_uri: None,
-            pod_backend_uri: None,
+            backend_address: None,
             backend_generation: None,
         }
     }
@@ -833,6 +833,7 @@ impl ProxyControlPlane for FakeProxyControlPlane {
         Ok(Response::new(pb::ProxyWakeInstanceResponse {
             outcome: Some(pb::proxy_wake_instance_response::Outcome::Ready(
                 pb::ProxyWakeReadyResult {
+                    backend_address: None,
                     instance_id: request.instance_id,
                     instance_generation: request.expected_generation,
                     backend_uri: self.backend_uri.to_string(),
@@ -934,6 +935,7 @@ impl ProxyControlPlane for GeneratedGrpcBackend {
         Ok(Response::new(pb::ProxyWakeInstanceResponse {
             outcome: Some(pb::proxy_wake_instance_response::Outcome::Ready(
                 pb::ProxyWakeReadyResult {
+                    backend_address: None,
                     instance_id: request.instance_id,
                     instance_generation: request.expected_generation,
                     backend_uri: "http://generated-grpc-backend.example.test".to_owned(),

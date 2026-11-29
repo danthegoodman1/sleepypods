@@ -19,7 +19,7 @@ use std::{future::Future, sync::Arc};
 pub(super) const LEASE: Duration = Duration::from_secs(60);
 const SESSIONS_PER_STORE: usize = 4;
 /// The ready Pod's own address, as a completed wake records it.
-const POD_BACKEND: &str = "http://10.244.0.7:15000";
+const POD_ADDRESS: &str = "10.244.0.7:15000";
 
 /// Runs `body` against a store and a raw session in a schema of their own.
 pub(super) async fn with_store<Body, BodyFuture>(body: Body) -> TestResult
@@ -144,7 +144,7 @@ async fn complete(
     .ok_or("no Pending row is due")?;
     let attempt = claimed.reconciliation_lease.as_ref().unwrap().attempt;
     let mut complete = complete_for_reconciled_pending(&claimed, "http://10.0.0.9:8080");
-    complete.pod_backend = Some(BackendEndpoint::new(POD_BACKEND)?);
+    complete.backend = BackendEndpoint::with_address("http://10.0.0.9:8080", POD_ADDRESS.parse()?)?;
     Ok(store
         .complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(
             claimed.id.clone(),
@@ -616,19 +616,25 @@ impl KubernetesMaterializerClient for IdleMember {
 
 #[tokio::test]
 async fn postgres_pod_address_is_recorded_and_cleared_with_the_backend() -> TestResult {
-    with_store(|store, _raw| async move {
+    with_store(|store, raw| async move {
         let class = class(&store, "pod-address-class").await?;
         let target = target("pod-address");
         let awake = running(&store, &class, &target, "pod-address").await?;
         let pod = |row: &MaterializationRecord| {
-            row.pod_backend
+            row.backend
                 .as_ref()
-                .map(|backend| backend.uri().to_owned())
+                .and_then(BackendEndpoint::address)
+                .map(|address| address.to_string())
         };
-        assert_eq!(pod(&awake.materialization).as_deref(), Some(POD_BACKEND));
-        assert_ne!(
-            awake.materialization.pod_backend,
-            awake.materialization.backend
+        assert_eq!(pod(&awake.materialization).as_deref(), Some(POD_ADDRESS));
+        assert_eq!(
+            awake
+                .materialization
+                .backend
+                .as_ref()
+                .map(BackendEndpoint::uri),
+            Some("http://10.0.0.9:8080"),
+            "the URI stays the Service address"
         );
 
         // The Pod runs through the drain grace.
@@ -645,7 +651,7 @@ async fn postgres_pod_address_is_recorded_and_cleared_with_the_backend() -> Test
         let draining = active(&store, &target, &awake.instance.id)
             .await?
             .ok_or("the draining row is gone")?;
-        assert_eq!(pod(&draining).as_deref(), Some(POD_BACKEND));
+        assert_eq!(pod(&draining).as_deref(), Some(POD_ADDRESS));
         assert!(draining.backend.is_some());
 
         // Finalizing the sleep clears both addresses.
@@ -672,7 +678,15 @@ async fn postgres_pod_address_is_recorded_and_cleared_with_the_backend() -> Test
             .await?
             .ok_or("the row is gone")?;
         assert_eq!(deleted.state, MaterializationState::Deleted);
-        assert_eq!((deleted.backend, deleted.pod_backend), (None, None));
+        assert_eq!(deleted.backend, None);
+        let stored: Option<String> = raw
+            .query_one(
+                "SELECT backend_address FROM materializations WHERE materialization_id = $1",
+                &[&deleted.id.as_str()],
+            )
+            .await?
+            .get(0);
+        assert_eq!(stored, None);
         Ok(())
     })
     .await
@@ -696,10 +710,13 @@ async fn postgres_route_rules_carry_the_pod_address_of_the_ready_backend() -> Te
             let entry = resolve_route(&store, identity.clone(), target.clone())
                 .await?
                 .ok_or("the binding no longer resolves")?;
-            let uri = |backend: Option<BackendEndpoint>| backend.map(|b| b.uri().to_owned());
+            let backend = entry.backend;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
-                uri(entry.backend),
-                uri(entry.pod_backend),
+                backend.as_ref().map(|backend| backend.uri().to_owned()),
+                backend
+                    .as_ref()
+                    .and_then(BackendEndpoint::address)
+                    .map(|address| address.to_string()),
             ))
         };
         assert_eq!(addresses().await?, (None, None));
@@ -710,7 +727,7 @@ async fn postgres_route_rules_carry_the_pod_address_of_the_ready_backend() -> Te
             addresses().await?,
             (
                 Some("http://10.0.0.9:8080".to_owned()),
-                Some(POD_BACKEND.to_owned())
+                Some(POD_ADDRESS.to_owned())
             )
         );
 
@@ -775,8 +792,13 @@ async fn postgres_wake_during_drain_grace_revives_the_projection() -> TestResult
         );
         assert_eq!(projection.backend, awake.materialization.backend);
         assert_eq!(
-            projection.pod_backend.as_ref().map(BackendEndpoint::uri),
-            Some(POD_BACKEND),
+            projection
+                .backend
+                .as_ref()
+                .and_then(BackendEndpoint::address)
+                .map(|address| address.to_string())
+                .as_deref(),
+            Some(POD_ADDRESS),
             "the Pod is the same one, so its address stands"
         );
         assert_eq!(

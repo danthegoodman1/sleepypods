@@ -128,7 +128,6 @@ fn assert_golden(name: &str, template: &ManifestTemplate, options: RenderManifes
         target: MaterializationTarget::new("cluster-a", NAMESPACE).expect("valid target"),
         state: MaterializationState::Pending,
         backend: None,
-        pod_backend: None,
         backend_generation: BackendGeneration::new(1),
         rendered_objects: Vec::new(),
         exclusivity_keys: Vec::new(),

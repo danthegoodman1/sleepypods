@@ -87,7 +87,6 @@ async fn run_materializer_lifecycle(client: Client, namespace: &str) -> TestResu
     let pvc_name = name("PersistentVolumeClaim");
     let workload_name = name("StatefulSet");
     let record = MaterializationRecord {
-        pod_backend: None,
         id: MaterializationId::new(format!("kind-materializer:kind:{namespace}"))?,
         instance_id: InstanceId::new("kind-materializer")?,
         instance_generation: Generation::new(1),

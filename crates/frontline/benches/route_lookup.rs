@@ -157,12 +157,13 @@ fn route_entry(generation: u64) -> RouteEntry {
         instance_state: InstanceState::Running,
         instance_generation: Generation::new(generation),
         backend: Some(
-            BackendEndpoint::new(format!("http://127.0.0.1:{}", 10_000 + generation))
-                .expect("benchmark backend"),
-        ),
-        pod_backend: Some(
-            BackendEndpoint::new(format!("http://10.244.0.{}:15000", generation % 250))
-                .expect("benchmark Pod backend"),
+            BackendEndpoint::with_address(
+                format!("http://127.0.0.1:{}", 10_000 + generation),
+                format!("10.244.0.{}:15000", generation % 250)
+                    .parse()
+                    .expect("benchmark Pod address"),
+            )
+            .expect("benchmark backend"),
         ),
         backend_generation: Some(BackendGeneration::new(generation)),
     }

@@ -177,7 +177,6 @@ fn materialization(
     state: MaterializationState,
 ) -> MaterializationRecord {
     MaterializationRecord {
-        pod_backend: None,
         id: MaterializationId::new(format!(
             "{}:{}:{}",
             instance_id,

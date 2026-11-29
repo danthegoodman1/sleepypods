@@ -2,6 +2,7 @@
 //! the route's own instance serves there.
 use super::*;
 use proxy_core::pod_route::POD_ATTEMPT_TIMEOUT;
+use sleepypods_api::BackendAddress;
 use tokio::time::Instant;
 
 struct NoIdle;
@@ -146,8 +147,13 @@ fn pod_route_entry(instance: &str, service: SocketAddr, pod: SocketAddr) -> Rout
         instance_id: instance_id(instance),
         instance_state: InstanceState::Running,
         instance_generation: Generation::new(7),
-        backend: Some(backend(format!("http://{service}"))),
-        pod_backend: Some(backend(format!("http://{pod}"))),
+        backend: Some(
+            BackendEndpoint::with_address(
+                format!("http://{service}"),
+                BackendAddress::new(pod).expect("Pod address"),
+            )
+            .expect("backend"),
+        ),
         backend_generation: Some(BackendGeneration::new(3)),
     }
 }
@@ -470,8 +476,13 @@ async fn tls_passthrough_keeps_the_service_address() {
     });
     let route_client = FakeControlPlane::default();
     let mut entry = pod_route_entry("instance-a", upstream_addr, trap_addr);
-    entry.backend = Some(backend(format!("tcp://{upstream_addr}")));
-    entry.pod_backend = Some(backend(format!("tcp://{trap_addr}")));
+    entry.backend = Some(
+        BackendEndpoint::with_address(
+            format!("tcp://{upstream_addr}"),
+            BackendAddress::new(trap_addr).expect("Pod address"),
+        )
+        .expect("backend"),
+    );
     seed(&route_client, sni_identity("db.example.com"), entry);
     let http_addr = reserve_addr().await;
     let passthrough_addr = reserve_addr().await;

@@ -152,6 +152,7 @@ async fn proxy_wake_cold_instance_accepts_before_driver_publishes_ready_backend(
         "http://svc-acme-69856ec0faae6daf.apps.svc.cluster.local:80"
     );
     assert_eq!(ready.backend_generation, 44);
+    assert_eq!(ready.backend_address.as_deref(), Some("10.244.1.7:8080"));
     assert_eq!(
         client.applied_objects_len(),
         3,
@@ -498,8 +499,8 @@ async fn proxy_subscribe_returns_the_complete_rule_set_for_the_host_most_specifi
             instance_state: InstanceState::Cold as i32,
             instance_generation: 7,
             backend_uri: Some("http://svc-acme.apps.svc.cluster.local:80".to_owned()),
-            pod_backend_uri: None,
             backend_generation: Some(7),
+            backend_address: None,
         })
     );
     assert_eq!(
@@ -529,7 +530,13 @@ async fn proxy_subscribe_publishes_the_backend_its_one_store_read_resolved() {
         ),
     );
     let mut ready = ready_materialization("instance-snapshot", 7);
-    ready.pod_backend = Some(BackendEndpoint::new("http://10.244.0.7:15000").unwrap());
+    ready.backend = Some(
+        BackendEndpoint::with_address(
+            "http://svc-acme.apps.svc.cluster.local:80",
+            "10.244.0.7:15000".parse().unwrap(),
+        )
+        .unwrap(),
+    );
     store.seed_ready_materialization(ready);
 
     let rules = subscribe_once(store, "snapshot.example.com").await;
@@ -539,10 +546,7 @@ async fn proxy_subscribe_publishes_the_backend_its_one_store_read_resolved() {
         route.backend_uri.as_deref(),
         Some("http://svc-acme.apps.svc.cluster.local:80")
     );
-    assert_eq!(
-        route.pod_backend_uri.as_deref(),
-        Some("http://10.244.0.7:15000")
-    );
+    assert_eq!(route.backend_address.as_deref(), Some("10.244.0.7:15000"));
     assert_eq!(route.backend_generation, Some(7));
 }
 
@@ -1898,8 +1902,11 @@ impl KubernetesMaterializerClient for FakeKubernetesClient {
                 return Err(KubernetesClientError::new("not ready"));
             }
 
-            BackendEndpoint::new("http://svc-acme-69856ec0faae6daf.apps.svc.cluster.local:80")
-                .map_err(|error| KubernetesClientError::new(error.to_string()))
+            BackendEndpoint::with_address(
+                "http://svc-acme-69856ec0faae6daf.apps.svc.cluster.local:80",
+                "10.244.1.7:8080".parse().expect("fixture address is valid"),
+            )
+            .map_err(|error| KubernetesClientError::new(error.to_string()))
         })
     }
 
@@ -2096,7 +2103,6 @@ fn materialization_with_state_and_target(
     target: MaterializationTarget,
 ) -> MaterializationRecord {
     MaterializationRecord {
-        pod_backend: None,
         id: MaterializationId::new(format!(
             "{}:{}:{}",
             instance_id,
@@ -2159,7 +2165,6 @@ fn domain_route_entry(
         backend: Some(
             BackendEndpoint::new("http://backend.example.local:8080").expect("backend is valid"),
         ),
-        pod_backend: None,
         backend_generation: Some(BackendGeneration::new(9)),
     }
 }

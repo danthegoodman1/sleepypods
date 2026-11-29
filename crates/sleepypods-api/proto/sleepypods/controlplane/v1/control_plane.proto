@@ -131,6 +131,8 @@ message ProxyWakeReadyResult {
   uint64 instance_generation = 2;
   string backend_uri = 3;
   uint64 backend_generation = 4;
+  // The ready backend's Pod address, as IP and port with IPv6 bracketed.
+  optional string backend_address = 5;
 }
 
 message ProxyWakeStillWakingResult {
@@ -226,9 +228,10 @@ message ProxyRouteEntry {
   // The ready backend's Service address.
   optional string backend_uri = 5;
   optional uint64 backend_generation = 6;
-  // The ready backend's Pod address: the ready endpoint's IP on the sidecar's
-  // listen port. A proxy tries it before the Service address.
-  optional string pod_backend_uri = 7;
+  // The ready backend's Pod address, as IP and port with IPv6 bracketed: the
+  // ready endpoint's IP on the sidecar's listen port. HTTP and WebSocket
+  // forwarding try it before backend_uri.
+  optional string backend_address = 7;
 }
 
 message ProxyCachePolicy {
