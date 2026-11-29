@@ -197,7 +197,10 @@ The wake-burst gate prints the Kubernetes version and the
 kube-controller-manager flags that bound EndpointSlice publication, wakes one
 unreported instance, then wakes bursts of 1, 10, 25 and 50 instances
 (`SLEEPYPODS_E2E_WAKE_BURST_SIZES`, comma-separated). It shrinks a burst the
-nodes' allocatable Pods, CPU or memory cannot hold and prints what limited it.
+nodes' allocatable Pods, CPU or memory cannot hold, and one that would exhaust
+the kernel key quota (`kernel.keys.maxkeys`, 200 by default) of the user who
+runs a rootless container runtime, which gives every container a session
+keyring; it prints what limited each burst.
 One watch per namespace on each of Secrets, Deployments, Pods and
 EndpointSlices times every wake, and the driver polls an instance's state only
 from its ready endpoint to `Running`. Each wake prints a `wake-burst:` line

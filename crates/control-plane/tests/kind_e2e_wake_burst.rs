@@ -77,6 +77,8 @@ const TEARDOWN_DEADLINE: Duration = Duration::from_secs(180);
 const QUIET: Duration = Duration::from_secs(5);
 /// Diagnostics name at most this many failed wakes.
 const DIAGNOSED_WAKES: usize = 8;
+/// Kernel keys a burst leaves free for the rest of the host.
+const KERNEL_KEY_HEADROOM: u64 = 15;
 
 /// Kube-controller-manager flags that bound EndpointSlice publication, with
 /// the defaults Kubernetes applies when a flag is unset.
@@ -133,10 +135,21 @@ async fn stateless_wake_burst_through_deployed_platform() -> TestResult<()> {
     };
 
     // An unreported wake first, so the one-wake burst does not pay for the
-    // platform's first use. Its Pod gives the class's resource requests.
+    // platform's first use. Its Pod gives what each of the class's Pods takes.
     let warmup = platform.targets(0, 1);
+    let keys_before = KernelKeys::read();
     platform.burst("warmup", &warmup).await?;
-    let requests = platform.pod_requests().await?;
+    let keys_after = KernelKeys::read();
+    let mut requests = platform.pod_requests().await?;
+    if let (Some(before), Some(after)) = (keys_before, keys_after) {
+        requests.kernel_keys = after.used.saturating_sub(before.used);
+    }
+    eprintln!(
+        "wake-burst: class Pod takes cpu_millicores={} memory_mib={} kernel_keys={}",
+        requests.cpu_millicores,
+        requests.memory_bytes / (1024 * 1024),
+        requests.kernel_keys
+    );
     platform.teardown(&warmup).await?;
 
     let mut summaries = Vec::new();
@@ -592,13 +605,7 @@ impl Platform {
             .list(&ListParams::default().labels(INSTANCE_LABEL))
             .await?;
         let pod = pods.items.first().ok_or("the warm-up wake left no Pod")?;
-        let requests = Requests::of(pod)?;
-        eprintln!(
-            "wake-burst: class Pod requests cpu_millicores={} memory_mib={}",
-            requests.cpu_millicores,
-            requests.memory_bytes / (1024 * 1024)
-        );
-        Ok(requests)
+        Requests::of(pod)
     }
 
     /// Deletes the targets and waits until their instances and objects are
@@ -1023,11 +1030,15 @@ fn burst_sizes() -> TestResult<Vec<usize>> {
         .collect()
 }
 
-/// CPU and memory requests.
+/// What a Pod takes from the node.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Requests {
     cpu_millicores: u64,
     memory_bytes: u64,
+    /// Kernel keys its containers hold against this user's quota. A rootless
+    /// container runtime gives every container a session keyring charged to
+    /// the user that runs it; a rootful runtime charges none to this user.
+    kernel_keys: u64,
 }
 
 impl Requests {
@@ -1050,8 +1061,8 @@ impl Requests {
     }
 }
 
-/// The schedulable nodes' allocatable Pods, CPU and memory, and what the Pods
-/// already on them hold.
+/// The schedulable nodes' allocatable Pods, CPU and memory, what the Pods
+/// already on them hold, and this user's kernel keys.
 #[derive(Debug)]
 struct Capacity {
     nodes: usize,
@@ -1059,6 +1070,7 @@ struct Capacity {
     pods_in_use: u64,
     allocatable: Requests,
     requested: Requests,
+    keys: Option<KernelKeys>,
 }
 
 impl Capacity {
@@ -1082,6 +1094,7 @@ impl Capacity {
             pods_in_use: 0,
             allocatable: Requests::default(),
             requested: Requests::default(),
+            keys: KernelKeys::read(),
         };
         let mut names = Vec::new();
         for node in &nodes {
@@ -1155,11 +1168,19 @@ impl Capacity {
         if let Some(room) = free.checked_div(per_pod.memory_bytes) {
             bound(room, "memory");
         }
+        if let Some(keys) = self.keys {
+            let free = keys.max.saturating_sub(keys.used + KERNEL_KEY_HEADROOM);
+            if let Some(room) = free.checked_div(per_pod.kernel_keys) {
+                bound(room, "kernel_keys");
+            }
+        }
+        let (keys_used, keys_max) = self.keys.map_or((0, 0), |keys| (keys.used, keys.max));
         eprintln!(
             "wake-burst: capacity nodes={} allocatable_pods={} pods_in_use={} \
              allocatable_cpu_millicores={} requested_cpu_millicores={} \
-             allocatable_memory_mib={} requested_memory_mib={} requested_burst={requested} \
-             burst={size} limited_by={limit}",
+             allocatable_memory_mib={} requested_memory_mib={} \
+             kernel_keys_used={keys_used} kernel_keys_max={keys_max} \
+             requested_burst={requested} burst={size} limited_by={limit}",
             self.nodes,
             self.pods,
             self.pods_in_use,
@@ -1169,6 +1190,41 @@ impl Capacity {
             self.requested.memory_bytes / (1024 * 1024),
         );
         size as usize
+    }
+}
+
+/// This user's kernel key count and quota.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct KernelKeys {
+    used: u64,
+    max: u64,
+}
+
+impl KernelKeys {
+    /// Reads `/proc/key-users`; a host without it has no quota to report.
+    fn read() -> Option<Self> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let uid = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))?
+            .split_whitespace()
+            .next()?
+            .to_owned();
+        Self::parse(&std::fs::read_to_string("/proc/key-users").ok()?, &uid)
+    }
+
+    /// Finds the user's `qnkeys/maxkeys` field in `/proc/key-users`.
+    fn parse(key_users: &str, uid: &str) -> Option<Self> {
+        let line = key_users.lines().find(|line| {
+            line.trim_start()
+                .strip_prefix(uid)
+                .is_some_and(|rest| rest.starts_with(':'))
+        })?;
+        let (used, max) = line.split_whitespace().nth(3)?.split_once('/')?;
+        Some(Self {
+            used: used.parse().ok()?,
+            max: max.parse().ok()?,
+        })
     }
 }
 
@@ -1281,17 +1337,47 @@ fn a_burst_fits_the_pods_a_node_has_room_for() {
         allocatable: Requests {
             cpu_millicores: 4000,
             memory_bytes: 8 << 30,
+            kernel_keys: 0,
         },
         requested: Requests {
             cpu_millicores: 1000,
             memory_bytes: 1 << 30,
+            kernel_keys: 0,
         },
+        keys: None,
     };
     assert_eq!(capacity.fit(25, Requests::default()), 25);
     assert_eq!(capacity.fit(50, Requests::default()), 40);
     let per_pod = Requests {
         cpu_millicores: 100,
         memory_bytes: 1 << 30,
+        kernel_keys: 0,
     };
     assert_eq!(capacity.fit(50, per_pod), 7);
+    let keyed = Capacity {
+        keys: Some(KernelKeys { used: 95, max: 200 }),
+        ..capacity
+    };
+    let per_pod = Requests {
+        kernel_keys: 3,
+        ..Requests::default()
+    };
+    assert_eq!(keyed.fit(50, per_pod), 30);
+    assert_eq!(keyed.fit(50, Requests::default()), 40);
+}
+
+#[test]
+fn kernel_keys_are_read_for_this_user() {
+    let key_users = "    0:   597 596/596 127/1000000 2625/25000000\n \
+                     100:     4 4/4 4/200 44/20000\n \
+                     1000:    63 63/63 63/200 3003/20000\n";
+    assert_eq!(
+        KernelKeys::parse(key_users, "1000"),
+        Some(KernelKeys { used: 63, max: 200 })
+    );
+    assert_eq!(
+        KernelKeys::parse(key_users, "100"),
+        Some(KernelKeys { used: 4, max: 200 })
+    );
+    assert_eq!(KernelKeys::parse(key_users, "10"), None);
 }
