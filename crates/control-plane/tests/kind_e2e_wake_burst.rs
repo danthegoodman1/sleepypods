@@ -41,11 +41,11 @@ use control_plane::{
 use futures_util::StreamExt;
 use k8s_openapi::api::{
     apps::v1::Deployment,
-    core::v1::{Node, Pod, Secret, Service},
+    core::v1::{Event, Node, Pod, Secret, Service},
     discovery::v1::EndpointSlice,
 };
 use kube::{
-    api::{ListParams, WatchEvent, WatchParams},
+    api::{ListParams, LogParams, WatchEvent, WatchParams},
     Api, Client, Resource,
 };
 use serde::de::DeserializeOwned;
@@ -532,8 +532,8 @@ impl Platform {
             .map(|(last, first)| last.saturating_duration_since(first))
             .unwrap_or_default();
         let mut calls = format!(
-            "wake-burst: size={label} send_spread_ms={} frontline_wake_instance_calls:",
-            spread.as_millis()
+            "wake-burst: size={label} send_spread_us={} frontline_wake_instance_calls:",
+            spread.as_micros()
         );
         for ((outcome, before), after) in WAKE_CALL_OUTCOMES
             .iter()
@@ -545,10 +545,9 @@ impl Platform {
         eprintln!("{calls}");
 
         if !failures.is_empty() {
-            self.diagnose(targets, &board, &failures).await;
+            let failed = self.diagnose(targets, &board, &failures).await;
             return Err(format!(
-                "burst {label}: {} of {} wakes failed; first: {}",
-                failures.len(),
+                "burst {label}: {failed} of {} wakes failed; first: {}",
                 targets.len(),
                 failures[0]
             )
@@ -673,8 +672,8 @@ impl Platform {
     }
 
     /// Prints what each failed wake reached: its marks, instance state and
-    /// Pod status.
-    async fn diagnose(&mut self, targets: &[Target], board: &Board, failures: &[String]) {
+    /// Pod status. Returns how many wakes failed.
+    async fn diagnose(&mut self, targets: &[Target], board: &Board, failures: &[String]) -> usize {
         for failure in failures {
             eprintln!("wake-burst: failure: {failure}");
         }
@@ -686,8 +685,8 @@ impl Platform {
                     .iter()
                     .any(|failure| failure.starts_with(&format!("{} ", target.instance_id)))
             })
-            .take(DIAGNOSED_WAKES);
-        for target in failed {
+            .collect::<Vec<_>>();
+        for target in failed.iter().take(DIAGNOSED_WAKES) {
             let state = self
                 .operator
                 .get_instance(GetInstanceRequest {
@@ -713,34 +712,94 @@ impl Platform {
             match pods.list(&ListParams::default().labels(&selector)).await {
                 Ok(list) => {
                     for pod in list.items {
-                        let status = pod.status.unwrap_or_default();
-                        let conditions = status
-                            .conditions
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|condition| format!("{}={}", condition.type_, condition.status))
-                            .collect::<Vec<_>>();
-                        let waiting = status
-                            .container_statuses
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter_map(|container| {
-                                let waiting = container.state?.waiting?;
-                                Some(format!(
-                                    "{}: {}",
-                                    container.name,
-                                    waiting.reason.unwrap_or_default()
-                                ))
-                            })
-                            .collect::<Vec<_>>();
-                        eprintln!(
-                            "wake-burst: diagnostics pod={} phase={:?} conditions={conditions:?} waiting={waiting:?}",
-                            pod.metadata.name.unwrap_or_default(),
-                            status.phase
-                        );
+                        self.diagnose_pod(&pods, pod).await;
                     }
                 }
                 Err(error) => eprintln!("wake-burst: diagnostics pods unreadable: {error}"),
+            }
+        }
+        failed.len()
+    }
+
+    /// Prints a Pod's conditions, each container's state and last
+    /// termination, its Warning events and the last lines a restarted
+    /// container wrote before it exited.
+    async fn diagnose_pod(&self, pods: &Api<Pod>, pod: Pod) {
+        let name = pod.metadata.name.unwrap_or_default();
+        let status = pod.status.unwrap_or_default();
+        let conditions = status
+            .conditions
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|condition| condition.status != "True")
+            .map(|condition| condition.type_)
+            .collect::<Vec<_>>();
+        eprintln!(
+            "wake-burst: diagnostics pod={name} phase={:?} not_true={conditions:?}",
+            status.phase
+        );
+        for container in status.container_statuses.unwrap_or_default() {
+            let waiting = container
+                .state
+                .and_then(|state| state.waiting)
+                .map(|waiting| {
+                    format!(
+                        "{} {}",
+                        waiting.reason.unwrap_or_default(),
+                        waiting.message.unwrap_or_default()
+                    )
+                });
+            let terminated =
+                container
+                    .last_state
+                    .and_then(|state| state.terminated)
+                    .map(|terminated| {
+                        format!(
+                            "{} exit {} {}",
+                            terminated.reason.unwrap_or_default(),
+                            terminated.exit_code,
+                            terminated.message.unwrap_or_default()
+                        )
+                    });
+            eprintln!(
+                "wake-burst: diagnostics pod={name} container={} restarts={} waiting={waiting:?} last_terminated={terminated:?}",
+                container.name, container.restart_count
+            );
+            if container.restart_count > 0 {
+                let params = LogParams {
+                    container: Some(container.name.clone()),
+                    previous: true,
+                    tail_lines: Some(5),
+                    ..LogParams::default()
+                };
+                match pods.logs(&name, &params).await {
+                    Ok(log) => log.lines().for_each(|line| {
+                        eprintln!("wake-burst: diagnostics pod={name} previous_log: {line}")
+                    }),
+                    Err(error) => {
+                        eprintln!("wake-burst: diagnostics pod={name} log unreadable: {error}")
+                    }
+                }
+            }
+        }
+        let events = Api::<Event>::namespaced(self.kube.clone(), &self.config.namespace)
+            .list(
+                &ListParams::default().fields(&format!("involvedObject.name={name},type=Warning")),
+            )
+            .await;
+        match events {
+            Ok(events) => {
+                for event in events.items.iter().rev().take(3) {
+                    eprintln!(
+                        "wake-burst: diagnostics pod={name} event {} x{}: {}",
+                        event.reason.as_deref().unwrap_or_default(),
+                        event.count.unwrap_or(1),
+                        event.message.as_deref().unwrap_or_default()
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("wake-burst: diagnostics pod={name} events unreadable: {error}")
             }
         }
     }
@@ -785,7 +844,7 @@ fn send_burst(addr: SocketAddr, hosts: Vec<String>) -> TestResult<Vec<Sent>> {
                 barrier.wait();
                 let sent = Instant::now();
                 let first_byte = wake_latency::first_byte_on(stream, &host, SAMPLE_DEADLINE)
-                    .map_err(|error| error.to_string());
+                    .map_err(|error| format!("{error} after {:?}", sent.elapsed()));
                 (sent, first_byte)
             })
         })

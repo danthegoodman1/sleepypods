@@ -176,6 +176,10 @@ Targeted gates live in `scripts/`:
   through the deployed platform, run by the stateful gate.
 - `test-kind-e2e-metrics.sh`: each binary serves Prometheus `/metrics` on its
   dedicated listener and not on its main listener.
+- `test-kind-e2e-wake-burst.sh`: on the stateless platform, wakes bursts of
+  cold instances with one request each sent at the same moment, and measures
+  each wake. It fails on a request that is not served or an instance that does
+  not reach `Running`, and reports latency without a budget.
 
 The stateless and stateful gates end by measuring wake latency. Each sample
 sends one cold request to a fresh instance and prints a `wake-latency:` line
@@ -188,6 +192,21 @@ the lifecycle test. `SLEEPYPODS_E2E_WAKE_LATENCY_SAMPLES` sets the sample count
 (default 10). `SLEEPYPODS_E2E_WAKE_LATENCY_MEAN_BUDGET_MS` and
 `SLEEPYPODS_E2E_WAKE_LATENCY_WORST_BUDGET_MS` fail the gate when the added
 latency exceeds them.
+
+The wake-burst gate prints the Kubernetes version and the
+kube-controller-manager flags that bound EndpointSlice publication, wakes one
+unreported instance, then wakes bursts of 1, 10, 25 and 50 instances
+(`SLEEPYPODS_E2E_WAKE_BURST_SIZES`, comma-separated). It shrinks a burst the
+nodes' allocatable Pods, CPU or memory cannot hold and prints what limited it.
+One watch per namespace on each of Secrets, Deployments, Pods and
+EndpointSlices times every wake, and the driver polls an instance's state only
+from its ready endpoint to `Running`. Each wake prints a `wake-burst:` line
+with the added latency and its phases: request to first object created, first
+object to workload scaled up, Pod start (split at Pod creation), Pod ready to
+ready endpoint, ready endpoint to `Running`, and `Running` to first byte. Each burst
+then prints the median, 95th percentile and worst of every phase, the spread of
+its send times and frontline's WakeInstance call outcomes. Each burst deletes
+its instances and waits for their objects to go before the next starts.
 
 ## Invariants
 
