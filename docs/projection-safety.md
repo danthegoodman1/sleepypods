@@ -71,13 +71,17 @@ condition keeps its documented ready default; explicit false always blocks.
 The watch restarts every 30 seconds and whenever it ends, which rereads the
 Service. This is a transport observation, not an application health guarantee.
 
-The published backend address is the Service ClusterIP, which is fixed for the
+The published backend URI names the Service ClusterIP, which is fixed for the
 Service's life. A headless Service publishes its DNS name. The driver creates
 and deletes the Service, so its address reaches only this projection's Pod.
-The completed wake also records the ready Pod's own address, from the ready
-EndpointSlice endpoint and its target port, beside it (`pod_backend_uri`).
-Routes use the Service address. The Pod address is cleared with the Service
-address and kept across a revive, which keeps the same Pod.
+The completed wake also records the ready Pod's own address beside the URI
+(`backend_address`): the ready endpoint's IP on the slice port that backs the
+Service's first port, IPv6 bracketed. A dual-stack Service has one slice per
+address family; the lowest address type and slice name wins, so repeated reads
+agree. Routes carry both addresses, and frontline connects to the Pod address
+first ([proxy protocol contract](proxy-protocol-contract.md#pod-address-first)).
+The Pod address is cleared with the Service address and kept across a revive,
+which keeps the same Pod.
 
 ## Cleanup
 

@@ -1821,7 +1821,6 @@ mod tests {
         let manifest = manifest();
         let rendered_objects = rendered_object_refs(&manifest).expect("refs");
         MaterializationRecord {
-            pod_backend: None,
             id: MaterializationId::new("instance-a:cluster-a:apps")
                 .expect("valid materialization id"),
             instance_id: InstanceId::new("instance-a").expect("valid instance id"),

@@ -333,7 +333,6 @@ impl TestStore {
             })
             .map_or(instance.generation, |record| record.projection_generation);
         let materialization = fake_materialization_record(RecordMaterializationRequest {
-            pod_backend: request.pod_backend,
             instance_id: request.instance_id,
             instance_generation: instance.generation,
             projection_generation,
@@ -401,7 +400,6 @@ pub enum FakeStoreError {
 }
 fn fake_materialization_record(request: RecordMaterializationRequest) -> MaterializationRecord {
     MaterializationRecord {
-        pod_backend: None,
         id: MaterializationId::new(format!(
             "{}:{}:{}",
             request.instance_id,
@@ -1104,11 +1102,6 @@ impl RouteStore for TestStore {
                             instance_id: binding.instance_id.clone(),
                             instance_state,
                             instance_generation,
-                            pod_backend: backend.as_ref().and(
-                                ready.and_then(|materialization| {
-                                    materialization.pod_backend.clone()
-                                }),
-                            ),
                             backend_generation: backend
                                 .as_ref()
                                 .and(ready.map(|ready| ready.backend_generation)),

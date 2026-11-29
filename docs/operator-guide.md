@@ -34,8 +34,9 @@ below use request shapes.
 - `Materialization`: transient Kubernetes projection of an active instance
   generation. Its persisted `projection_generation` is an immutable Kubernetes
   ownership and sidecar incarnation stamp, separate from the instance CAS
-  revision. It records rendered refs, target cluster/namespace, backend URI,
-  readiness, and failure state.
+  revision. It records rendered refs, target cluster/namespace, the backend
+  (the Service URI and the ready endpoint's Pod address), readiness, and
+  failure state.
 - `WorkloadSleepPolicy`: idle timeout, idle-report retry backoff, drain grace
   timeout, and optional per-instance idle-timeout override bounds.
 - Volume templates: static PV/PVC templates rendered from class template fields

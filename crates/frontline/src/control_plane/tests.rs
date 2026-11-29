@@ -78,8 +78,13 @@ fn route_entry() -> RouteEntry {
         instance_id: instance_id("instance-a"),
         instance_state: InstanceState::Running,
         instance_generation: Generation::new(7),
-        backend: Some(backend("http://10.0.0.7:8080")),
-        pod_backend: Some(backend("http://10.244.0.7:15000")),
+        backend: Some(
+            BackendEndpoint::with_address(
+                "http://10.0.0.7:8080",
+                "10.244.0.7:15000".parse().expect("Pod address"),
+            )
+            .expect("backend"),
+        ),
         backend_generation: Some(BackendGeneration::new(3)),
     }
 }
@@ -91,8 +96,8 @@ fn pb_route_entry() -> pb::ProxyRouteEntry {
         instance_state: pb::InstanceState::Running as i32,
         instance_generation: 7,
         backend_uri: Some("http://10.0.0.7:8080".to_owned()),
-        pod_backend_uri: Some("http://10.244.0.7:15000".to_owned()),
         backend_generation: Some(3),
+        backend_address: Some("10.244.0.7:15000".to_owned()),
     }
 }
 
@@ -184,7 +189,7 @@ fn a_rule_set_reply_preserves_rules_order_and_cache_policy() {
                     instance_state: pb::InstanceState::Cold as i32,
                     instance_generation: 1,
                     backend_uri: None,
-                    pod_backend_uri: None,
+                    backend_address: None,
                     backend_generation: None,
                 },
             ),
@@ -210,7 +215,6 @@ fn a_rule_set_reply_preserves_rules_order_and_cache_policy() {
                         instance_state: InstanceState::Cold,
                         instance_generation: Generation::new(1),
                         backend: None,
-                        pod_backend: None,
                         backend_generation: None,
                     },
                 },
@@ -475,6 +479,7 @@ fn wake_ready_response_preserves_backend_semantics() {
     let output = proxy_wake_response_from_proto(pb::ProxyWakeInstanceResponse {
         outcome: Some(pb::proxy_wake_instance_response::Outcome::Ready(
             pb::ProxyWakeReadyResult {
+                backend_address: None,
                 instance_id: "instance-a".to_owned(),
                 instance_generation: 7,
                 backend_uri: "http://10.0.0.7:8080".to_owned(),
@@ -492,6 +497,69 @@ fn wake_ready_response_preserves_backend_semantics() {
             backend: backend("http://10.0.0.7:8080"),
             backend_generation: Some(BackendGeneration::new(3)),
         }
+    );
+}
+
+#[test]
+fn wake_ready_response_carries_an_observed_backend_address() {
+    let output = proxy_wake_response_from_proto(pb::ProxyWakeInstanceResponse {
+        outcome: Some(pb::proxy_wake_instance_response::Outcome::Ready(
+            pb::ProxyWakeReadyResult {
+                backend_address: Some("10.244.1.7:8080".to_owned()),
+                instance_id: "instance-a".to_owned(),
+                instance_generation: 7,
+                backend_uri: "http://10.0.0.7:8080".to_owned(),
+                backend_generation: 3,
+            },
+        )),
+    })
+    .expect("ready response");
+
+    let WakeInstanceResponse::AlreadyRunning { backend, .. } = output else {
+        panic!("expected an already-running response");
+    };
+    assert_eq!(backend.uri(), "http://10.0.0.7:8080");
+    assert_eq!(
+        backend.address(),
+        Some("10.244.1.7:8080".parse().expect("valid address"))
+    );
+}
+
+#[test]
+fn wake_ready_response_rejects_a_backend_address_that_cannot_be_dialed() {
+    let error = proxy_wake_response_from_proto(pb::ProxyWakeInstanceResponse {
+        outcome: Some(pb::proxy_wake_instance_response::Outcome::Ready(
+            pb::ProxyWakeReadyResult {
+                backend_address: Some("not-an-address".to_owned()),
+                instance_id: "instance-a".to_owned(),
+                instance_generation: 7,
+                backend_uri: "http://10.0.0.7:8080".to_owned(),
+                backend_generation: 3,
+            },
+        )),
+    })
+    .expect_err("an undialable address is rejected");
+
+    assert!(
+        matches!(
+            error,
+            ProxyProtocolAdapterError::InvalidField { field, .. } if field == "backend.address"
+        ),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn route_entries_carry_an_observed_backend_address() {
+    let entry = super::route_entry_from_proto(pb::ProxyRouteEntry {
+        backend_address: Some("[fd00::7]:8080".to_owned()),
+        ..pb_route_entry()
+    })
+    .expect("route entry");
+
+    assert_eq!(
+        entry.backend.expect("backend is present").address(),
+        Some("[fd00::7]:8080".parse().expect("valid address"))
     );
 }
 
@@ -567,6 +635,7 @@ fn missing_wake_outcome_and_bad_ready_backend_return_typed_errors() {
         proxy_wake_response_from_proto(pb::ProxyWakeInstanceResponse {
             outcome: Some(pb::proxy_wake_instance_response::Outcome::Ready(
                 pb::ProxyWakeReadyResult {
+                    backend_address: None,
                     instance_id: "instance-a".to_owned(),
                     instance_generation: 7,
                     backend_uri: " ".to_owned(),

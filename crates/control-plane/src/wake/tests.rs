@@ -225,7 +225,6 @@ async fn wake_during_drain_grace_answers_with_the_revived_projection() {
     let mut store = AcceptanceStore::new(InstanceState::Draining);
     let backend = BackendEndpoint::new("http://10.96.0.10:80").unwrap();
     store.revived = Some(MaterializationRecord {
-        pod_backend: None,
         id: crate::ids::MaterializationId::new("acceptance:cluster-a:apps").unwrap(),
         instance_id: store.instance.id.clone(),
         instance_generation: Generation::new(9),

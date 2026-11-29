@@ -36,6 +36,7 @@ async fn wake_instance_ready_response_maps_through_generated_client() {
     service.set_wake_response(Ok(pb::ProxyWakeInstanceResponse {
         outcome: Some(pb::proxy_wake_instance_response::Outcome::Ready(
             pb::ProxyWakeReadyResult {
+                backend_address: None,
                 instance_id: "instance-a".to_owned(),
                 instance_generation: 7,
                 backend_uri: "http://10.0.0.7:8080".to_owned(),
@@ -175,7 +176,7 @@ fn rules(id: u64, instance: &str) -> pb::ProxySubscribeResponse {
                         instance_state: pb::InstanceState::Running as i32,
                         instance_generation: 7,
                         backend_uri: Some("http://10.0.0.7:8080".to_owned()),
-                        pod_backend_uri: None,
+                        backend_address: None,
                         backend_generation: Some(3),
                     }),
                 }],

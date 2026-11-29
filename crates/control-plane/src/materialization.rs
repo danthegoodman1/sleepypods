@@ -1,5 +1,5 @@
 pub use sleepypods_api::materialization::{
-    BackendEndpoint, InvalidMaterializationTarget, MaterializationTarget,
+    BackendAddress, BackendEndpoint, InvalidMaterializationTarget, MaterializationTarget,
 };
 
 use std::time::{Duration, SystemTime};
@@ -17,11 +17,9 @@ pub struct MaterializationRecord {
     pub projection_generation: Generation,
     pub target: MaterializationTarget,
     pub state: MaterializationState,
-    /// The Service address routes use.
+    /// The ready backend: the Service address, with the ready Pod's own
+    /// address when the driver observed one.
     pub backend: Option<BackendEndpoint>,
-    /// The ready Pod's own address, when the driver observed one. It is
-    /// recorded and cleared with `backend`.
-    pub pod_backend: Option<BackendEndpoint>,
     pub backend_generation: BackendGeneration,
     pub rendered_objects: Vec<RenderedObjectRef>,
     pub exclusivity_keys: Vec<RenderedExclusivityKey>,
@@ -37,7 +35,6 @@ pub struct RecordMaterializationRequest {
     pub target: MaterializationTarget,
     pub state: MaterializationState,
     pub backend: Option<BackendEndpoint>,
-    pub pod_backend: Option<BackendEndpoint>,
     pub backend_generation: BackendGeneration,
     pub rendered_objects: Vec<RenderedObjectRef>,
     pub exclusivity_keys: Vec<RenderedExclusivityKey>,
@@ -57,7 +54,6 @@ pub struct CompleteWakeRequest {
     pub expected_waking_generation: Generation,
     pub target: MaterializationTarget,
     pub backend: BackendEndpoint,
-    pub pod_backend: Option<BackendEndpoint>,
     pub backend_generation: BackendGeneration,
     pub rendered_objects: Vec<RenderedObjectRef>,
     pub exclusivity_keys: Vec<RenderedExclusivityKey>,
@@ -263,7 +259,6 @@ impl RecordMaterializationRequest {
             target,
             state,
             backend: None,
-            pod_backend: None,
             backend_generation,
             rendered_objects: Vec::new(),
             exclusivity_keys: Vec::new(),
@@ -284,7 +279,6 @@ impl CompleteWakeRequest {
             expected_waking_generation,
             target,
             backend,
-            pod_backend: None,
             backend_generation,
             rendered_objects: Vec::new(),
             exclusivity_keys: Vec::new(),

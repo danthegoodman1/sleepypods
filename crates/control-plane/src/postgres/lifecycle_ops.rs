@@ -109,7 +109,7 @@ async fn wake_settled(
             projection_generation = EXCLUDED.projection_generation,
             state = EXCLUDED.state,
             backend_uri = NULL,
-            pod_backend_uri = NULL,
+            backend_address = NULL,
             backend_generation = EXCLUDED.backend_generation,
             rendered_objects = EXCLUDED.rendered_objects,
             exclusivity_keys = EXCLUDED.exclusivity_keys,

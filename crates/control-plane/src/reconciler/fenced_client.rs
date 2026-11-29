@@ -106,20 +106,6 @@ impl<C: KubernetesMaterializerClient> KubernetesMaterializerClient for FencedKub
         })
     }
 
-    fn ready_pod_backend<'a>(
-        &'a self,
-        objects: &'a [RenderedObjectRef],
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<Option<BackendEndpoint>>> {
-        Box::pin(async move {
-            self.read(
-                Duration::from_secs(15),
-                self.inner.ready_pod_backend(objects),
-            )
-            .await
-            .map_err(|_| KubernetesClientError::transient("endpoint read deadline expired"))?
-        })
-    }
-
     fn inspect_object<'a>(
         &'a self,
         object: &'a RenderedObjectRef,

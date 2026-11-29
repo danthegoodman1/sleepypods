@@ -23,7 +23,7 @@ pub use certificate::*;
 pub use http01::*;
 pub use ids::*;
 pub use instance::InstanceState;
-pub use materialization::{BackendEndpoint, MaterializationTarget};
+pub use materialization::{BackendAddress, BackendEndpoint, MaterializationTarget};
 pub use route::*;
 
 impl std::fmt::Debug for pb::CertificateBundle {

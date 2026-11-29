@@ -627,14 +627,6 @@ where
             backend,
             materialization.backend_generation,
         );
-        // Recorded beside the Service address; a failed read leaves it unset.
-        complete.pod_backend = self
-            .materializer
-            .client()
-            .ready_pod_backend(&materialization.rendered_objects)
-            .await
-            .ok()
-            .flatten();
         complete.rendered_objects = materialization.rendered_objects.clone();
         complete.exclusivity_keys = materialization.exclusivity_keys.clone();
         let request = CompleteWakeReconciliationRequest::new(

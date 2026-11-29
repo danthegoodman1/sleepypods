@@ -1049,7 +1049,6 @@ fn domain_instance(id: &str, state: DomainInstanceState, generation: u64) -> Ins
 
 fn ready_materialization(instance_id: &str, generation: u64) -> MaterializationRecord {
     MaterializationRecord {
-        pod_backend: None,
         id: MaterializationId::new(format!("{}:cluster-a:apps", instance_id))
             .expect("materialization id is valid"),
         instance_id: InstanceId::new(instance_id).expect("instance id is valid"),

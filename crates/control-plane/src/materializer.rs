@@ -74,21 +74,13 @@ pub trait KubernetesMaterializerClient: Send + Sync {
         precondition: &'a crate::projection::LiveObjectIdentity,
     ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>>;
 
+    /// Waits until the rendered Service has a ready endpoint and returns its
+    /// backend: the Service address, with the ready endpoint's Pod address
+    /// when the client observed one.
     fn wait_for_readiness<'a>(
         &'a self,
         objects: &'a [RenderedObjectRef],
     ) -> KubernetesClientFuture<'a, KubernetesClientResult<BackendEndpoint>>;
-
-    /// The address of the ready Pod behind the rendered Service, when the
-    /// client can observe one. The published backend stays the Service; this
-    /// address is recorded beside it.
-    fn ready_pod_backend<'a>(
-        &'a self,
-        objects: &'a [RenderedObjectRef],
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<Option<BackendEndpoint>>> {
-        let _ = objects;
-        Box::pin(async { Ok(None) })
-    }
 
     fn inspect_object<'a>(
         &'a self,
@@ -412,13 +404,6 @@ where
                 )
                 .await
         })
-    }
-
-    fn ready_pod_backend<'a>(
-        &'a self,
-        objects: &'a [RenderedObjectRef],
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<Option<BackendEndpoint>>> {
-        self.inner.ready_pod_backend(objects)
     }
 
     fn inspect_object<'a>(

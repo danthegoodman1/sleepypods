@@ -1,8 +1,4 @@
-use std::{
-    error::Error,
-    fmt,
-    net::{IpAddr, SocketAddr},
-};
+use std::{error::Error, fmt, net::IpAddr};
 
 use bytes::Bytes;
 use http::{uri::InvalidUri, Request, Response, Uri};
@@ -173,17 +169,12 @@ pub fn http_upstream_origin(ready: &ReadyBackend) -> Result<Uri, BackendForwardE
         .unwrap_or(uri))
 }
 
-/// The Pod route of a ready backend: an `http` Pod address with an IP host.
+/// The Pod route of a ready `http` backend whose Pod address was recorded.
 fn pod_route(ready: &ReadyBackend) -> Option<PodRoute> {
-    let pod: Uri = ready.pod_backend.as_ref()?.uri().parse().ok()?;
-    if pod.scheme_str() != Some("http") {
-        return None;
-    }
-    let address = pod.authority()?.as_str().parse::<SocketAddr>().ok()?;
     PodRoute::new(
         ready.instance_id.as_str(),
         ready.backend_generation?.get(),
-        address,
+        ready.backend.address()?.socket_addr(),
     )
     .ok()
 }

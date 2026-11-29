@@ -40,7 +40,7 @@ const POD_STOP: Duration = Duration::from_secs(20);
 /// The plan's bound on what the control plane may add to a wake under load.
 const WAKE_BOUND: Duration = Duration::from_secs(5);
 const SERVICE_BACKEND: &str = "http://10.96.0.10:80";
-const POD_BACKEND: &str = "http://10.244.0.9:8080";
+const POD_ADDRESS: &str = "10.244.0.9:8080";
 
 // ---------------------------------------------------------------- fixtures
 
@@ -133,7 +133,6 @@ fn row(id: &str, state: MaterializationState, stamp: u64) -> MaterializationReco
         _ => stamp,
     };
     let mut row = MaterializationRecord {
-        pod_backend: None,
         id: MaterializationId::new(format!("{id}:cluster-a:apps")).expect("valid id"),
         instance_id: InstanceId::new(id).expect("valid instance id"),
         instance_generation: Generation::new(stamp),
@@ -506,7 +505,6 @@ impl ReconcilerStore for FakeStore {
             row.record.state = MaterializationState::Ready;
             row.record.instance_generation = instance.generation;
             row.record.backend = Some(request.complete.backend);
-            row.record.pod_backend = request.complete.pod_backend;
             let materialization = row.record.clone();
             state.running_at.insert(instance_id, Instant::now());
             Ok(CompleteWakeResult {
@@ -860,24 +858,16 @@ impl KubernetesMaterializerClient for FakeCluster {
                 };
                 match ready_at {
                     Some(ready_at) if ready_at <= Instant::now() => {
-                        return Ok(BackendEndpoint::new(SERVICE_BACKEND).expect("backend"));
+                        return Ok(BackendEndpoint::with_address(
+                            SERVICE_BACKEND,
+                            POD_ADDRESS.parse().expect("Pod address"),
+                        )
+                        .expect("backend"));
                     }
                     Some(ready_at) => tokio::time::sleep_until(ready_at).await,
                     None => tokio::time::sleep(Duration::from_millis(100)).await,
                 }
             }
-        })
-    }
-
-    fn ready_pod_backend<'a>(
-        &'a self,
-        objects: &'a [RenderedObjectRef],
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<Option<BackendEndpoint>>> {
-        Box::pin(async move {
-            let running = objects
-                .iter()
-                .any(|object| is_workload_ref(object) && self.running(object));
-            Ok(running.then(|| BackendEndpoint::new(POD_BACKEND).expect("backend")))
         })
     }
 
@@ -1021,14 +1011,14 @@ async fn wake_creates_the_workload_idle_then_scales_it_up_and_completes() {
     assert!(cluster.running(&workload_ref(&wake)));
     let ready = store.state().rows[wake.id.as_str()].record.clone();
     assert_eq!(ready.state, MaterializationState::Ready);
-    // Routes use the Service; the ready Pod's own address is recorded beside it.
+    // The backend is the Service, with the ready Pod's own address.
     assert_eq!(
         ready.backend.as_ref().map(BackendEndpoint::uri),
         Some(SERVICE_BACKEND)
     );
     assert_eq!(
-        ready.pod_backend.as_ref().map(BackendEndpoint::uri),
-        Some(POD_BACKEND)
+        ready.backend.as_ref().and_then(BackendEndpoint::address),
+        Some(POD_ADDRESS.parse().expect("Pod address"))
     );
     assert_eq!(harness.failures(), 0);
     harness.stop().await.expect("clean shutdown");
