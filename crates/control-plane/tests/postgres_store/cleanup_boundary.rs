@@ -165,7 +165,6 @@ async fn exercise(pg: PostgresStore, raw: &tokio_postgres::Client) -> TestResult
         api.wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
             instance_id: id.to_owned(),
             expected_generation: cold.generation.get(),
-            backend_generation: None,
         }))
         .await?;
     }

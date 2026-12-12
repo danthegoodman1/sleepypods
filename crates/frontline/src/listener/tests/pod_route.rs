@@ -154,7 +154,7 @@ fn pod_route_entry(instance: &str, service: SocketAddr, pod: SocketAddr) -> Rout
             )
             .expect("backend"),
         ),
-        backend_generation: Some(BackendGeneration::new(3)),
+        projection_generation: Some(Generation::new(7)),
     }
 }
 
@@ -240,6 +240,17 @@ const CLIENTS: [Client; 3] = [Client::Http1, Client::Http2, Client::WebSocket];
 /// Sends one request for `host` in `client`'s protocol and returns the app
 /// that served it.
 async fn request(edge: SocketAddr, client: Client, host: &str, path: &str) -> String {
+    try_request(edge, client, host, path)
+        .await
+        .expect("app served request")
+}
+
+async fn try_request(
+    edge: SocketAddr,
+    client: Client,
+    host: &str,
+    path: &str,
+) -> Result<String, StatusCode> {
     let stream = TcpStream::connect(edge).await.unwrap();
     match client {
         Client::Http1 => {
@@ -270,9 +281,14 @@ async fn request(edge: SocketAddr, client: Client, host: &str, path: &str) -> St
         Client::WebSocket => {
             let mut request = format!("ws://{edge}/socket").into_client_request().unwrap();
             request.headers_mut().insert("host", host.parse().unwrap());
-            let (mut socket, response) = tokio_tungstenite::client_async(request, stream)
-                .await
-                .unwrap();
+            let (mut socket, response) =
+                match tokio_tungstenite::client_async(request, stream).await {
+                    Ok(open) => open,
+                    Err(tokio_tungstenite::tungstenite::Error::Http(reply)) => {
+                        return Err(reply.status())
+                    }
+                    Err(other) => panic!("unexpected upgrade error {other}"),
+                };
             assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
             socket.send(Message::Text("echo".into())).await.unwrap();
             assert_eq!(
@@ -280,17 +296,19 @@ async fn request(edge: SocketAddr, client: Client, host: &str, path: &str) -> St
                 Message::Text("echo".into())
             );
             socket.close(None).await.unwrap();
-            response.headers()["x-app"].to_str().unwrap().to_owned()
+            Ok(response.headers()["x-app"].to_str().unwrap().to_owned())
         }
     }
 }
 
-fn served_by(response: Response<Incoming>, host: &str) -> String {
-    assert_eq!(response.status(), StatusCode::OK);
+fn served_by(response: Response<Incoming>, host: &str) -> Result<String, StatusCode> {
+    if response.status() != StatusCode::OK {
+        return Err(response.status());
+    }
     // The app sees the client's host; the Pod route the hop carries never
     // reaches it.
     assert_eq!(response.headers()["x-seen-host"], host);
-    response.headers()["x-app"].to_str().unwrap().to_owned()
+    Ok(response.headers()["x-app"].to_str().unwrap().to_owned())
 }
 
 #[cfg(target_os = "linux")]
@@ -467,6 +485,12 @@ async fn tls_passthrough_keeps_the_service_address() {
         let hello = hello.clone();
         async move {
             let (mut stream, _) = upstream.accept().await.unwrap();
+            assert_eq!(
+                proxy_core::read_instance_claim(&mut stream, "instance-a", 7)
+                    .await
+                    .unwrap(),
+                None
+            );
             let mut received = vec![0; hello.len()];
             stream.read_exact(&mut received).await.unwrap();
             assert_eq!(received, hello);
@@ -514,4 +538,49 @@ async fn tls_passthrough_keeps_the_service_address() {
     );
     shutdown.shutdown();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn stale_service_and_pod_addresses_never_deliver_client_bytes_to_another_projection() {
+    for (id, generation) in [("instance-b", 7), ("instance-a", 8)] {
+        let shutdown = Shutdown::new();
+        let (app, addr) = App::start("app-b").await;
+        let (actual, task) = sidecar_for("instance-a", addr, &shutdown).await;
+        let mut wrong = pod_route_entry(id, actual, actual);
+        wrong.projection_generation = Some(Generation::new(generation));
+        let mut fallback = wrong.clone();
+        fallback.backend = Some(
+            BackendEndpoint::with_address(
+                format!("http://{actual}"),
+                BackendAddress::new(refusing().await).unwrap(),
+            )
+            .unwrap(),
+        );
+        let mut service = wrong.clone();
+        service.backend = Some(BackendEndpoint::new(format!("http://{actual}")).unwrap());
+        let edge = Edge::start(
+            &[
+                ("both.example.test", wrong),
+                ("fallback.example.test", fallback),
+                ("service.example.test", service),
+            ],
+            &shutdown,
+        )
+        .await;
+        for host in [
+            "both.example.test",
+            "fallback.example.test",
+            "service.example.test",
+        ] {
+            for client in CLIENTS {
+                let status = try_request(edge.addr, client, host, "/first")
+                    .await
+                    .unwrap_err();
+                assert!(status.is_server_error(), "{client:?} {host} {status}");
+            }
+        }
+        assert!(app.seen().is_empty());
+        edge.stop().await;
+        task.await.unwrap().unwrap();
+    }
 }

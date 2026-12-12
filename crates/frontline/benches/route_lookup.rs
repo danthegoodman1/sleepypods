@@ -12,9 +12,8 @@ use frontline::{
     WakeInstanceResponse,
 };
 use sleepypods_api::{
-    BackendEndpoint, BackendGeneration, CachePolicy, Generation, HostRules, InstanceId,
-    InstanceState, PathPrefix, RouteBindingId, RouteEntry, RouteHost, RouteIdentity, RouteKind,
-    RouteRule, MAX_HOST_RULES,
+    BackendEndpoint, CachePolicy, Generation, HostRules, InstanceId, InstanceState, PathPrefix,
+    RouteBindingId, RouteEntry, RouteHost, RouteIdentity, RouteKind, RouteRule, MAX_HOST_RULES,
 };
 use tokio::sync::mpsc;
 
@@ -165,7 +164,7 @@ fn route_entry(generation: u64) -> RouteEntry {
             )
             .expect("benchmark backend"),
         ),
-        backend_generation: Some(BackendGeneration::new(generation)),
+        projection_generation: Some(Generation::new(generation)),
     }
 }
 

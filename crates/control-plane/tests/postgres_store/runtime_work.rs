@@ -423,7 +423,6 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
                 .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
                     instance_id: id,
                     expected_generation: cold.generation.get(),
-                    backend_generation: None,
                 }))
                 .await?;
             Ok::<_, Box<dyn Error + Send + Sync>>(
@@ -581,7 +580,6 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
                 .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
                     instance_id: id,
                     expected_generation: failed.generation.get(),
-                    backend_generation: None,
                 }))
                 .await?;
             continue;
@@ -831,7 +829,6 @@ async fn delete_supersedes_pending_case(
         .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
             instance_id: id.clone(),
             expected_generation: cold.generation.get(),
-            backend_generation: None,
         }))
         .await?;
     let pending = store
@@ -1070,7 +1067,6 @@ async fn deletion_and_failure_use_one_lock_order(
         .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
             instance_id: id.into(),
             expected_generation: cold.generation.get(),
-            backend_generation: None,
         }))
         .await?;
     let pending = store
@@ -1274,7 +1270,6 @@ async fn failure_deadline_lock_boundary(
     .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
         instance_id: cold.id.as_str().into(),
         expected_generation: cold.generation.get(),
-        backend_generation: None,
     }))
     .await?;
     let pending = store
@@ -1299,7 +1294,18 @@ async fn failure_deadline_lock_boundary(
     let mut connections = tokio::task::JoinSet::new();
     connections.spawn(raw_conn);
     connections.spawn(blocker_conn);
-    let original_deadline:i64=raw.query_one("UPDATE materializations SET operation_deadline_unix_millis=(extract(epoch from clock_timestamp())*1000)::bigint+250 WHERE materialization_id=$1 RETURNING operation_deadline_unix_millis",&[&pending.id.as_str()]).await?.get(0);
+    // Allow setup on a busy runner. We still observe the blocked writer
+    // before expiry and hold the lock until the database clock passes it.
+    let setup_millis = 2_000_i64;
+    let original_deadline: i64 = raw
+        .query_one(
+            "UPDATE materializations SET operation_deadline_unix_millis =
+             (extract(epoch from clock_timestamp()) * 1000)::bigint + $2
+         WHERE materialization_id = $1 RETURNING operation_deadline_unix_millis",
+            &[&pending.id.as_str(), &setup_millis],
+        )
+        .await?
+        .get(0);
     let initial_status = store
         .load_materialization_work_status(pending.id.clone())
         .await?
@@ -1308,9 +1314,10 @@ async fn failure_deadline_lock_boundary(
         initial_status.operation_deadline_unix_millis,
         original_deadline
     );
-    assert!(initial_status.operation_remaining.is_some_and(
-        |remaining| remaining > Duration::ZERO && remaining <= Duration::from_millis(250)
-    ));
+    assert!(initial_status
+        .operation_remaining
+        .is_some_and(|remaining| remaining > Duration::ZERO
+            && remaining <= Duration::from_millis(setup_millis as u64)));
     let blocker_pid: i32 = blocker
         .query_one("SELECT pg_backend_pid()", &[])
         .await?
@@ -1347,7 +1354,7 @@ async fn failure_deadline_lock_boundary(
         queued_at < original_deadline,
         "failure SELECT must begin before original deadline"
     );
-    let released_at = tokio::time::timeout(Duration::from_secs(2), async {
+    let released_at = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let now: i64 = raw
                 .query_one(

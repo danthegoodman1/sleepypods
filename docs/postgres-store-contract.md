@@ -241,9 +241,16 @@ cannot claim another cluster's projection.
 `projection_generation` stays fixed from Pending through Ready and Deleting;
 instance `generation` remains the CAS revision.
 `instance_generation_watermarks` retain per-ID revisions permanently; deleting
-the resource leaves them. The optional wake
-`backend_generation` is a floor: the transaction allocates at least that value
-and strictly above the prior stored value.
+the resource leaves them. A new projection takes the wake revision.
+Reviving a drain changes only the instance revision. The old wake floor
+is reserved in protobuf and ignored. There is no separate backend counter.
+
+Deploy the matching control plane, Frontline and sidecar images together.
+Regenerate API clients. Drain old connections and projections and discard
+old route caches before serving traffic. The managed TCP mode and v2
+handshake require matching peers. The new baseline rejects older schemas.
+Use a fresh schema for this pre-release version after reconciling any
+existing resources and reservations.
 
 ## Lease fencing
 

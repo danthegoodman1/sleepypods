@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use sleepypods_api::{
-    pb, BackendEndpoint, BackendGeneration, CachePolicy, Generation, InstanceId, InstanceState,
-    PathPrefix, RouteBindingId, RouteEntry, RouteHost, RouteIdentity, RouteKind, RouteRule,
+    pb, BackendEndpoint, CachePolicy, Generation, InstanceId, InstanceState, PathPrefix,
+    RouteBindingId, RouteEntry, RouteHost, RouteIdentity, RouteKind, RouteRule,
 };
 
 use super::{
@@ -85,7 +85,7 @@ fn route_entry() -> RouteEntry {
             )
             .expect("backend"),
         ),
-        backend_generation: Some(BackendGeneration::new(3)),
+        projection_generation: Some(Generation::new(3)),
     }
 }
 
@@ -96,9 +96,19 @@ fn pb_route_entry() -> pb::ProxyRouteEntry {
         instance_state: pb::InstanceState::Running as i32,
         instance_generation: 7,
         backend_uri: Some("http://10.0.0.7:8080".to_owned()),
-        backend_generation: Some(3),
+        projection_generation: Some(3),
         backend_address: Some("10.244.0.7:15000".to_owned()),
     }
+}
+
+#[test]
+fn route_requires_a_projection_for_every_backend() {
+    let mut entry = pb_route_entry();
+    entry.projection_generation = None;
+    assert!(super::route_entry_from_proto(entry).is_err());
+    let mut entry = pb_route_entry();
+    entry.backend_uri = None;
+    assert!(super::route_entry_from_proto(entry).is_err());
 }
 
 fn cache_policy(ttl_millis: u64) -> CachePolicy {
@@ -190,7 +200,7 @@ fn a_rule_set_reply_preserves_rules_order_and_cache_policy() {
                     instance_generation: 1,
                     backend_uri: None,
                     backend_address: None,
-                    backend_generation: None,
+                    projection_generation: None,
                 },
             ),
         ],
@@ -215,7 +225,7 @@ fn a_rule_set_reply_preserves_rules_order_and_cache_policy() {
                         instance_state: InstanceState::Cold,
                         instance_generation: Generation::new(1),
                         backend: None,
-                        backend_generation: None,
+                        projection_generation: None,
                     },
                 },
             ],
@@ -471,7 +481,6 @@ fn wake_request_converts_to_proto() {
 
     assert_eq!(proto.instance_id, "instance-a");
     assert_eq!(proto.expected_generation, 4);
-    assert_eq!(proto.backend_generation, None);
 }
 
 #[test]
@@ -483,7 +492,7 @@ fn wake_ready_response_preserves_backend_semantics() {
                 instance_id: "instance-a".to_owned(),
                 instance_generation: 7,
                 backend_uri: "http://10.0.0.7:8080".to_owned(),
-                backend_generation: 3,
+                projection_generation: Some(3),
             },
         )),
     })
@@ -495,7 +504,7 @@ fn wake_ready_response_preserves_backend_semantics() {
             instance_id: instance_id("instance-a"),
             generation: Generation::new(7),
             backend: backend("http://10.0.0.7:8080"),
-            backend_generation: Some(BackendGeneration::new(3)),
+            projection_generation: Generation::new(3),
         }
     );
 }
@@ -509,7 +518,7 @@ fn wake_ready_response_carries_an_observed_backend_address() {
                 instance_id: "instance-a".to_owned(),
                 instance_generation: 7,
                 backend_uri: "http://10.0.0.7:8080".to_owned(),
-                backend_generation: 3,
+                projection_generation: Some(3),
             },
         )),
     })
@@ -534,7 +543,7 @@ fn wake_ready_response_rejects_a_backend_address_that_cannot_be_dialed() {
                 instance_id: "instance-a".to_owned(),
                 instance_generation: 7,
                 backend_uri: "http://10.0.0.7:8080".to_owned(),
-                backend_generation: 3,
+                projection_generation: Some(3),
             },
         )),
     })
@@ -639,7 +648,7 @@ fn missing_wake_outcome_and_bad_ready_backend_return_typed_errors() {
                     instance_id: "instance-a".to_owned(),
                     instance_generation: 7,
                     backend_uri: " ".to_owned(),
-                    backend_generation: 3,
+                    projection_generation: Some(3),
                 },
             )),
         })

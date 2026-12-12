@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::{
-    ids::{BackendGeneration, Generation, InstanceId, MaterializationId, WorkloadClassId},
+    ids::{Generation, InstanceId, MaterializationId, WorkloadClassId},
     instance::InstanceValues,
     manifest::{
         render_manifests, ContainerPortTemplate, ContainerTemplate, KubernetesObject,
@@ -140,7 +140,6 @@ fn row(id: &str, state: MaterializationState, stamp: u64) -> MaterializationReco
         target: target(),
         state,
         backend: None,
-        backend_generation: BackendGeneration::new(stamp),
         rendered_objects: Vec::new(),
         exclusivity_keys: vec![],
         reconciliation_lease: None,

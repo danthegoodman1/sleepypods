@@ -7,7 +7,7 @@ use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use proxy_core::DrainTracker;
 use rcgen::generate_simple_self_signed;
-use sleepypods_api::{BackendEndpoint, BackendGeneration, Generation, InstanceId, RouteIdentity};
+use sleepypods_api::{BackendEndpoint, Generation, InstanceId, RouteIdentity};
 use tokio::{
     io::{self, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -110,7 +110,13 @@ async fn https_termination_composes_with_frontline_http_forwarding() {
     let ready = ready_backend(format!("http://{upstream_addr}"));
 
     let upstream_task = tokio::spawn(async move {
-        let (stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+        let (mut stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+        assert_eq!(
+            proxy_core::read_instance_claim(&mut stream, "instance-a", 11)
+                .await
+                .unwrap(),
+            None
+        );
         http1::Builder::new()
             .serve_connection(
                 TokioIo::new(stream),
@@ -207,6 +213,12 @@ async fn passthrough_extracts_sni_and_preserves_preread_prefix_and_tail() {
         let upstream_response = upstream_response.clone();
         async move {
             let (mut stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+            assert_eq!(
+                proxy_core::read_instance_claim(&mut stream, "instance-a", 11)
+                    .await
+                    .unwrap(),
+                None
+            );
             let mut received = vec![0; expected.len()];
             stream
                 .read_exact(&mut received)
@@ -291,6 +303,12 @@ async fn passthrough_waits_for_late_listener_after_refusal_and_sends_prefix_once
     let listener = TcpListener::bind(address).await.unwrap();
     let upstream = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            proxy_core::read_instance_claim(&mut socket, "instance-a", 11)
+                .await
+                .unwrap(),
+            None
+        );
         let mut actual = Vec::new();
         socket.read_to_end(&mut actual).await.unwrap();
         assert_eq!(actual, expected);
@@ -416,7 +434,7 @@ fn ready_backend(uri: impl Into<String>) -> ReadyBackend {
         instance_id: InstanceId::new("instance-a").expect("instance id"),
         instance_generation: Generation::new(7),
         backend: BackendEndpoint::new(uri).expect("backend endpoint"),
-        backend_generation: Some(BackendGeneration::new(11)),
+        projection_generation: Generation::new(11),
     }
 }
 
@@ -562,6 +580,12 @@ async fn passthrough_does_not_replay_after_clienthello_dispatch() {
         passthrough(&adapter, &ready, proxy_side).await
     });
     let (mut upstream, _) = listener.accept().await.unwrap();
+    assert_eq!(
+        proxy_core::read_instance_claim(&mut upstream, "instance-a", 11)
+            .await
+            .unwrap(),
+        None
+    );
     let mut actual = vec![0; expected.len()];
     upstream.read_exact(&mut actual).await.unwrap();
     assert_eq!(actual, expected);

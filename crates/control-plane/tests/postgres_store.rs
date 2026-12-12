@@ -12,23 +12,22 @@ use control_plane::materialization::{
     LoadActiveMaterializationRequest, LoadMaterializationRequest, LoadReadyMaterializationRequest,
 };
 use control_plane::{
-    render_manifests, BackendEndpoint, BackendGeneration, BeginSleepRequest,
-    ClaimNextMaterializationRequest, CompleteWakeReconciliationRequest, CompleteWakeRequest,
-    ContainerPortTemplate, ContainerTemplate, ControlPlaneStore, CreateInstanceRequest,
-    CreateRouteBindingRequest, CreateWorkloadClassVersionRequest,
-    DeleteMaterializationReconciliationRequest, DeleteRouteBindingRequest, EnvVarTemplate,
-    FinalizeSleepReconciliationRequest, FinalizeSleepRequest, ForceReleaseExclusivityKeyRequest,
-    Generation, GetInstanceRequest, GetRouteBindingRequest, Http01ChallengeKey,
-    IdleTimeoutOverridePolicy, InstanceId, InstanceRoute, InstanceState, ManifestTemplate,
-    MaterializationState, MaterializationTarget, PathPrefix, PostgresStore, PostgresStoreConfig,
-    PutHttp01ChallengeRequest, RecordMaterializationRequest,
-    ReleaseMaterializationReconciliationLeaseRequest, RenderManifestRequest,
-    RenderedExclusivityKey, RenderedObjectRef, RenewMaterializationReconciliationLeaseRequest,
-    ResolveHostRulesRequest, RouteBindingId, RouteEntry, RouteHost, RouteIdentity,
-    ServicePortTemplate, ServiceTemplate, SidecarTemplate, StoreError, TemplateText,
-    TemplateTextPart, WorkloadClassId, WorkloadClassVersion, WorkloadClassVersionRef,
-    WorkloadExclusivityKeyTemplate, WorkloadKind, WorkloadSleepPolicy, WorkloadTemplate,
-    WorkloadValueFieldRule, WorkloadValueSchema,
+    render_manifests, BackendEndpoint, BeginSleepRequest, ClaimNextMaterializationRequest,
+    CompleteWakeReconciliationRequest, CompleteWakeRequest, ContainerPortTemplate,
+    ContainerTemplate, ControlPlaneStore, CreateInstanceRequest, CreateRouteBindingRequest,
+    CreateWorkloadClassVersionRequest, DeleteMaterializationReconciliationRequest,
+    DeleteRouteBindingRequest, EnvVarTemplate, FinalizeSleepReconciliationRequest,
+    FinalizeSleepRequest, ForceReleaseExclusivityKeyRequest, Generation, GetInstanceRequest,
+    GetRouteBindingRequest, Http01ChallengeKey, IdleTimeoutOverridePolicy, InstanceId,
+    InstanceRoute, InstanceState, ManifestTemplate, MaterializationState, MaterializationTarget,
+    PathPrefix, PostgresStore, PostgresStoreConfig, PutHttp01ChallengeRequest,
+    RecordMaterializationRequest, ReleaseMaterializationReconciliationLeaseRequest,
+    RenderManifestRequest, RenderedExclusivityKey, RenderedObjectRef,
+    RenewMaterializationReconciliationLeaseRequest, ResolveHostRulesRequest, RouteBindingId,
+    RouteEntry, RouteHost, RouteIdentity, ServicePortTemplate, ServiceTemplate, SidecarTemplate,
+    StoreError, TemplateText, TemplateTextPart, WorkloadClassId, WorkloadClassVersion,
+    WorkloadClassVersionRef, WorkloadExclusivityKeyTemplate, WorkloadKind, WorkloadSleepPolicy,
+    WorkloadTemplate, WorkloadValueFieldRule, WorkloadValueSchema,
 };
 use control_plane::{
     CertificateStore, LifecycleReads, OperatorStore, ReconcilerStore, RouteStore, RuntimeStore,
@@ -70,7 +69,6 @@ fn accept_request(
         instance.generation.next(),
         target.clone(),
         MaterializationState::Pending,
-        BackendGeneration::new(1),
     );
     pending.rendered_objects = refs;
     pending.exclusivity_keys = keys;
@@ -656,7 +654,7 @@ async fn run_conformance(
     assert_eq!(miss, None);
 
     let target = MaterializationTarget::new("cluster-a", "default").expect("valid target");
-    let mut wake = accept_request(
+    let wake = accept_request(
         &created.instance,
         &target,
         vec![RenderedObjectRef {
@@ -667,7 +665,6 @@ async fn run_conformance(
         }],
         vec![],
     );
-    wake.pending.backend_generation = BackendGeneration::new(2);
     let waking = store.accept_wake(wake).await?;
     assert_eq!(waking.generation, Generation::new(1));
     assert_eq!(waking.state, InstanceState::Waking);
@@ -710,7 +707,7 @@ async fn run_conformance(
     assert_eq!(running.state, InstanceState::Running);
     let ready_record = completed.materialization;
     assert_eq!(ready_record.state, MaterializationState::Ready);
-    assert_eq!(ready_record.backend_generation, BackendGeneration::new(2));
+    assert_eq!(ready_record.projection_generation, Generation::new(2));
     assert_eq!(
         ready_record.backend.as_ref().map(BackendEndpoint::uri),
         Some("http://10.0.0.10:8080")
@@ -731,7 +728,7 @@ async fn run_conformance(
                 entry.backend.as_ref().map(BackendEndpoint::uri),
                 Some("http://10.0.0.10:8080")
             );
-            assert_eq!(entry.backend_generation, Some(BackendGeneration::new(2)));
+            assert_eq!(entry.projection_generation, Some(Generation::new(2)));
         }
         None => panic!("route should resolve after materialization"),
     }
@@ -762,7 +759,7 @@ async fn run_conformance(
                 entry.backend.as_ref().map(BackendEndpoint::uri),
                 Some("http://10.0.0.10:8080")
             );
-            assert_eq!(entry.backend_generation, Some(BackendGeneration::new(2)));
+            assert_eq!(entry.projection_generation, Some(Generation::new(2)));
         }
         None => panic!("route should still resolve"),
     }
@@ -805,7 +802,7 @@ async fn run_conformance(
         Some(entry) => {
             assert_eq!(entry.instance_generation, Generation::new(3));
             assert_eq!(entry.backend, None);
-            assert_eq!(entry.backend_generation, None);
+            assert_eq!(entry.projection_generation, None);
         }
         None => panic!("route binding should still resolve"),
     }
@@ -824,8 +821,7 @@ async fn run_conformance(
         "a stale incarnation's completion is rejected"
     );
 
-    // The next wake's backend generation lands above every earlier one, even
-    // when the request names a lower floor.
+    // A new projection is strictly newer even after full cleanup.
     let deleting = draining
         .materialization
         .expect("the drain marks the projection deleting");
@@ -833,9 +829,9 @@ async fn run_conformance(
     assert_eq!(cold.instance.state, InstanceState::Cold);
     let rewoken = accept_projection(store, &cold.instance, &target, vec![], vec![]).await?;
     assert!(
-        rewoken.backend_generation > BackendGeneration::new(2),
-        "backend generation rewound to {:?}",
-        rewoken.backend_generation
+        rewoken.projection_generation > deleting.projection_generation,
+        "projection generation rewound to {:?}",
+        rewoken.projection_generation
     );
 
     exercise_http01(store).await?;
@@ -2360,7 +2356,6 @@ fn complete_for_reconciled_pending(
         pending.instance_generation,
         pending.target.clone(),
         BackendEndpoint::new(backend).expect("valid backend"),
-        pending.backend_generation,
     )
 }
 
@@ -2392,8 +2387,7 @@ async fn exercise_complete_wake(
             name: "instance-complete-wake-success".to_owned(),
         },
     ];
-    let mut wake = accept_request(&success.instance, &target, rendered_objects.clone(), vec![]);
-    wake.pending.backend_generation = BackendGeneration::new(6);
+    let wake = accept_request(&success.instance, &target, rendered_objects.clone(), vec![]);
     let waking = store.accept_wake(wake).await?;
     assert_eq!(waking.state, InstanceState::Waking);
     assert_eq!(waking.generation, Generation::new(1));
@@ -2405,7 +2399,7 @@ async fn exercise_complete_wake(
         .await?
         .expect("the accepted wake has a Pending row");
     assert_eq!(pending_record.instance_generation, Generation::new(1));
-    assert_eq!(pending_record.backend_generation, BackendGeneration::new(6));
+    assert_eq!(pending_record.projection_generation, Generation::new(2));
 
     let completed = complete_wake_of(store, &pending_record, "http://10.0.0.20:8080").await?;
     assert_eq!(completed.instance.id, instance_id);
@@ -2419,8 +2413,8 @@ async fn exercise_complete_wake(
     assert_eq!(completed.materialization.target, target);
     assert_eq!(completed.materialization.state, MaterializationState::Ready);
     assert_eq!(
-        completed.materialization.backend_generation,
-        BackendGeneration::new(6)
+        completed.materialization.projection_generation,
+        Generation::new(2)
     );
     assert_eq!(
         completed
@@ -2479,7 +2473,7 @@ async fn exercise_complete_wake(
                 entry.backend.as_ref().map(BackendEndpoint::uri),
                 Some("http://10.0.0.20:8080")
             );
-            assert_eq!(entry.backend_generation, Some(BackendGeneration::new(6)));
+            assert_eq!(entry.projection_generation, Some(Generation::new(2)));
         }
         None => panic!("route should resolve after the wake completes"),
     }
@@ -2601,7 +2595,6 @@ async fn exercise_complete_wake(
                 Generation::new(0),
                 cold_target,
                 BackendEndpoint::new("http://10.0.0.31:8080").expect("valid backend"),
-                BackendGeneration::new(3),
             ),
         ))
         .await
@@ -3901,10 +3894,16 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
         .await?
         .instance;
     let wake = pb::ProxyWakeInstanceRequest {
-        backend_generation: Some(44),
         instance_id: cold.id.as_str().to_owned(),
         expected_generation: cold.generation.get(),
     };
+    // An old caller setting retired tag 3 to i64::MAX must not influence
+    // the server's next revision, including the drain revival below.
+    use prost::Message;
+    let mut legacy = wake.encode_to_vec();
+    legacy.push(3 << 3);
+    prost::encoding::encode_varint(i64::MAX as u64, &mut legacy);
+    let wake = pb::ProxyWakeInstanceRequest::decode(legacy.as_slice())?;
     let (left, right) = tokio::join!(
         api.wake_instance(tonic::Request::new(wake.clone())),
         api.wake_instance(tonic::Request::new(wake))
@@ -3926,7 +3925,10 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
         ))
         .await?
         .unwrap();
-    assert_eq!(pending.backend_generation, BackendGeneration::new(44));
+    assert_eq!(
+        pending.projection_generation,
+        pending.instance_generation.next()
+    );
     let stamp = pending.projection_generation;
     assert_eq!(pending.state, MaterializationState::Pending);
     drop(api); // Simulate cancellation/process loss immediately after durable acceptance.
@@ -4025,7 +4027,6 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
     let api = StoreBackedProxyApi::new(store.clone(), materializer.clone(), target.clone());
     let revived = api
         .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
-            backend_generation: Some(1),
             instance_id: running.id.as_str().to_owned(),
             expected_generation: drain.instance.generation.get(),
         }))
@@ -4054,10 +4055,7 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
     assert_eq!(revived_projection.state, MaterializationState::Ready);
     assert_eq!(revived_projection.projection_generation, stamp);
     assert_eq!(revived_projection.backend, ready.backend);
-    assert_eq!(
-        revived_projection.backend_generation,
-        BackendGeneration::new(45)
-    );
+    assert!(revived_projection.instance_generation > ready.instance_generation);
     assert_eq!(client.deletes.load(Ordering::SeqCst), deletes_before);
 
     // Once the drain deadline has passed, teardown may have begun, so a wake
@@ -4071,7 +4069,6 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let deferred = api
         .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
-            backend_generation: Some(1),
             instance_id: running.id.as_str().to_owned(),
             expected_generation: drain.instance.generation.get(),
         }))
@@ -4103,7 +4100,7 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
         observations.events()
     );
     assert!(client.deletes.load(Ordering::SeqCst) > deletes_before);
-    assert_eq!(
+    assert!(
         store
             .load_active_materialization(LoadActiveMaterializationRequest::new(
                 cold.id.clone(),
@@ -4111,9 +4108,9 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
             ))
             .await?
             .unwrap()
-            .backend_generation,
-        BackendGeneration::new(46),
-        "a lower requested floor advances from the prior Deleted row"
+            .projection_generation
+            > stamp,
+        "a deferred wake must receive a fresh projection"
     );
 
     // Ready, Pending, and zero-materialization deletion all survive loss of the API caller.
@@ -4123,7 +4120,6 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
         if state != "zero" {
             StoreBackedProxyApi::new(store.clone(), materializer.clone(), target.clone())
                 .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
-                    backend_generation: None,
                     instance_id: id.clone(),
                     expected_generation: instance.generation.get(),
                 }))
@@ -4192,7 +4188,6 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
         let old_wake =
             StoreBackedProxyApi::new(store.clone(), materializer.clone(), target.clone())
                 .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
-                    backend_generation: None,
                     instance_id: id,
                     expected_generation: current.generation.get(),
                 }))
@@ -4213,7 +4208,6 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
         .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
             instance_id: cancel.id.as_str().to_owned(),
             expected_generation: cancel.generation.get(),
-            backend_generation: None,
         }))
         .await?;
     drive_until(
@@ -4238,7 +4232,6 @@ async fn durable_lifecycle_checks(store: PostgresStore) -> TestResult {
         .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
             instance_id: cancel.id.as_str().to_owned(),
             expected_generation: cancel_drain.instance.generation.get(),
-            backend_generation: None,
         }))
         .await?;
     drop(cancel_api);

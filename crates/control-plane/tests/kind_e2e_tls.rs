@@ -782,7 +782,7 @@ async fn assert_materialized_deployment_and_service(
         .map(String::as_str);
     match sidecar_mode {
         Some("tcp") => {
-            assert_env(sidecar, "SLEEPYPODS_SIDECAR_MODE", "tcp")?;
+            assert_env(sidecar, "SLEEPYPODS_SIDECAR_MODE", "managed-tcp")?;
             if backend_scheme != Some("tcp") {
                 return Err(format!(
                     "expected Service backend scheme annotation tcp, got {backend_scheme:?}"

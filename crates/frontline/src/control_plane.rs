@@ -5,9 +5,9 @@ use std::{
 };
 
 use sleepypods_api::{
-    pb, BackendAddress, BackendEndpoint, BackendGeneration, CachePolicy, Generation,
-    Http01ChallengeKey, Http01ChallengeRecord, InstanceId, InstanceState, PathPrefix,
-    RouteBindingId, RouteEntry, RouteHost, RouteIdentity, RouteKind, RouteRule,
+    pb, BackendAddress, BackendEndpoint, CachePolicy, Generation, Http01ChallengeKey,
+    Http01ChallengeRecord, InstanceId, InstanceState, PathPrefix, RouteBindingId, RouteEntry,
+    RouteHost, RouteIdentity, RouteKind, RouteRule,
 };
 
 use crate::{
@@ -64,7 +64,6 @@ pub fn wake_instance_request_to_proto(
     pb::ProxyWakeInstanceRequest {
         instance_id: request.instance_id.as_str().to_owned(),
         expected_generation: request.expected_generation.get(),
-        backend_generation: None,
     }
 }
 
@@ -125,7 +124,11 @@ pub fn proxy_wake_response_from_proto(
                 instance_id: instance_id(response.instance_id)?,
                 generation: Generation::new(response.instance_generation),
                 backend: backend_endpoint(response.backend_uri, response.backend_address)?,
-                backend_generation: Some(BackendGeneration::new(response.backend_generation)),
+                projection_generation: Generation::new(response.projection_generation.ok_or(
+                    ProxyProtocolAdapterError::MissingField {
+                        field: "ready.projection_generation",
+                    },
+                )?),
             })
         }
         pb::proxy_wake_instance_response::Outcome::StillWaking(response) => {
@@ -314,6 +317,12 @@ fn route_host_from_proto(host: pb::RouteHost) -> Result<RouteHost, ProxyProtocol
 fn route_entry_from_proto(
     route: pb::ProxyRouteEntry,
 ) -> Result<RouteEntry, ProxyProtocolAdapterError> {
+    if route.backend_uri.is_some() != route.projection_generation.is_some() {
+        return Err(ProxyProtocolAdapterError::InvalidField {
+            field: "route.projection_generation",
+            message: "a managed backend requires a projection generation".into(),
+        });
+    }
     let backend_address = route.backend_address;
     Ok(RouteEntry {
         route_binding_id: route_binding_id(route.route_binding_id)?,
@@ -324,7 +333,7 @@ fn route_entry_from_proto(
             .backend_uri
             .map(|uri| backend_endpoint(uri, backend_address))
             .transpose()?,
-        backend_generation: route.backend_generation.map(BackendGeneration::new),
+        projection_generation: route.projection_generation.map(Generation::new),
     })
 }
 

@@ -127,7 +127,6 @@ async fn postgres_lifecycle_operations_fit_their_round_trip_budgets() -> TestRes
                 proxy.wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
                     instance_id: cold.id.as_str().to_owned(),
                     expected_generation: cold.generation.get(),
-                    backend_generation: None,
                 })),
             )
             .await;

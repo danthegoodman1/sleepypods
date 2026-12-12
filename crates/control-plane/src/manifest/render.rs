@@ -1027,7 +1027,14 @@ fn render_sidecar_container(
         ));
     }
     if let Some(mode) = &config.mode {
-        env.push(env_value(ENV_SIDECAR_MODE, mode.clone()));
+        env.push(env_value(
+            ENV_SIDECAR_MODE,
+            if mode == "tcp" {
+                "managed-tcp".to_owned()
+            } else {
+                mode.clone()
+            },
+        ));
     }
     if let Some(app_protocol) = config.app_protocol {
         env.push(env_value(ENV_APP_PROTOCOL, app_protocol.as_str()));

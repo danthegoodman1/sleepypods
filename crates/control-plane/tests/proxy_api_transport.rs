@@ -26,13 +26,12 @@ use control_plane::api::{
 };
 use control_plane::projection::{LiveObjectMetadata, ProjectionObjectInspection};
 use control_plane::{
-    AuthConfig, BackendEndpoint, BackendGeneration, CallerRole, ControlPlaneAuth,
-    ControlPlaneStore, Generation, InstanceId, InstanceRecord,
-    InstanceState as DomainInstanceState, KubernetesClientError, KubernetesClientFuture,
-    KubernetesClientResult, KubernetesMaterializer, KubernetesMaterializerClient,
-    MaterializationId, MaterializationRecord, MaterializationState, MaterializationTarget,
-    PathPrefix, RenderedObjectRef, RouteBindingId, RouteEntry, RouteHost, RouteIdentity,
-    StaticBearerTokens,
+    AuthConfig, BackendEndpoint, CallerRole, ControlPlaneAuth, ControlPlaneStore, Generation,
+    InstanceId, InstanceRecord, InstanceState as DomainInstanceState, KubernetesClientError,
+    KubernetesClientFuture, KubernetesClientResult, KubernetesMaterializer,
+    KubernetesMaterializerClient, MaterializationId, MaterializationRecord, MaterializationState,
+    MaterializationTarget, PathPrefix, RenderedObjectRef, RouteBindingId, RouteEntry, RouteHost,
+    RouteIdentity, StaticBearerTokens,
 };
 use control_plane::{RuntimeStore, WakeStore};
 use http_body_util::{BodyExt, Full};
@@ -80,7 +79,6 @@ fn generated_api_contains_proxy_wake_shape_without_operator_surface_change() {
     let request = ProxyWakeInstanceRequest {
         instance_id: "instance-1".to_owned(),
         expected_generation: 7,
-        backend_generation: Some(11),
     };
     let response = ProxyWakeInstanceResponse {
         outcome: Some(proxy_wake_instance_response::Outcome::StillWaking(
@@ -92,7 +90,7 @@ fn generated_api_contains_proxy_wake_shape_without_operator_surface_change() {
     };
 
     assert_eq!(request.instance_id, "instance-1");
-    assert_eq!(request.backend_generation, Some(11));
+
     assert!(matches!(
         response.outcome,
         Some(proxy_wake_instance_response::Outcome::StillWaking(_))
@@ -124,7 +122,6 @@ async fn proxy_wake_cold_instance_accepts_before_driver_publishes_ready_backend(
         .wake_instance(tonic::Request::new(ProxyWakeInstanceRequest {
             instance_id: "instance-cold".to_owned(),
             expected_generation: 1,
-            backend_generation: Some(44),
         }))
         .await
         .expect("cold wake succeeds")
@@ -139,7 +136,6 @@ async fn proxy_wake_cold_instance_accepts_before_driver_publishes_ready_backend(
             .wake_instance(tonic::Request::new(ProxyWakeInstanceRequest {
                 instance_id: "instance-cold".to_owned(),
                 expected_generation: 3,
-                backend_generation: None,
             }))
             .await
             .expect("completed wake is queryable")
@@ -151,7 +147,7 @@ async fn proxy_wake_cold_instance_accepts_before_driver_publishes_ready_backend(
         ready.backend_uri,
         "http://svc-acme-69856ec0faae6daf.apps.svc.cluster.local:80"
     );
-    assert_eq!(ready.backend_generation, 44);
+    assert_eq!(ready.projection_generation, Some(3));
     assert_eq!(ready.backend_address.as_deref(), Some("10.244.1.7:8080"));
     assert_eq!(
         client.applied_objects_len(),
@@ -182,7 +178,6 @@ async fn proxy_wake_unowned_live_ref_blocks_apply() {
         .wake_instance(tonic::Request::new(ProxyWakeInstanceRequest {
             instance_id: "instance-unowned".to_owned(),
             expected_generation: 1,
-            backend_generation: None,
         }))
         .await
         .expect("wake intent is accepted before Kubernetes inspection")
@@ -214,7 +209,6 @@ async fn native_grpc_request_dispatches_to_store_backed_proxy_wake_instance() {
         ProxyWakeInstanceRequest {
             instance_id: "instance-transport".to_owned(),
             expected_generation: 1,
-            backend_generation: Some(55),
         },
         "application/grpc",
         Version::HTTP_2,
@@ -262,7 +256,6 @@ async fn native_grpc_proxy_auth_rejects_wake_before_materialization_logic() {
                 ProxyWakeInstanceRequest {
                     instance_id: "instance-auth-wake".to_owned(),
                     expected_generation: 1,
-                    backend_generation: Some(55),
                 },
                 "application/grpc",
                 Version::HTTP_2,
@@ -281,7 +274,6 @@ async fn native_grpc_proxy_auth_rejects_wake_before_materialization_logic() {
                     ProxyWakeInstanceRequest {
                         instance_id: "instance-auth-wake".to_owned(),
                         expected_generation: 1,
-                        backend_generation: Some(55),
                     },
                     "application/grpc",
                     Version::HTTP_2,
@@ -314,7 +306,6 @@ async fn native_grpc_proxy_auth_accepts_valid_wake_credentials() {
                 ProxyWakeInstanceRequest {
                     instance_id: "instance-auth-valid".to_owned(),
                     expected_generation: 1,
-                    backend_generation: Some(56),
                 },
                 "application/grpc",
                 Version::HTTP_2,
@@ -499,7 +490,7 @@ async fn proxy_subscribe_returns_the_complete_rule_set_for_the_host_most_specifi
             instance_state: InstanceState::Cold as i32,
             instance_generation: 7,
             backend_uri: Some("http://svc-acme.apps.svc.cluster.local:80".to_owned()),
-            backend_generation: Some(7),
+            projection_generation: Some(7),
             backend_address: None,
         })
     );
@@ -547,7 +538,7 @@ async fn proxy_subscribe_publishes_the_backend_its_one_store_read_resolved() {
         Some("http://svc-acme.apps.svc.cluster.local:80")
     );
     assert_eq!(route.backend_address.as_deref(), Some("10.244.0.7:15000"));
-    assert_eq!(route.backend_generation, Some(7));
+    assert_eq!(route.projection_generation, Some(7));
 }
 
 #[tokio::test(start_paused = true)]
@@ -581,8 +572,8 @@ async fn proxy_subscribe_publishes_no_backend_without_a_ready_materialization() 
         assert_eq!(route.instance_state, InstanceState::Running as i32);
         assert_eq!(route.backend_uri, None, "{suffix} must not publish backend");
         assert_eq!(
-            route.backend_generation, None,
-            "{suffix} must not publish backend generation"
+            route.projection_generation, None,
+            "{suffix} must not publish route revision"
         );
     }
 }
@@ -863,7 +854,6 @@ async fn proxy_wake_already_running_returns_ready_backend_without_apply() {
         .wake_instance(tonic::Request::new(ProxyWakeInstanceRequest {
             instance_id: "instance-running".to_owned(),
             expected_generation: 5,
-            backend_generation: None,
         }))
         .await
         .expect("already-running wake succeeds")
@@ -876,7 +866,7 @@ async fn proxy_wake_already_running_returns_ready_backend_without_apply() {
         ready.backend_uri,
         "http://svc-acme.apps.svc.cluster.local:80"
     );
-    assert_eq!(ready.backend_generation, 5);
+    assert_eq!(ready.projection_generation, Some(5));
     assert_eq!(client.applied_objects_len(), 0);
 }
 
@@ -896,7 +886,6 @@ async fn accepted_proxy_wake_survives_api_drop_and_completes_in_fresh_driver() {
         .wake_instance(tonic::Request::new(ProxyWakeInstanceRequest {
             instance_id: "instance-waking".to_owned(),
             expected_generation: 5,
-            backend_generation: None,
         }))
         .await
         .expect("already-waking wake succeeds")
@@ -918,7 +907,6 @@ async fn accepted_proxy_wake_survives_api_drop_and_completes_in_fresh_driver() {
         .unwrap()
         .expect("fresh driver completed accepted work");
     assert_eq!(ready.projection_generation, Generation::new(7));
-    assert_eq!(ready.backend_generation, BackendGeneration::new(6));
     assert_eq!(
         client.applied_objects_len(),
         3,
@@ -940,7 +928,6 @@ async fn proxy_wake_generation_conflict_is_structured_response() {
         .wake_instance(tonic::Request::new(ProxyWakeInstanceRequest {
             instance_id: "instance-conflict".to_owned(),
             expected_generation: 8,
-            backend_generation: None,
         }))
         .await
         .expect("generation conflict is a domain response")
@@ -970,7 +957,6 @@ async fn proxy_wake_deleting_instance_returns_unavailable() {
         .wake_instance(tonic::Request::new(ProxyWakeInstanceRequest {
             instance_id: "instance-deleting".to_owned(),
             expected_generation: 4,
-            backend_generation: None,
         }))
         .await
         .expect("deleting instance is a domain response")
@@ -999,7 +985,6 @@ async fn proxy_wake_invalid_instance_id_returns_invalid_argument() {
         .wake_instance(tonic::Request::new(ProxyWakeInstanceRequest {
             instance_id: "".to_owned(),
             expected_generation: 1,
-            backend_generation: None,
         }))
         .await
         .expect_err("invalid instance ID is rejected");
@@ -1026,7 +1011,6 @@ async fn proxy_wake_render_failure_returns_transport_error() {
         .wake_instance(tonic::Request::new(ProxyWakeInstanceRequest {
             instance_id: "instance-render-failure".to_owned(),
             expected_generation: 1,
-            backend_generation: None,
         }))
         .await
         .expect_err("render failure is a transport error");
@@ -1051,7 +1035,6 @@ async fn accepted_proxy_wake_remains_recoverable_when_readiness_fails() {
         .wake_instance(tonic::Request::new(ProxyWakeInstanceRequest {
             instance_id: "instance-projection-failure".to_owned(),
             expected_generation: 1,
-            backend_generation: None,
         }))
         .await
         .expect("acceptance does not wait for readiness")
@@ -2125,7 +2108,6 @@ fn materialization_with_state_and_target(
             BackendEndpoint::new("http://svc-acme.apps.svc.cluster.local:80")
                 .expect("backend URI is valid"),
         ),
-        backend_generation: BackendGeneration::new(generation),
         rendered_objects: Vec::new(),
         exclusivity_keys: vec![],
         reconciliation_lease: None,
@@ -2171,7 +2153,7 @@ fn domain_route_entry(
         backend: Some(
             BackendEndpoint::new("http://backend.example.local:8080").expect("backend is valid"),
         ),
-        backend_generation: Some(BackendGeneration::new(9)),
+        projection_generation: Some(Generation::new(9)),
     }
 }
 

@@ -39,7 +39,7 @@
     "metadata": {
       "annotations": {
         "sleepypods.io/materialization-id": "tenant-a:cluster-a:apps",
-        "sleepypods.io/rendered-hash": "fd202762b8d22d00"
+        "sleepypods.io/rendered-hash": "ba6788ca6066759c"
       },
       "labels": {
         "app.kubernetes.io/managed-by": "sleepypods",
@@ -67,7 +67,7 @@
         "metadata": {
           "annotations": {
             "sleepypods.io/materialization-id": "tenant-a:cluster-a:apps",
-            "sleepypods.io/rendered-hash": "fd202762b8d22d00"
+            "sleepypods.io/rendered-hash": "ba6788ca6066759c"
           },
           "labels": {
             "app.kubernetes.io/managed-by": "sleepypods",
@@ -161,7 +161,7 @@
                 },
                 {
                   "name": "SLEEPYPODS_SIDECAR_MODE",
-                  "value": "tcp"
+                  "value": "managed-tcp"
                 }
               ],
               "image": "sleepypods/sidecar:test",

@@ -657,7 +657,7 @@ mod tests {
     use super::rules_response;
     use crate::{
         api::proxy::MAX_PROXY_RESPONSE_BYTES,
-        ids::{BackendGeneration, Generation, InstanceId, RouteBindingId, DNS_LABEL_MAX_LEN},
+        ids::{Generation, InstanceId, RouteBindingId, DNS_LABEL_MAX_LEN},
         instance::InstanceState,
         materialization::{BackendAddress, BackendEndpoint},
         route::{
@@ -718,7 +718,7 @@ mod tests {
                         backend: Some(
                             BackendEndpoint::with_address(backend.clone(), pod_address).unwrap(),
                         ),
-                        backend_generation: Some(BackendGeneration::new(u64::MAX)),
+                        projection_generation: Some(Generation::new(u64::MAX)),
                     },
                 });
             }

@@ -44,12 +44,11 @@ use control_plane::projection::{
     ANNOTATION_MATERIALIZATION_ID, LABEL_MANAGED_BY, LABEL_MANAGED_BY_VALUE,
 };
 use control_plane::{
-    AuthConfig, BackendEndpoint, BackendGeneration, CallerRole, ControlPlaneAuth,
-    ControlPlaneStore, Generation, InstanceId, InstanceRecord,
-    InstanceState as DomainInstanceState, KubernetesClientError, KubernetesClientFuture,
-    KubernetesClientResult, KubernetesMaterializer, KubernetesMaterializerClient,
-    MaterializationId, MaterializationRecord, MaterializationState, MaterializationTarget,
-    RenderedExclusivityKey, RenderedObjectRef, StaticBearerTokens,
+    AuthConfig, BackendEndpoint, CallerRole, ControlPlaneAuth, ControlPlaneStore, Generation,
+    InstanceId, InstanceRecord, InstanceState as DomainInstanceState, KubernetesClientError,
+    KubernetesClientFuture, KubernetesClientResult, KubernetesMaterializer,
+    KubernetesMaterializerClient, MaterializationId, MaterializationRecord, MaterializationState,
+    MaterializationTarget, RenderedExclusivityKey, RenderedObjectRef, StaticBearerTokens,
 };
 use http_body_util::{BodyExt, Full};
 use prost::Message;
@@ -190,7 +189,6 @@ fn materialization(
         target,
         state,
         backend: Some(BackendEndpoint::new("http://example").expect("backend is valid")),
-        backend_generation: BackendGeneration::new(generation),
         rendered_objects: vec![
             object_ref("v1", "Service", "apps", &format!("{instance_id}-svc")),
             object_ref("apps/v1", "Deployment", "apps", instance_id),

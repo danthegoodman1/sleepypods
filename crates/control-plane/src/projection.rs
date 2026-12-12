@@ -1051,7 +1051,7 @@ mod tests {
     };
 
     use crate::{
-        ids::{BackendGeneration, WorkloadClassId},
+        ids::WorkloadClassId,
         instance::{InstanceRecord, InstanceState, InstanceValues},
         manifest::{
             render_manifests, ContainerPortTemplate, ContainerTemplate, EnvVarTemplate,
@@ -1829,7 +1829,6 @@ mod tests {
             target: MaterializationTarget::new("cluster-a", "apps").expect("valid target"),
             state: MaterializationState::Pending,
             backend: None,
-            backend_generation: BackendGeneration::new(7),
             rendered_objects,
             exclusivity_keys: Vec::new(),
             reconciliation_lease: None,

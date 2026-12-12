@@ -143,6 +143,12 @@ async fn sni_write_override_bounds_only_pending_writes_and_preserves_quiet_sessi
     let (ready, started) = oneshot::channel();
     let app = tokio::spawn(async move {
         let (mut stream, _) = upstream.accept().await.unwrap();
+        assert_eq!(
+            proxy_core::read_instance_claim(&mut stream, "instance-a", 3)
+                .await
+                .unwrap(),
+            None
+        );
         let mut prefix = vec![0; expected.len()];
         stream.read_exact(&mut prefix).await.unwrap();
         assert_eq!(prefix, expected);

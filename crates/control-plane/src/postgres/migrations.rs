@@ -10,7 +10,7 @@ pub(crate) struct Migration {
 
 const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
-    name: "baseline-inspected-recovery",
+    name: "baseline-managed-backends",
     sql: include_str!("../../migrations/0001_baseline.sql"),
 }];
 

@@ -249,7 +249,7 @@ async fn a_claim_for_another_instance_closes_before_the_app_and_a_claim_for_this
         ]
         .concat(),
         [
-            &b"\0sleepypods-instance test-instance\n"[..],
+            &b"\0sleepypods-query/2 test-instance 7\n"[..],
             request.as_bytes(),
         ]
         .concat(),
@@ -262,12 +262,12 @@ async fn a_claim_for_another_instance_closes_before_the_app_and_a_claim_for_this
     }
     assert_eq!(upstream_connections.load(Ordering::Acquire), 0);
 
-    let claim = b"\0sleepypods-instance test-instance\n";
+    let claim = b"\0sleepypods-query/2 test-instance 7\n";
     let mut own = TcpStream::connect(runtime_addr).await.unwrap();
     own.write_all(claim).await.unwrap();
-    let mut echo = [0; 35];
+    let mut echo = [0; b"\0sleepypods-ready/2 test-instance 7\n".len()];
     own.read_exact(&mut echo).await.unwrap();
-    assert_eq!(&echo, claim);
+    assert_eq!(&echo, b"\0sleepypods-ready/2 test-instance 7\n");
     for path in ["/keepalive-one", "/keepalive-two"] {
         write_http_request(&mut own, path).await;
         let response = read_http_response(&mut own, &path.as_bytes()[1..]).await;
@@ -521,6 +521,42 @@ async fn shutdown_returns_after_drain_timeout_when_request_hangs() {
 }
 
 #[tokio::test]
+async fn managed_tcp_requires_the_current_projection_before_connecting_to_the_app() {
+    let (upstream_addr, app) = spawn_tcp_response_upstream().await;
+    let shutdown = Shutdown::new();
+    let (addr, runtime) = spawn_tcp_runtime_with_drain_timeout(
+        upstream_addr.port(),
+        FakeReportIdleClient::new(),
+        shutdown.clone(),
+        DRAIN_GRACE_TIMEOUT,
+        true,
+    )
+    .await;
+    for rejected in [
+        b"\0sleepypods-query/2 test-instance 6\n".as_slice(),
+        b"\0sleepypods-query/2 other 7\n",
+        b"\0sleepypods-instance test-instance\n",
+        TCP_REQUEST,
+    ] {
+        let mut connection = TcpStream::connect(addr).await.unwrap();
+        connection.write_all(rejected).await.unwrap();
+        assert_eq!(connection.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let route = proxy_core::PodRoute::new("test-instance", 7, 9, None).unwrap();
+    let mut stream = route.verify(stream, Duration::from_secs(2)).await.unwrap();
+    stream.write_all(TCP_REQUEST).await.unwrap();
+    let mut response = vec![0; TCP_RESPONSE.len()];
+    stream.read_exact(&mut response).await.unwrap();
+    assert_eq!(response, TCP_RESPONSE);
+    stream.shutdown().await.unwrap();
+    app.await.unwrap();
+    shutdown.shutdown();
+    runtime.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn tcp_bytes_are_forwarded_between_client_and_upstream() {
     let (upstream_addr, upstream_task) = spawn_tcp_response_upstream().await;
     let shutdown = Shutdown::new();
@@ -602,6 +638,7 @@ async fn shutdown_returns_after_drain_timeout_when_tcp_stream_hangs() {
         client,
         shutdown.clone(),
         Duration::from_millis(50),
+        false,
     )
     .await;
 
@@ -786,7 +823,8 @@ async fn spawn_tcp_runtime(
     SocketAddr,
     JoinHandle<Result<(), crate::runtime::SidecarRuntimeError>>,
 ) {
-    spawn_tcp_runtime_with_drain_timeout(app_port, client, shutdown, DRAIN_GRACE_TIMEOUT).await
+    spawn_tcp_runtime_with_drain_timeout(app_port, client, shutdown, DRAIN_GRACE_TIMEOUT, false)
+        .await
 }
 
 async fn spawn_tcp_runtime_with_drain_timeout(
@@ -794,6 +832,7 @@ async fn spawn_tcp_runtime_with_drain_timeout(
     client: FakeReportIdleClient,
     shutdown: Shutdown,
     drain_grace_timeout: Duration,
+    managed: bool,
 ) -> (
     SocketAddr,
     JoinHandle<Result<(), crate::runtime::SidecarRuntimeError>>,
@@ -811,7 +850,8 @@ async fn spawn_tcp_runtime_with_drain_timeout(
             .expect("idle config is valid"),
         drain_grace_timeout,
     )
-    .expect("runtime config is valid");
+    .expect("runtime config is valid")
+    .with_managed_tcp(managed);
 
     let task = tokio::spawn(serve_tcp_listener_with_idle(
         listener, config, client, shutdown,

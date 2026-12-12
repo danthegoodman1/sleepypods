@@ -331,7 +331,6 @@ impl TestStore {
         row.instance_generation = instance.generation;
         row.state = MaterializationState::Ready;
         row.backend = Some(request.backend);
-        row.backend_generation = request.backend_generation;
         row.reconciliation_lease = None;
         let materialization = row.clone();
         Ok(CompleteWakeResult {
@@ -403,7 +402,6 @@ fn fake_materialization_record(request: RecordMaterializationRequest) -> Materia
         target: request.target,
         state: request.state,
         backend: request.backend,
-        backend_generation: request.backend_generation,
         rendered_objects: request.rendered_objects,
         exclusivity_keys: request.exclusivity_keys,
         reconciliation_lease: None,
@@ -1112,9 +1110,9 @@ impl RouteStore for TestStore {
                             instance_id: binding.instance_id.clone(),
                             instance_state,
                             instance_generation,
-                            backend_generation: backend
+                            projection_generation: backend
                                 .as_ref()
-                                .and(ready.map(|ready| ready.backend_generation)),
+                                .and(ready.map(|ready| ready.projection_generation)),
                             backend,
                         },
                     }
@@ -1359,7 +1357,6 @@ pub async fn lifecycle_conformance(store: &dyn ControlPlaneStore) -> StoreResult
         created.generation.next(),
         target.clone(),
         MaterializationState::Pending,
-        BackendGeneration::new(1),
     );
     let waking = store
         .accept_wake(AcceptWakeRequest {
@@ -1388,7 +1385,6 @@ pub async fn lifecycle_conformance(store: &dyn ControlPlaneStore) -> StoreResult
         waking.generation,
         target.clone(),
         BackendEndpoint::new("http://shared.example:8080").unwrap(),
-        claimed.backend_generation,
     );
     let ready = store
         .complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(

@@ -358,7 +358,6 @@ async fn policy_checks(
                 generation,
                 target.clone(),
                 BackendEndpoint::new("http://10.0.0.1:8080")?,
-                BackendGeneration::new(1),
             ),
         )),
     )

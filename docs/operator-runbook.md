@@ -73,7 +73,7 @@ Low-cardinality label keys are `operation`, `outcome`, and `state`.
 | `sleepypods_runtime_certificate_events_total` | counter | `operation`, `outcome` | Fixed certificate fetch, refresh, watch and install outcomes. |
 | `sleepypods_runtime_materialization_failures_total` | counter | `operation`, `outcome` | Kubernetes/materialization failure path. |
 | `sleepypods_runtime_route_cache_lookups_total` | counter | `outcome` | Frontline requests the route cache answered (`hit`) and requests that needed a lookup (`miss`), exported at scrape time. |
-| `sleepypods_runtime_pod_route_connects_total` | counter | `outcome` | Frontline connections to a Pod address, exported at scrape time: `pod` when the sidecar confirmed the instance; otherwise the request used the Service because the address refused the connection (`refused`), the attempt outlasted its 250 ms budget (`timeout`), the sidecar closed the claim or echoed another (`claim_rejected`), another connect error occurred (`error`), or the route already failed at this backend generation (`known_failed`). |
+| `sleepypods_runtime_pod_route_connects_total` | counter | `outcome` | Frontline connections to a Pod address, exported at scrape time: `pod` when the sidecar confirmed the instance; otherwise the request used the Service because the address refused the connection (`refused`), the attempt outlasted its 250 ms budget (`timeout`), the sidecar closed the claim or echoed another (`claim_rejected`), another connect error occurred (`error`), or the route already failed at this route revision (`known_failed`). |
 | `sleepypods_runtime_subscribe_stream_events_total` | counter | `outcome` | Subscribe stream events: `closed` for an orderly end, `error` for a failed stream that cost the cache, `updated` for a pushed rule set, `invalidated` for a host the control plane stopped serving. |
 | `sleepypods_runtime_wake_latency_seconds` | histogram | `outcome` | Duration of one `WakeInstance` call, from request to the accepted or refused answer; the cold start that follows is not included. |
 | `sleepypods_control_plane_auth_decisions_total` | counter | `outcome` | Control-plane caller authentication decisions: `success` for accepted calls, `rejected` otherwise. |
@@ -216,7 +216,7 @@ Build dashboards from the exact names above:
 - Pod-first connects: rate of
   `sleepypods_runtime_pod_route_connects_total` by `outcome`. `pod` should
   dominate after cold wakes. Sustained `timeout` or `error` means frontline
-  cannot reach Pod addresses, so each new backend generation's first request
+  cannot reach Pod addresses, so each new route revision's first request
   waits up to 250 ms before using the Service; `claim_rejected` means stale Pod
   addresses that another instance's sidecar now holds.
 - Certificate delivery: inspect `sleepypods_runtime_certificate_events_total`

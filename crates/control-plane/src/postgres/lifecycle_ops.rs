@@ -18,8 +18,8 @@ use crate::{
 };
 
 /// Accepts a wake: the instance becomes Waking with a Pending projection that
-/// carries the rendered refs, reservations, target, projection stamp and a
-/// backend generation above any the target used before. A replay of an
+/// carries the rendered refs, reservations, target and projection stamp.
+/// A replay of an
 /// accepted wake returns the instance as the first acceptance left it.
 ///
 /// The request's incarnation names the path. One past the expected
@@ -30,7 +30,7 @@ use crate::{
 /// until the drain finishes.
 pub(crate) async fn accept_wake(
     store: &PostgresStore,
-    mut request: AcceptWakeRequest,
+    request: AcceptWakeRequest,
 ) -> StoreResult<InstanceRecord> {
     if request.pending.state != MaterializationState::Pending
         || request.pending.projection_generation != request.pending.instance_generation.next()
@@ -44,7 +44,7 @@ pub(crate) async fn accept_wake(
     let accepted = if request.pending.instance_generation == request.expected_generation.next() {
         wake_settled(store, &request).await?
     } else if draining {
-        accept_during_drain(store, &mut request).await?
+        accept_during_drain(store, &request).await?
     } else {
         return Err(StoreError::invalid_argument(
             "accepted wake projection does not match its next incarnation",
@@ -96,12 +96,10 @@ async fn wake_settled(
         "
         INSERT INTO materializations (
             materialization_id, instance_id, instance_generation, projection_generation,
-            cluster_id, namespace, state, backend_generation, rendered_objects, exclusivity_keys
+            cluster_id, namespace, state, rendered_objects, exclusivity_keys
         )
         SELECT $1, $2, $3, $4, $5, $6, 'pending',
-            GREATEST($7, COALESCE((SELECT max(backend_generation) + 1 FROM materializations
-                WHERE instance_id = $2 AND cluster_id = $5 AND namespace = $6), 0)),
-            $8, $9
+            $7, $8
         WHERE NOT EXISTS (SELECT 1 FROM materializations WHERE instance_id = $2 AND state <> 'deleted')
         ON CONFLICT (instance_id, cluster_id, namespace) DO UPDATE SET
             materialization_id = EXCLUDED.materialization_id,
@@ -110,7 +108,6 @@ async fn wake_settled(
             state = EXCLUDED.state,
             backend_uri = NULL,
             backend_address = NULL,
-            backend_generation = EXCLUDED.backend_generation,
             rendered_objects = EXCLUDED.rendered_objects,
             exclusivity_keys = EXCLUDED.exclusivity_keys,
             reconcile_owner = NULL,
@@ -124,7 +121,6 @@ async fn wake_settled(
             &generation_to_i64(pending.projection_generation)?,
             &pending.target.cluster_id(),
             &pending.target.namespace(),
-            &super::mapping::backend_generation_to_i64(pending.backend_generation)?,
             &rendered_objects_to_json(&pending.rendered_objects),
             &rendered_exclusivity_keys_to_json(&pending.exclusivity_keys),
         ],
@@ -144,7 +140,7 @@ async fn wake_settled(
 /// instance is not Draining at the expected generation.
 async fn accept_during_drain(
     store: &PostgresStore,
-    request: &mut AcceptWakeRequest,
+    request: &AcceptWakeRequest,
 ) -> StoreResult<Option<InstanceRecord>> {
     let id = request.pending.instance_id.as_str().to_owned();
     let mut client = store.client().await?;
@@ -168,36 +164,13 @@ async fn accept_during_drain(
         tx.commit().await.map_err(map_postgres_error)?;
         return Ok(Some(revived));
     }
-    let previous_backend: Option<i64> = sql::query_one(
-        &tx,
-        "
-        SELECT max(backend_generation) FROM materializations
-        WHERE instance_id = $1 AND cluster_id = $2 AND namespace = $3
-        ",
-        &[
-            &id,
-            &request.pending.target.cluster_id(),
-            &request.pending.target.namespace(),
-        ],
-    )
-    .await?
-    .get(0);
-    if let Some(previous) = previous_backend {
-        let next = previous
-            .checked_add(1)
-            .ok_or_else(|| StoreError::invalid_argument("backend generation exhausted"))?;
-        request.pending.backend_generation = std::cmp::max(
-            request.pending.backend_generation,
-            super::mapping::backend_generation_from_i64(next)?,
-        );
-    }
     let pending = &request.pending;
     let inserted = sql::execute(
         &tx,
         "
         INSERT INTO deferred_wake_intents (instance_id, instance_generation, projection_generation,
-            cluster_id, namespace, backend_generation, rendered_objects, exclusivity_keys)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            cluster_id, namespace, rendered_objects, exclusivity_keys)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
         ON CONFLICT (instance_id) DO NOTHING
         ",
         &[
@@ -206,7 +179,6 @@ async fn accept_during_drain(
             &generation_to_i64(pending.projection_generation)?,
             &pending.target.cluster_id(),
             &pending.target.namespace(),
-            &super::mapping::backend_generation_to_i64(pending.backend_generation)?,
             &rendered_objects_to_json(&pending.rendered_objects),
             &rendered_exclusivity_keys_to_json(&pending.exclusivity_keys),
         ],
@@ -318,8 +290,7 @@ async fn revive_draining(
     let revived = sql::execute(tx, "
             UPDATE materializations
             SET state = 'ready',
-                instance_generation = $5,
-                backend_generation = backend_generation + 1
+                instance_generation = $5
             WHERE instance_id = $1
                 AND cluster_id = $2
                 AND namespace = $3
@@ -383,7 +354,6 @@ pub(crate) async fn activate_deferred_wake(
         )
         .map_err(|e| StoreError::internal(e.to_string()))?,
         MaterializationState::Pending,
-        super::mapping::backend_generation_from_i64(intent.get("backend_generation"))?,
     );
     pending.projection_generation =
         super::mapping::generation_from_i64(intent.get("projection_generation"))?;

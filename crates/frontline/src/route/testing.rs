@@ -7,8 +7,8 @@ use std::{
 };
 
 use sleepypods_api::{
-    BackendEndpoint, BackendGeneration, CachePolicy, Generation, InstanceId, InstanceState,
-    PathPrefix, RouteBindingId, RouteEntry, RouteHost, RouteIdentity, RouteKind, RouteRule,
+    BackendEndpoint, CachePolicy, Generation, InstanceId, InstanceState, PathPrefix,
+    RouteBindingId, RouteEntry, RouteHost, RouteIdentity, RouteKind, RouteRule,
 };
 use tokio::sync::mpsc;
 
@@ -478,7 +478,7 @@ pub(crate) fn entry(instance: &str, state: InstanceState, generation: u64) -> Ro
         instance_state: state,
         instance_generation: Generation::new(generation),
         backend: running.then(|| BackendEndpoint::new(format!("http://{instance}:8080")).unwrap()),
-        backend_generation: running.then(|| BackendGeneration::new(generation)),
+        projection_generation: running.then(|| Generation::new(generation)),
     }
 }
 

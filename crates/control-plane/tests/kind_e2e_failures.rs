@@ -340,7 +340,6 @@ async fn wake_readiness_failure_is_bounded_and_rejects_stale_proxy_generation(
         .wake_instance(ProxyWakeInstanceRequest {
             instance_id: READINESS_INSTANCE_ID.to_owned(),
             expected_generation: created.generation,
-            backend_generation: None,
         })
         .await?
         .into_inner();
@@ -492,7 +491,6 @@ async fn unbound_auxiliary_claim_leaves_the_wake_to_readiness(
         .wake_instance(ProxyWakeInstanceRequest {
             instance_id: UNBOUND_INSTANCE_ID.to_owned(),
             expected_generation: created.generation,
-            backend_generation: None,
         })
         .await?
         .into_inner();
@@ -1270,7 +1268,6 @@ fn unbound_inventory_passes_real_render_validation() -> TestResult<()> {
         accepted_generation,
         domain::MaterializationTarget::new("kind-e2e-failures", namespace)?,
         domain::MaterializationState::Pending,
-        domain::BackendGeneration::new(1),
     );
     assert_eq!(pending.projection_generation.get(), 2);
     let instance = domain::InstanceRecord {
@@ -1303,7 +1300,6 @@ fn unbound_inventory_passes_real_render_validation() -> TestResult<()> {
         target: pending.target,
         state: pending.state,
         backend: pending.backend,
-        backend_generation: pending.backend_generation,
         rendered_objects: pending.rendered_objects,
         exclusivity_keys: pending.exclusivity_keys,
         reconciliation_lease: None,

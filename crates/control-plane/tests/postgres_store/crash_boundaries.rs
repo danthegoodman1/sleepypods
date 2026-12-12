@@ -548,7 +548,6 @@ async fn fault_recovery(
         let request = pb::ProxyWakeInstanceRequest {
             instance_id: instance.id.as_str().to_owned(),
             expected_generation: instance.generation.get(),
-            backend_generation: None,
         };
         async move { api.wake_instance(tonic::Request::new(request)).await }
     };

@@ -10,7 +10,7 @@ use sleepypods_observability::{
 };
 
 use crate::{
-    ids::{BackendGeneration, Generation, InstanceId},
+    ids::{Generation, InstanceId},
     instance::{GetInstanceRequest, InstanceRecord, InstanceState},
     manifest::{render_manifests_with_options, ManifestRenderError, RenderManifestRequest},
     materialization::{
@@ -28,7 +28,6 @@ pub struct WakeInstanceRequest {
     pub instance_id: InstanceId,
     pub expected_generation: Generation,
     pub target: MaterializationTarget,
-    pub backend_generation: Option<BackendGeneration>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,15 +226,11 @@ where
             instance: Box::new(instance.clone()),
             source,
         })?;
-    let backend_generation = request
-        .backend_generation
-        .unwrap_or_else(|| BackendGeneration::new(waking_generation.get()));
     let mut pending = RecordMaterializationRequest::new(
         instance.id.clone(),
         waking_generation,
         request.target,
         MaterializationState::Pending,
-        backend_generation,
     );
     pending.rendered_objects = refs;
     pending.exclusivity_keys = keys;
@@ -390,13 +385,7 @@ impl WakeInstanceRequest {
             instance_id,
             expected_generation,
             target,
-            backend_generation: None,
         }
-    }
-
-    pub fn with_backend_generation(mut self, backend_generation: BackendGeneration) -> Self {
-        self.backend_generation = Some(backend_generation);
-        self
     }
 }
 

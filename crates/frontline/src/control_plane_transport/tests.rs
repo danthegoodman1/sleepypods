@@ -12,7 +12,7 @@ use sleepypods_api::{
         proxy_control_plane_client::ProxyControlPlaneClient,
         proxy_control_plane_server::{ProxyControlPlane, ProxyControlPlaneServer},
     },
-    BackendEndpoint, BackendGeneration, BearerToken, Generation, Http01ChallengeKey, InstanceId,
+    BackendEndpoint, BearerToken, Generation, Http01ChallengeKey, InstanceId,
     OptionalBearerTokenInterceptor, RouteHost, RouteKind,
 };
 use tokio::sync::{mpsc, Notify};
@@ -40,7 +40,7 @@ async fn wake_instance_ready_response_maps_through_generated_client() {
                 instance_id: "instance-a".to_owned(),
                 instance_generation: 7,
                 backend_uri: "http://10.0.0.7:8080".to_owned(),
-                backend_generation: 3,
+                projection_generation: Some(3),
             },
         )),
     }));
@@ -60,7 +60,7 @@ async fn wake_instance_ready_response_maps_through_generated_client() {
             instance_id: instance_id("instance-a"),
             generation: Generation::new(7),
             backend: backend("http://10.0.0.7:8080"),
-            backend_generation: Some(BackendGeneration::new(3)),
+            projection_generation: Generation::new(3),
         }
     );
     assert_eq!(
@@ -68,7 +68,6 @@ async fn wake_instance_ready_response_maps_through_generated_client() {
         vec![pb::ProxyWakeInstanceRequest {
             instance_id: "instance-a".to_owned(),
             expected_generation: 7,
-            backend_generation: None,
         }]
     );
 }
@@ -177,7 +176,7 @@ fn rules(id: u64, instance: &str) -> pb::ProxySubscribeResponse {
                         instance_generation: 7,
                         backend_uri: Some("http://10.0.0.7:8080".to_owned()),
                         backend_address: None,
-                        backend_generation: Some(3),
+                        projection_generation: Some(3),
                     }),
                 }],
                 cache_policy: Some(pb::ProxyCachePolicy { ttl_millis: 90_000 }),

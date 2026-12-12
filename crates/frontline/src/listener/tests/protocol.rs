@@ -156,8 +156,8 @@ async fn chain(app_protocol: proxy_core::AppProtocol) -> Chain {
     let sidecar_config = sidecar::runtime::SidecarRuntimeConfig::new(
         sidecar_addr,
         app_addr.port(),
-        InstanceId::new("protocol-test").unwrap(),
-        Generation::new(7),
+        InstanceId::new("instance-a").unwrap(),
+        Generation::new(3),
         sidecar::IdleReportConfig::new(
             Duration::from_secs(3600),
             Duration::from_secs(1),

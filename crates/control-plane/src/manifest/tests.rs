@@ -329,7 +329,11 @@ fn renders_optional_sidecar_mode_env() {
         service["metadata"]["annotations"]["sleepypods.io/backend-scheme"],
         "tcp"
     );
-    assert_env(sidecar_env(&deployment), "SLEEPYPODS_SIDECAR_MODE", "tcp");
+    assert_env(
+        sidecar_env(&deployment),
+        "SLEEPYPODS_SIDECAR_MODE",
+        "managed-tcp",
+    );
 }
 
 #[test]
@@ -696,7 +700,6 @@ spec:
         target: crate::materialization::MaterializationTarget::new("cluster", "apps").unwrap(),
         state: crate::materialization::MaterializationState::Pending,
         backend: None,
-        backend_generation: crate::ids::BackendGeneration::new(1),
         rendered_objects: vec![],
         exclusivity_keys: vec![],
         reconciliation_lease: None,

@@ -12,7 +12,7 @@ use tower::service_fn;
 
 use super::{KubeMaterializerClient, KubeMaterializerClientConfig};
 use crate::{
-    ids::{BackendGeneration, Generation, InstanceId, MaterializationId, WorkloadClassId},
+    ids::{Generation, InstanceId, MaterializationId, WorkloadClassId},
     instance::{InstanceRecord, InstanceState, InstanceValues},
     manifest::{
         render_manifests, ApplyOrder, ContainerPortTemplate, ContainerTemplate, KubernetesObject,
@@ -51,7 +51,6 @@ fn plan() -> ProjectionPlan {
         target: MaterializationTarget::new("cluster", "apps").unwrap(),
         state: MaterializationState::Pending,
         backend: None,
-        backend_generation: BackendGeneration::new(1),
         rendered_objects: vec![],
         exclusivity_keys: vec![],
         reconciliation_lease: None,
@@ -690,7 +689,6 @@ async fn legacy_and_raw_storage_cleanup_refuses_before_any_pvc_delete() {
             target: MaterializationTarget::new("cluster", "apps").unwrap(),
             state: MaterializationState::Deleting,
             backend: None,
-            backend_generation: BackendGeneration::new(1),
             rendered_objects: vec![],
             exclusivity_keys: vec![],
             reconciliation_lease: None,

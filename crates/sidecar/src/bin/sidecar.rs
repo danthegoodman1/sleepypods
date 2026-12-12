@@ -100,7 +100,7 @@ async fn run_with_connection(
                     )
                     .await
                 }
-                SidecarRuntimeMode::Tcp => {
+                SidecarRuntimeMode::Tcp | SidecarRuntimeMode::ManagedTcp => {
                     serve_tcp_listener_with_idle(
                         proxy_listener,
                         env.runtime,
@@ -268,7 +268,8 @@ impl EnvConfig {
             drain_grace_timeout,
         )?
         .with_resource_config(resources)
-        .with_app_protocol(app_protocol);
+        .with_app_protocol(app_protocol)
+        .with_managed_tcp(runtime_mode == SidecarRuntimeMode::ManagedTcp);
 
         Ok(Self {
             runtime,
@@ -287,6 +288,7 @@ impl EnvConfig {
 enum SidecarRuntimeMode {
     Http,
     Tcp,
+    ManagedTcp,
 }
 
 impl SidecarRuntimeMode {
@@ -301,6 +303,7 @@ impl SidecarRuntimeMode {
         match value.as_str() {
             "http" => Ok(Self::Http),
             "tcp" => Ok(Self::Tcp),
+            "managed-tcp" => Ok(Self::ManagedTcp),
             _ => Err(InvalidSidecarRuntimeMode(value)),
         }
     }
@@ -373,7 +376,7 @@ impl std::fmt::Display for InvalidSidecarRuntimeMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "SLEEPYPODS_SIDECAR_MODE must be either http or tcp, got {:?}",
+            "SLEEPYPODS_SIDECAR_MODE must be http, tcp or managed-tcp, got {:?}",
             self.0
         )
     }

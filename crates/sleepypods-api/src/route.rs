@@ -1,7 +1,7 @@
 use std::{error::Error, fmt, time::Duration};
 
 use crate::{
-    ids::{BackendGeneration, Generation, InstanceId, RouteBindingId},
+    ids::{Generation, InstanceId, RouteBindingId},
     instance::InstanceState,
     materialization::{BackendEndpoint, MaterializationTarget},
 };
@@ -152,7 +152,7 @@ pub struct RouteEntry {
     /// The ready backend: its Service address, and its Pod address when the
     /// control plane recorded one.
     pub backend: Option<BackendEndpoint>,
-    pub backend_generation: Option<BackendGeneration>,
+    pub projection_generation: Option<Generation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -397,7 +397,7 @@ mod tests {
             instance_state: InstanceState::Running,
             instance_generation: Generation::new(7),
             backend: None,
-            backend_generation: None,
+            projection_generation: None,
         }
     }
 

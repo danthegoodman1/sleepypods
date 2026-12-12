@@ -8,10 +8,7 @@ use tokio_postgres::Row;
 
 use crate::{
     http01::{Http01ChallengeKey, Http01ChallengeRecord},
-    ids::{
-        BackendGeneration, Generation, InstanceId, MaterializationId, RouteBindingId,
-        WorkloadClassId,
-    },
+    ids::{Generation, InstanceId, MaterializationId, RouteBindingId, WorkloadClassId},
     instance::{InstanceRecord, InstanceState, InstanceValues},
     manifest::ManifestTemplate,
     materialization::{
@@ -140,7 +137,6 @@ pub(crate) fn materialization_from_row(row: &Row) -> StoreResult<Materialization
     let state: String = row.get("state");
     let backend_uri: Option<String> = row.get("backend_uri");
     let backend_address: Option<String> = row.get("backend_address");
-    let backend_generation: i64 = row.get("backend_generation");
     let rendered_objects: Value = row.get("rendered_objects");
     let exclusivity_keys: Value = row.get("exclusivity_keys");
     let reconcile_owner: Option<String> = row.get("reconcile_owner");
@@ -156,7 +152,6 @@ pub(crate) fn materialization_from_row(row: &Row) -> StoreResult<Materialization
         target: MaterializationTarget::new(cluster_id, namespace).map_err(invalid_stored_data)?,
         state: materialization_state_from_db(&state)?,
         backend: backend_endpoint_from_row(backend_uri, backend_address)?,
-        backend_generation: backend_generation_from_i64(backend_generation)?,
         rendered_objects: rendered_objects_from_json(rendered_objects)?,
         exclusivity_keys: rendered_exclusivity_keys_from_json(exclusivity_keys)?,
         reconciliation_lease: reconcile_owner
@@ -503,12 +498,6 @@ pub(crate) fn generation_to_i64(value: Generation) -> StoreResult<i64> {
         .map_err(|_| StoreError::invalid_argument("generation does not fit in Postgres bigint"))
 }
 
-pub(crate) fn backend_generation_to_i64(value: BackendGeneration) -> StoreResult<i64> {
-    i64::try_from(value.get()).map_err(|_| {
-        StoreError::invalid_argument("backend generation does not fit in Postgres bigint")
-    })
-}
-
 pub(crate) fn unix_millis_from_system_time(value: SystemTime) -> StoreResult<i64> {
     match value.duration_since(UNIX_EPOCH) {
         Ok(duration) => i64::try_from(duration.as_millis())
@@ -592,12 +581,6 @@ pub(crate) fn generation_from_i64(value: i64) -> StoreResult<Generation> {
     u64::try_from(value)
         .map(Generation::new)
         .map_err(|_| StoreError::internal(format!("stored generation {value} is invalid")))
-}
-
-pub(crate) fn backend_generation_from_i64(value: i64) -> StoreResult<BackendGeneration> {
-    u64::try_from(value)
-        .map(BackendGeneration::new)
-        .map_err(|_| StoreError::internal(format!("stored backend generation {value} is invalid")))
 }
 
 fn system_time_from_unix_millis(value: i64) -> StoreResult<SystemTime> {

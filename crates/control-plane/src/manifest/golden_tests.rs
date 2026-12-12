@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     auth::BearerToken,
-    ids::{BackendGeneration, Generation, InstanceId, MaterializationId, WorkloadClassId},
+    ids::{Generation, InstanceId, MaterializationId, WorkloadClassId},
     instance::{InstanceRecord, InstanceState},
     materialization::{MaterializationRecord, MaterializationState, MaterializationTarget},
     projection::ProjectionPlan,
@@ -128,7 +128,6 @@ fn assert_golden(name: &str, template: &ManifestTemplate, options: RenderManifes
         target: MaterializationTarget::new("cluster-a", NAMESPACE).expect("valid target"),
         state: MaterializationState::Pending,
         backend: None,
-        backend_generation: BackendGeneration::new(1),
         rendered_objects: Vec::new(),
         exclusivity_keys: Vec::new(),
         reconciliation_lease: None,

@@ -628,7 +628,6 @@ where
             materialization.instance_generation,
             materialization.target.clone(),
             backend,
-            materialization.backend_generation,
         );
         let request = CompleteWakeReconciliationRequest::new(
             materialization.id.clone(),

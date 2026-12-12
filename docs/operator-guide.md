@@ -905,15 +905,17 @@ Service.
   the Service ClusterIP and the ready endpoint's Pod address as the backend.
   Frontline connects to the Pod address first, so the first request does not
   wait for kube-proxy to program the Service; a frontline that cannot reach Pod
-  addresses spends at most 250 ms on one attempt per backend generation and
+  addresses spends at most 250 ms on one attempt per route revision and
   then uses the Service. The frontline
   waits within its bounded routing deadline until authoritative updates report a
   ready backend, preserving the first cold request through the asynchronous wake.
-  The optional `backend_generation` request is a minimum; acceptance allocates a
-  value strictly newer than the prior materialization, including deleted rows.
+  The control plane allocates the projection generation from the instance
+  revision. Frontline verifies the ID and projection on every new connection,
+  including Service connections and SNI passthrough. See the
+  [connection protocol](proxy-protocol-contract.md#pod-address-first).
 - Wake during drain: before the drain deadline, the wake returns the instance
   to `Running` on the same Pod and projection generation, with a new instance
-  generation and backend generation, and the activation floor restarts from
+  generation. The activation floor restarts from
   that moment. After the deadline, the API durably queues the next incarnation
   while the instance remains `Draining`; finishing cleanup and promoting the
   queued wake are one transaction. Delete cancels the queued wake in its

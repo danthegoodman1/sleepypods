@@ -55,11 +55,11 @@ Repeat the address swap with a different ID, a newer projection of the same ID, 
 
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
-| Incomplete | Scope | 1A — One managed target | Missing required projection in both protobuf replies and pool keys. |
-| Incomplete | Work | 1B — Verify every connection | Missing common connector, TCP sidecar handling and updated [wire contract](proxy-protocol-contract.md). |
-| Incomplete | Work | 1C — Server-owned freshness | Missing versioned API, schema and rollout covering previous maximum values. |
-| Incomplete | Test | Address reuse and lifecycle | Missing [listener regressions](../crates/frontline/src/listener/tests/pod_route.rs) and Postgres lifecycle cases. |
-| Incomplete | Gate | Isolation and successful fallback | Missing zero-byte assertions, kind protocol results and warm/cold latency comparison. |
+| Complete | Scope | 1A — One managed target | `ReadyBackend` carries required instance, projection and revision fields. `PodRoute::origin` isolates the Hyper pools by those fields and addresses. |
+| Complete | Work | 1B — Verify every connection | `read_instance_claim`, `PodRoute::verify` and the [v2 wire contract](proxy-protocol-contract.md#pod-address-first) cover Pod and Service setup. Managed TCP consumes the claim before connecting to the app. |
+| Complete | Work | 1C — Server-owned freshness | Reserved the legacy wake floor and ready endpoint tags. `baseline-managed-backends` removes the counter. The store contract describes coordinated deployment. |
+| Complete | Test | Address reuse and lifecycle | The listener matrix rejected stale Pod, fallback and Service-only targets. The managed TCP test rejected old versions and mismatches. The 46-test Postgres gate passed with the maximum retired wake floor. |
+| In Progress | Gate | Isolation and successful fallback | Listener tests verified zero app requests on a mismatch and successful fallback. Missing deployed protocol and load results. |
 
 ## Phase 2 — Bind recovery actions to the inspected owner
 

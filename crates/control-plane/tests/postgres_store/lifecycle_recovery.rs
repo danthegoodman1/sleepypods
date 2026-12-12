@@ -85,7 +85,6 @@ async fn wake(
     .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
         instance_id: instance.id.as_str().to_owned(),
         expected_generation: instance.generation.get(),
-        backend_generation: None,
     }))
     .await?
     .into_inner())
@@ -828,10 +827,7 @@ async fn postgres_wake_during_drain_grace_revives_the_projection() -> TestResult
             Some(POD_ADDRESS),
             "the Pod is the same one, so its address stands"
         );
-        assert_eq!(
-            projection.backend_generation.get(),
-            awake.materialization.backend_generation.get() + 1
-        );
+        assert!(projection.instance_generation > awake.materialization.instance_generation);
         assert_eq!(projection.rendered_objects, awake.materialization.rendered_objects);
         assert_eq!(intents().await?, 0);
         assert!(
