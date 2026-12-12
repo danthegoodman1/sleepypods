@@ -495,6 +495,20 @@ pub(crate) async fn complete_wake_reconciliation(
         .await);
     };
     let instance = instance_from_row(&row)?;
+    // The instance update above took the first lock. Wait for the second
+    // before evaluating either time guard. A WHERE condition on an UPDATE
+    // alone can be evaluated before a competing row lock is released.
+    let locked = sql::query_opt(
+        &transaction,
+        "SELECT materialization_id FROM materializations WHERE materialization_id = $1 FOR UPDATE",
+        &[&lease.materialization_id],
+    )
+    .await?;
+    if locked.is_none() {
+        return Err(StoreError::NotFound {
+            resource: "materialization",
+        });
+    }
     let Some(row) = sql::query_opt(
         &transaction,
         "
@@ -517,6 +531,7 @@ pub(crate) async fn complete_wake_reconciliation(
             AND reconcile_owner = $7
             AND reconcile_attempt = $8
             AND reconcile_lease_expires_at_unix_millis > (extract(epoch from clock_timestamp()) * 1000)::bigint
+            AND operation_deadline_unix_millis > (extract(epoch from clock_timestamp()) * 1000)::bigint
             AND backend_generation <= $12
         RETURNING materialization_id, instance_id, instance_generation, projection_generation, cluster_id,
             namespace, state, backend_uri, backend_address, backend_generation, rendered_objects,
@@ -745,6 +760,7 @@ impl ReconciliationLease<'_> {
             client,
             "
             SELECT reconcile_owner, reconcile_attempt,
+                operation_deadline_unix_millis <= (extract(epoch from clock_timestamp()) * 1000)::bigint AS expired,
                 reconcile_lease_expires_at_unix_millis > (extract(epoch from clock_timestamp()) * 1000)::bigint AS live
             FROM materializations
             WHERE materialization_id = $1
@@ -779,6 +795,11 @@ impl ReconciliationLease<'_> {
         if !row.get::<_, Option<bool>>("live").unwrap_or(false) {
             return Err(StoreError::LeaseConflict {
                 message: "materialization reconciliation lease is expired".to_owned(),
+            });
+        }
+        if self.state == MaterializationState::Pending && row.get::<_, bool>("expired") {
+            return Err(StoreError::LeaseConflict {
+                message: "wake operation deadline expired".into(),
             });
         }
         Ok(())

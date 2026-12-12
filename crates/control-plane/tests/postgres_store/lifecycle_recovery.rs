@@ -558,6 +558,13 @@ async fn postgres_cleanup_retries_until_it_succeeds_and_a_failed_wake_ends() -> 
         let claimed = claim_next(&store, MaterializationState::Pending, &wake_target, "driver", LEASE)
             .await?
             .ok_or("the wake is due")?;
+        let completion = CompleteWakeReconciliationRequest::new(
+            claimed.id.clone(), "driver", claimed.reconciliation_lease.as_ref().unwrap().attempt,
+            complete_for_reconciled_pending(&pending, "http://10.0.0.1:80"),
+        );
+        let late = store.complete_wake_reconciliation(completion).await;
+        assert!(matches!(late, Err(StoreError::LeaseConflict { ref message }) if message.contains("deadline")), "{late:?}");
+        assert_eq!(instance(&store, &pending.instance_id).await?.state, InstanceState::Waking);
         assert!(fail(&claimed, false).await?);
         assert_eq!(
             instance(&store, &pending.instance_id).await?.state,
@@ -928,6 +935,40 @@ async fn postgres_completions_and_deletion_share_one_lock_order() -> TestResult 
         )
         .await?;
         let locker_task = tokio::spawn(connection);
+        // A plain row lock (no update) must not let a pre-wait clock
+        // authorize a completion once either budget has run out.
+        for (name, column, lock) in [
+            ("wake-budget", "operation_deadline_unix_millis", "SELECT 1 FROM instances WHERE instance_id = $1 FOR UPDATE"),
+            ("wake-lease", "reconcile_lease_expires_at_unix_millis", "SELECT 1 FROM materializations WHERE instance_id = $1 FOR UPDATE"),
+            ("wake-expiry", "operation_deadline_unix_millis", "SELECT 1 FROM materializations WHERE instance_id = $1 FOR UPDATE"),
+        ] {
+            let tgt = target(name);
+            let pending = accepted(&store, &class, &tgt, name).await?;
+            let claimed = claim_next(&store, MaterializationState::Pending, &tgt, "driver", LEASE).await?.unwrap();
+            let request = CompleteWakeReconciliationRequest::new(
+                claimed.id.clone(), "driver", claimed.reconciliation_lease.as_ref().unwrap().attempt,
+                complete_for_reconciled_pending(&pending, "http://10.0.0.1:80"),
+            );
+            raw.execute(&format!("UPDATE materializations SET {column} = (extract(epoch from clock_timestamp()) * 1000)::bigint + 500 WHERE materialization_id = $1"), &[&claimed.id.as_str()]).await?;
+            let holder = locker.transaction().await?;
+            holder.query_one(lock, &[&name]).await?;
+            let waiting_store = store.clone();
+            let job = tokio::spawn(async move { waiting_store.complete_wake_reconciliation(request).await });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let row = raw.query_one(
+                        "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock')",
+                        &[&sessions],
+                    ).await.unwrap();
+                    if row.get::<_,bool>(0) { break; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await?;
+            tokio::time::sleep(Duration::from_millis(510)).await;
+            holder.rollback().await?;
+            assert!(matches!(job.await?, Err(StoreError::LeaseConflict { .. })));
+            assert_eq!(instance(&store, &pending.instance_id).await?.state, InstanceState::Waking);
+        }
         for completion in ["complete-wake", "finalize-sleep", "mark-deleted"] {
             for deletion_first in [false, true] {
                 let name = format!("order-{completion}-{deletion_first}");

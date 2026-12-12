@@ -155,11 +155,11 @@ Hold each database lock across lease or deadline expiry, compare with a timely c
 
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
-| Incomplete | Scope | 4A — Durable deadline | Missing post-lock time check and atomic expiry handling. |
-| Incomplete | Work | 4B — Stop pending steps | Missing cancellation checks around final inspection and retries. |
-| Incomplete | Work | 4C — Fair finalization | Missing due-time check independent of the selected event. |
-| Incomplete | Test | Expiry, shutdown and sustained load | Missing Postgres lock races and paused-clock [reconciler cases](../crates/control-plane/src/reconciler/tests.rs). |
-| Incomplete | Gate | Timely wake and deletion | Missing state, retained-key and batch progress assertions plus restart results. |
+| Complete | Scope | 4A — Durable deadline | `complete_wake_reconciliation` acquires both locks before its guarded update. `postgres_completions_and_deletion_share_one_lock_order` crossed all three lock/expiry combinations. |
+| Complete | Work | 4B — Stop pending steps | `reconcile_pending` uses the fenced inspector and checks cancellation on each completion attempt. |
+| Complete | Work | 4C — Fair finalization | `run_until_shutdown` checks due time before each scan. `continuous_signals_cannot_starve_deletion_batches` drained 96 deletions alongside a wake. |
+| Complete | Test | Expiry, shutdown and sustained load | 35 reconciler tests passed. `postgres_cleanup_retries_until_it_succeeds_and_a_failed_wake_ends` rejected late completion and verified subsequent failure cleanup. |
+| In Progress | Gate | Timely wake and deletion | Postgres lock and paused-clock progress checks passed. Missing deployed restart results. |
 
 ## Phase 5 — Keep admitted requests alive through subscription churn
 

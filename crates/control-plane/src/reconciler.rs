@@ -284,14 +284,19 @@ where
         let mut jobs = JoinSet::new();
         let mut active = HashMap::new();
         let mut work = crate::runtime_work::lifecycle_work();
-        let mut ticker =
-            tokio::time::interval(self.interval_with_jitter().max(Duration::from_millis(10)));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let interval = self.interval_with_jitter().max(Duration::from_millis(10));
+        let mut next_scan = tokio::time::Instant::now();
         let mut store_failures = 0_u32;
-        let mut periodic = true;
         loop {
             if *shutdown.borrow() {
                 break;
+            }
+            // A busy stream of signals or completed jobs can win every select.
+            // Account for the timer here even when it did not wake the driver.
+            let now = tokio::time::Instant::now();
+            let periodic = now >= next_scan || store_failures != 0;
+            if periodic {
+                next_scan = now + interval;
             }
             let scan_started = Instant::now();
             match self
@@ -310,7 +315,6 @@ where
                     self.record_outcome("scan", Outcome::Error, Some(&error.to_string()));
                 }
             }
-            periodic = false;
             let backoff = store_backoff(self.config.interval, store_failures);
             tokio::select! {
                 biased;
@@ -326,13 +330,9 @@ where
                     active.remove(&id);
                 }
                 // A signal says nothing about a failing store's recovery.
-                _ = tokio::time::sleep(backoff.unwrap_or_default()), if backoff.is_some() => {
-                    periodic = true;
-                }
+                _ = tokio::time::sleep(backoff.unwrap_or_default()), if backoff.is_some() => {}
                 _ = work.changed(), if backoff.is_none() => {}
-                _ = ticker.tick(), if backoff.is_none() => {
-                    periodic = true;
-                }
+                _ = tokio::time::sleep_until(next_scan), if backoff.is_none() => {}
             }
         }
         cancelled.cancel();
@@ -605,7 +605,10 @@ where
         let backend = self
             .wait_for_projection_readiness_observed(&projection_plan, lease)
             .await?;
-        let observations = self.inspect_projection_observed(&projection_plan).await?;
+        let observations = ProjectionReconciler::new(&self.fenced_materializer(lease))
+            .inspect(&projection_plan)
+            .await
+            .map_err(MaterializationReconcileError::Projection)?;
         ProjectionReconciler::new(&self.materializer)
             .reject_unowned(&observations)
             .map_err(MaterializationReconcileError::Projection)?;
@@ -636,7 +639,16 @@ where
             complete,
         );
         lease
-            .retry(|| self.store.complete_wake_reconciliation(request.clone()))
+            .retry(|| async {
+                if self.cancellation.is_cancelled() {
+                    return Err(StoreError::LeaseConflict {
+                        message: "wake cancelled before completion".into(),
+                    });
+                }
+                self.store
+                    .complete_wake_reconciliation(request.clone())
+                    .await
+            })
             .await
             .map_err(MaterializationReconcileError::Store)?;
         Ok(())
@@ -715,16 +727,6 @@ where
             .await
             .map(|_| ())
             .map_err(MaterializationReconcileError::Store)
-    }
-
-    async fn inspect_projection_observed(
-        &self,
-        plan: &ProjectionPlan,
-    ) -> Result<Vec<crate::projection::ProjectionObservation>, MaterializationReconcileError> {
-        ProjectionReconciler::new(&self.materializer)
-            .inspect(plan)
-            .await
-            .map_err(MaterializationReconcileError::Projection)
     }
 
     async fn apply_projection_observed(
