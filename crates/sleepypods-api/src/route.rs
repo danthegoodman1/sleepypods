@@ -182,6 +182,8 @@ pub struct InvalidRouteHost {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InvalidPathPrefix {
+    /// PostgreSQL text cannot represent a NUL byte.
+    Nul,
     /// The prefix does not start with `/`.
     Relative(String),
     /// The prefix is longer than [`MAX_ROUTE_PATH_BYTES`].
@@ -292,6 +294,9 @@ impl PathPrefix {
         if value.len() > MAX_ROUTE_PATH_BYTES {
             return Err(InvalidPathPrefix::TooLong);
         }
+        if value.contains('\0') {
+            return Err(InvalidPathPrefix::Nul);
+        }
         Ok(Self(value))
     }
 
@@ -342,6 +347,7 @@ impl Error for InvalidRouteHost {}
 impl fmt::Display for InvalidPathPrefix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Nul => write!(f, "route path prefix contains a NUL byte"),
             Self::Relative(value) => write!(f, "route path prefix {value:?} must start with /"),
             Self::TooLong => write!(f, "route path prefix exceeds {MAX_ROUTE_PATH_BYTES} bytes"),
         }
@@ -446,6 +452,11 @@ mod tests {
             error.reason(),
             "route host wildcard is only allowed as a leading wildcard suffix"
         );
+    }
+
+    #[test]
+    fn path_prefix_rejects_a_nul_before_postgres_encoding() {
+        assert_eq!(PathPrefix::new("/a\0b"), Err(InvalidPathPrefix::Nul));
     }
 
     #[test]

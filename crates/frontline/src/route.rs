@@ -801,7 +801,7 @@ struct Recovery<W> {
     key: HostKey,
     host: RouteHost,
     stale_version: Option<u64>,
-    reply: FlightReply<W>,
+    waiters: Vec<FlightReply<W>>,
 }
 
 /// One host being resolved.
@@ -1224,13 +1224,24 @@ where
         }
         if self.pending.len() >= MAX_ROUTE_FLIGHTS {
             if recovering {
-                self.recovery.retain(|r| !r.reply.is_closed());
-                if !reply.is_closed() {
+                self.prune_recovery();
+                if reply.is_closed() {
+                    return;
+                }
+                // Join an existing recovery without using another queue
+                // position or waiting for a second free lookup slot.
+                if let Some(queued) = self
+                    .recovery
+                    .iter_mut()
+                    .find(|r| r.key == key && r.stale_version == stale_version)
+                {
+                    queued.waiters.push(reply);
+                } else {
                     self.recovery.push_back(Recovery {
                         key,
                         host,
                         stale_version,
-                        reply,
+                        waiters: vec![reply],
                     });
                 }
                 return;
@@ -1243,19 +1254,28 @@ where
         self.start_flight(key, host, vec![reply]);
     }
 
+    fn prune_recovery(&mut self) {
+        self.recovery.retain_mut(|queued| {
+            queued.waiters.retain(|reply| !reply.is_closed());
+            !queued.waiters.is_empty()
+        });
+    }
+
     fn resume_recovery(&mut self) {
         while self.pending.len() < MAX_ROUTE_FLIGHTS {
             let Some(waiting) = self.recovery.pop_front() else {
                 break;
             };
-            if !waiting.reply.is_closed() {
-                self.on_resolve(
-                    waiting.key,
-                    waiting.host,
-                    waiting.stale_version,
-                    true,
-                    waiting.reply,
-                );
+            for reply in waiting.waiters {
+                if !reply.is_closed() {
+                    self.on_resolve(
+                        waiting.key.clone(),
+                        waiting.host.clone(),
+                        waiting.stale_version,
+                        true,
+                        reply,
+                    );
+                }
             }
         }
     }
@@ -1441,7 +1461,7 @@ where
     }
 
     fn maintain(&mut self) {
-        self.recovery.retain(|r| !r.reply.is_closed());
+        self.prune_recovery();
         let displaced = self.table.expire(clock(), EXPIRY_BATCH);
         self.release(displaced);
 

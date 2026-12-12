@@ -173,6 +173,7 @@ mod tests {
             "app.example.test".into(),
             "/smoke".into(),
             "/cold".into(),
+            "http://127.0.0.1:2".into(),
             "http://127.0.0.1:1".into(),
             "http://127.0.0.1:1".into(),
             stats.clone(),

@@ -10,9 +10,14 @@ the request path; `HostRules` in `sleepypods-api` holds that ranking for both
 sides, and a property test checks it against Postgres for random binding sets.
 A host with more than 256 applicable bindings is refused. Route creation keeps
 every name within that count and a 1 MiB budget of rule bytes: it checks the
-rule sets a new binding joins after its insert, while it holds a
-transaction-scoped advisory lock on route bindings, so concurrent creates take
-turns and other writers do not wait for them. An uncommitted concurrent
+final rule sets after inserting the entire bundle in one statement. Single
+and bundled creates acquire the same transaction-scoped advisory lock before
+inserting any binding. A subsequent statement for each affected protocol
+reads a fresh snapshot, grouping counts and bytes by host and host kind.
+Exact names need their own bindings and wildcard ancestors. A new wildcard
+also needs the names below it, including unbound names beneath nested
+wildcards. A limit violation rolls back the whole transaction, including
+the instance and unpublished change records. An uncommitted concurrent
 deletion leaves the old complete snapshot visible; once the deletion commits,
 the rule set is empty. This is snapshot consistency, with no promise
 that a returned backend stays live after the query completes. The rule sets the

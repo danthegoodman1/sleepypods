@@ -566,6 +566,35 @@ async fn passthrough_setup_timeout_and_cancellation_do_not_redial() {
 }
 
 #[tokio::test]
+async fn passthrough_withholds_clienthello_from_a_reused_service() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ready = ready_backend(format!("tcp://{}", listener.local_addr().unwrap()));
+    let (mut client, proxy_side) = io::duplex(4096);
+    client
+        .write_all(&client_hello(Some(sni_extension(b"db.example.com"))))
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+    let adapter = FrontlineTlsAdapter::new(TlsCertificateStore::disabled());
+    let wrong_sidecar = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut query = [0; b"\0sleepypods-query/2 instance-a 11\n".len()];
+        stream.read_exact(&mut query).await.unwrap();
+        assert_eq!(&query, b"\0sleepypods-query/2 instance-a 11\n");
+        stream
+            .write_all(b"\0sleepypods-ready/2 instance-a 12\n")
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        let mut leaked = Vec::new();
+        stream.read_to_end(&mut leaked).await.unwrap();
+        assert!(leaked.is_empty());
+    };
+    let (result, ()) = tokio::join!(passthrough(&adapter, &ready, proxy_side), wrong_sidecar);
+    assert!(result.is_err());
+}
+
+#[tokio::test]
 async fn passthrough_does_not_replay_after_clienthello_dispatch() {
     use std::time::Duration;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

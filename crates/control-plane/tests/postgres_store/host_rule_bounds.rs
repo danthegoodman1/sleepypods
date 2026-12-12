@@ -272,3 +272,132 @@ async fn concurrent_creates_leave_a_name_within_its_rule_limit() -> TestResult {
     })
     .await
 }
+
+#[tokio::test]
+async fn overlapping_bundles_share_one_limit_and_only_the_winner_reaches_the_outbox() -> TestResult
+{
+    use super::lifecycle_recovery::{class, with_store};
+    with_store(|store, raw| async move {
+        let class = class(&store, "bundle-race").await?;
+        let host = "app.deep.example.com";
+        let existing = (0..MAX_HOST_RULES - 2)
+            .map(|i| http_identity(host, Some(&format!("/item/{i}"))))
+            .collect();
+        store
+            .create_instance(create_instance_request(
+                "seed",
+                class.reference.clone(),
+                existing,
+            ))
+            .await?;
+        let bundle = |id: &str| {
+            create_instance_request(
+                id,
+                class.reference.clone(),
+                vec![
+                    wildcard_http("example.com", &format!("/{id}/root")),
+                    wildcard_http("deep.example.com", &format!("/{id}/nested")),
+                    sni_identity(&format!("{id}.example.com")),
+                ],
+            )
+        };
+        let (a, b) = (bundle("left"), bundle("right"));
+        let (left, right) = tokio::join!(
+            store.create_instance(a.clone()),
+            store.create_instance(b.clone())
+        );
+        let (winner, loser, rejected) = match (left, right) {
+            (Ok(_), Err(error)) => (a, b, error),
+            (Err(error), Ok(_)) => (b, a, error),
+            results => panic!("expected exactly one bundle to commit, got {results:?}"),
+        };
+        assert_refused::<()>(Err(rejected), "more than 256 route rules");
+        assert_eq!(rule_count(&store, host).await?, MAX_HOST_RULES);
+        assert_eq!(rule_count(&store, "other.deep.example.com").await?, 2);
+        assert!(store
+            .get_instance(GetInstanceRequest::new(loser.instance_id.clone()))
+            .await?
+            .is_none());
+
+        // Replays never publish the same change twice. Neither the failed
+        // capacity check nor a duplicate ID can publish a partial bundle.
+        store.create_instance(winner.clone()).await?;
+        let mut duplicate = loser.clone();
+        duplicate.route_bindings[1].id = duplicate.route_bindings[0].id.clone();
+        assert!(matches!(
+            store.create_instance(duplicate).await,
+            Err(StoreError::AlreadyExists { .. })
+        ));
+        let rows = raw
+            .query(
+                "SELECT revision, payload->>'instance_id', payload->>'route_binding_id'
+             FROM route_change_outbox WHERE payload->>'instance_id' IN ('left','right')
+             ORDER BY revision",
+                &[],
+            )
+            .await?;
+        assert_eq!(rows.len(), winner.route_bindings.len() + 1);
+        let start = rows[0].get::<_, i64>(0);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row.get::<_, i64>(0), start + index as i64);
+            assert_eq!(row.get::<_, &str>(1), winner.instance_id.as_str());
+            let binding_id = row.get::<_, Option<&str>>(2);
+            assert_eq!(
+                binding_id,
+                index
+                    .checked_sub(1)
+                    .map(|i| winner.route_bindings[i].id.as_str())
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn mixed_bundles_match_the_reference_for_exact_and_unbound_hosts() -> TestResult {
+    with_store(|store, class| async move {
+        let routes = vec![
+            wildcard_http("test_site.example", "/root"),
+            wildcard_http("deep.test_site.example", "/nested"),
+            http_identity("app.deep.test_site.example", Some("/exact")),
+            http_identity("deep.test_site.example", None),
+            sni_identity("app.deep.test_site.example"),
+            RouteIdentity::Sni {
+                host: RouteHost::wildcard_suffix("test_site.example")?,
+            },
+        ];
+        store
+            .create_instance(create_instance_request("mixed", class, routes.clone()))
+            .await?;
+        for host in [
+            "test_site.example",
+            "deep.test_site.example",
+            "app.deep.test_site.example",
+            "unbound.deep.test_site.example",
+            "app.deep.testXsite.example",
+        ] {
+            let host = RouteHost::exact(host)?;
+            for kind in [RouteKind::Http, RouteKind::Sni] {
+                let rules = store
+                    .resolve_host_rules(ResolveHostRulesRequest::new(
+                        kind,
+                        host.clone(),
+                        MaterializationTarget::new("test", "apps")?,
+                    ))
+                    .await?;
+                let expected: Vec<_> = routes
+                    .iter()
+                    .filter(|route| route.applies_to(kind, host.as_str()))
+                    .collect();
+                assert_eq!(rules.rules().len(), expected.len());
+                assert!(rules
+                    .rules()
+                    .iter()
+                    .all(|rule| expected.contains(&&rule.identity)));
+            }
+        }
+        Ok(())
+    })
+    .await
+}

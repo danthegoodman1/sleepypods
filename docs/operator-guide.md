@@ -593,8 +593,8 @@ A route host is an ASCII DNS name or IPv4 address without a port or path, at
 most 253 characters long. Each dot-separated label has 1 to 63 letters, digits,
 hyphens or underscores and starts and ends without a hyphen. The control plane
 lowercases the host and rejects any other form with `InvalidArgument`, so every
-stored route names a host a request can carry. A path prefix starts with `/`
-and is at most 4,096 bytes, the longest path frontline routes.
+stored route names a host a request can carry. A path prefix starts with `/`,
+contains no NUL bytes and is at most 4,096 bytes, the longest path frontline routes.
 
 Workload class and route binding IDs must be nonblank, contain no NUL
 bytes and fit in 1,024 UTF-8 bytes. Cluster ID and target namespace together
@@ -968,7 +968,11 @@ empty database at startup and refuses a database an earlier schema created;
 start a deployment from an earlier schema on an empty database and recreate
 its classes, instances, routes and certificates. Stop every control-plane
 writer and settle its in-flight Kubernetes requests before the new controller
-starts; mixed old and new lifecycle drivers are unsupported.
+starts. Retire old proxies and cached routes and stop old projections before
+reusing identities. Regenerate operator clients for the materialization
+guard, and deploy matching Frontline, control-plane and sidecar images.
+Managed connections use the [v2 handshake](proxy-protocol-contract.md#pod-address-first).
+Mixed deployments are unsupported.
 
 `DeleteInstance` requires `expected_generation` and answers `accepted` once
 deletion is durable. Poll `GetInstance` for completion instead of repeating the

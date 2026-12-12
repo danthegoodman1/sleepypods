@@ -6,7 +6,7 @@ SleepyPods runs many single-tenant workloads on Kubernetes and keeps only the aw
 
 Three Rust services do the work. The control plane keeps lifecycle state in Postgres and drives Kubernetes. Frontline, an always-on proxy, routes by Host, path prefix or TLS SNI and wakes cold instances. A sidecar in each workload Pod proxies its traffic and reports when it goes idle. Frontline serves warm routes from a local cache without calling the control plane. On kind at `720a51f`, the control plane added 134 ms mean to a stateless cold start beyond the Pod's own startup, and 96 ms with a PVC.
 
-The [improvement plan](docs/improvement-plan.md) records each change since the original validation, with its tests and measurements. The [integration evidence](https://github.com/danthegoodman1/sleepypods/blob/1a472fd/docs/review-evidence/final-integration/README.md) records the original validation's deployed gates, measurements and limits at `1a472fd`. The [operator guide](docs/operator-guide.md) covers the API, deployment and upgrades.
+The [architecture review](docs/architecture-review-plan.md) tracks the current changes, tests and measurements. The [integration evidence](https://github.com/danthegoodman1/sleepypods/blob/1a472fd/docs/review-evidence/final-integration/README.md) records the original validation's deployed gates, measurements and limits at `1a472fd`. The [operator guide](docs/operator-guide.md) covers the API, deployment and upgrades.
 
 **Status: experimental.** SleepyPods passes its kind gates and its PostgreSQL conformance suite, and has run in tests and benchmarks only.
 
@@ -182,7 +182,7 @@ The control plane renders each sidecar's configuration into its Pod. Each worklo
 - [Postgres store contract](docs/postgres-store-contract.md): route resolution, lifecycle transactions, lease fencing and ordered change notifications.
 - [Proxy hot-path budgets](docs/proxy-hot-path-budgets.md): benchmarks, load smokes and their regression thresholds.
 - [Contributor and agent guide](docs/contributor-guide.md): the repo map, invariants and the gate each kind of change needs.
-- [Improvement plan](docs/improvement-plan.md): the current status ledger, with each item's tests and measurements.
+- The [architecture review plan](docs/architecture-review-plan.md) records the current work and its measurements. The [improvement plan](docs/improvement-plan.md) covers the preceding release.
 - [Codebase review and remediation plan](docs/review-remediation-plan.md), [development plan](docs/development-plan.md) and [dynamic certificate delivery plan](docs/dynamic-certificates-plan.md): earlier milestone history.
 - [Integration evidence](https://github.com/danthegoodman1/sleepypods/blob/1a472fd/docs/review-evidence/final-integration/README.md): the original validation's deployed gates, measurements and limits, with logs, at `1a472fd`.
 

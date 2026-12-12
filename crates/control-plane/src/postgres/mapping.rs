@@ -31,15 +31,6 @@ pub(crate) struct RouteBindingRow {
     pub identity: RouteIdentity,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RouteIdentityParts {
-    pub key: String,
-    pub identity_kind: &'static str,
-    pub host_kind: &'static str,
-    pub host: String,
-    pub path_prefix: Option<String>,
-}
-
 pub(crate) fn workload_class_version_from_row(row: &Row) -> StoreResult<WorkloadClassVersion> {
     let class_id: String = row.get("class_id");
     let version: i64 = row.get("version");
@@ -428,25 +419,6 @@ pub(crate) fn rendered_exclusivity_keys_from_json(
         .collect()
 }
 
-pub(crate) fn route_identity_parts(identity: &RouteIdentity) -> RouteIdentityParts {
-    match identity {
-        RouteIdentity::Http { host, path } => RouteIdentityParts {
-            key: route_identity_key(identity),
-            identity_kind: "http",
-            host_kind: route_host_kind_to_db(host.kind()),
-            host: host.as_str().to_owned(),
-            path_prefix: path.as_ref().map(|path| path.as_str().to_owned()),
-        },
-        RouteIdentity::Sni { host } => RouteIdentityParts {
-            key: route_identity_key(identity),
-            identity_kind: "sni",
-            host_kind: route_host_kind_to_db(host.kind()),
-            host: host.as_str().to_owned(),
-            path_prefix: None,
-        },
-    }
-}
-
 pub(crate) fn route_identity_key(identity: &RouteIdentity) -> String {
     match identity {
         RouteIdentity::Http { host, path } => format!(
@@ -543,7 +515,7 @@ fn route_host_from_db(host_kind: &str, host: &str) -> StoreResult<RouteHost> {
     }
 }
 
-fn route_host_kind_to_db(kind: RouteHostKind) -> &'static str {
+pub(super) fn route_host_kind_to_db(kind: RouteHostKind) -> &'static str {
     match kind {
         RouteHostKind::Exact => "exact",
         RouteHostKind::WildcardSuffix => "wildcard_suffix",

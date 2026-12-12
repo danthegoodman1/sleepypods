@@ -1267,6 +1267,42 @@ async fn parked_hosts_recover_in_bounded_batches_after_loss() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn recovery_shares_a_lookup_per_host_and_discards_cancelled_waiters() {
+    let h = harness();
+    let mut parked = Vec::new();
+    for n in 0..70 {
+        let host = format!("shared-{n}.example.test");
+        h.control
+            .set_http(&host, entry("app", InstanceState::Waking, 8));
+        parked.push((
+            host.clone(),
+            h.spawn_http(&host, "/a"),
+            h.spawn_http(&host, "/b"),
+            h.spawn_http(&host, "/c"),
+        ));
+        if n % 10 == 9 {
+            settle().await;
+        }
+    }
+    h.control.hold();
+    h.control.fail_streams();
+    settle().await;
+    for (host, _, _, cancelled) in &parked {
+        cancelled.abort();
+        h.control
+            .set_http(host, entry("app", InstanceState::Running, 9));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    settle().await;
+    h.control.release();
+    for (host, a, b, _) in parked {
+        assert_eq!(instance(a.await.unwrap()), "app");
+        assert_eq!(instance(b.await.unwrap()), "app");
+        assert_eq!(h.control.subscribes_for(RouteKind::Http, &host), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn running_push_releases_a_waiter_during_a_held_refresh() {
     let h = harness();
     let host = "a.example.test";

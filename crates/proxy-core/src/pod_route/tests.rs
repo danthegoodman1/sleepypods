@@ -75,6 +75,9 @@ fn origins_differ_by_instance_address_and_generation() {
         PodRoute::new("tenant-a", 1, 9, Some(address)).unwrap(),
         PodRoute::new("tenant-b", 1, 9, Some(address)).unwrap(),
         PodRoute::new("tenant-a", 1, 10, Some(address)).unwrap(),
+        PodRoute::new("tenant-a", 2, 9, Some(address)).unwrap(),
+        PodRoute::new("tenant-a", 1, 9, None).unwrap(),
+        PodRoute::new("tenant-a", 2, 9, None).unwrap(),
         PodRoute::new("tenant-a", 1, 9, Some("10.244.1.6:15000".parse().unwrap())).unwrap(),
     ]
     .map(|route| route.origin(&service).unwrap().authority().unwrap().clone());
