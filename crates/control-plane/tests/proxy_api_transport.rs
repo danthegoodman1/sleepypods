@@ -1859,7 +1859,10 @@ impl KubernetesMaterializerClient for FakeKubernetesClient {
         &'a self,
         object: &'a control_plane::KubernetesObject,
         _precondition: Option<&'a control_plane::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+    ) -> KubernetesClientFuture<
+        'a,
+        KubernetesClientResult<control_plane::projection::LiveObjectIdentity>,
+    > {
         Box::pin(async move {
             let object_ref = object.object_ref();
             self.live_objects
@@ -1875,7 +1878,10 @@ impl KubernetesMaterializerClient for FakeKubernetesClient {
                 .lock()
                 .expect("fake kubernetes lock is available")
                 .push(object.clone());
-            Ok(())
+            Ok(
+                control_plane::projection::LiveObjectMetadata::from_rendered_object(object)
+                    .identity,
+            )
         })
     }
 

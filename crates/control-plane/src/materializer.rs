@@ -45,12 +45,12 @@ pub trait KubernetesMaterializerClient: Send + Sync {
     ///
     /// A Deployment or StatefulSet is created with zero replicas, so a create
     /// that arrives late starts no Pod. The conditional patch scales it to its
-    /// rendered replica count.
+    /// rendered replica count. Return the identity from the mutation response.
     fn apply_object<'a>(
         &'a self,
         object: &'a KubernetesObject,
         precondition: Option<&'a crate::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>>;
+    ) -> KubernetesClientFuture<'a, KubernetesClientResult<crate::projection::LiveObjectIdentity>>;
 
     /// Scales a workload that was just created with zero replicas up to its
     /// rendered count, on condition that it is still the object `identity`
@@ -65,7 +65,7 @@ pub trait KubernetesMaterializerClient: Send + Sync {
         object: &'a KubernetesObject,
         identity: &'a crate::projection::LiveObjectIdentity,
     ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
-        self.apply_object(object, Some(identity))
+        Box::pin(async move { self.apply_object(object, Some(identity)).await.map(drop) })
     }
 
     fn delete_object<'a>(
@@ -288,32 +288,21 @@ where
                 .client
                 .apply_object(object, Some(&identity))
                 .await
+                .map(drop)
                 .map_err(failed);
         }
-        self.client
+        let created = self
+            .client
             .apply_object(object, None)
             .await
             .map_err(failed)?;
-        if !is_workload_ref(&object_ref) {
-            return Ok(());
-        }
-        // The workload exists with zero replicas. Read the identity the API
-        // server gave it, then scale that object up.
-        match self
-            .client
-            .inspect_object(&object_ref)
-            .await
-            .map_err(failed)?
-        {
-            ProjectionObjectInspection::Present(live) => self
-                .client
-                .activate_workload(object, &live.identity)
+        if is_workload_ref(&object_ref) {
+            self.client
+                .activate_workload(object, &created)
                 .await
-                .map_err(failed),
-            ProjectionObjectInspection::Missing => Err(failed(KubernetesClientError::stale(
-                "created workload was removed before activation",
-            ))),
+                .map_err(failed)?;
         }
+        Ok(())
     }
 }
 
@@ -343,7 +332,8 @@ where
         &'a self,
         object: &'a KubernetesObject,
         precondition: Option<&'a crate::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+    ) -> KubernetesClientFuture<'a, KubernetesClientResult<crate::projection::LiveObjectIdentity>>
+    {
         let inner = &self.inner;
         let policy = self.policy;
         Box::pin(async move {
@@ -838,7 +828,6 @@ mod tests {
             client.operations_on(&workload),
             vec![
                 FakeOperation::Create(workload.clone()),
-                FakeOperation::Inspect(workload.clone()),
                 FakeOperation::Patch(workload.clone(), created_identity(&workload)),
             ]
         );
@@ -890,7 +879,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workload_removed_between_create_and_inspect_must_be_inspected_again() {
+    async fn workload_removed_between_create_and_activation_must_be_inspected_again() {
         let client = FakeKubernetesClient::default();
         let workload = deployment_ref();
         client.remove_after_create(&workload);
@@ -909,7 +898,7 @@ mod tests {
             client.operations_on(&workload),
             vec![
                 FakeOperation::Create(workload.clone()),
-                FakeOperation::Inspect(workload),
+                FakeOperation::Patch(workload.clone(), created_identity(&workload)),
             ]
         );
     }
@@ -1301,7 +1290,7 @@ mod tests {
             &'a self,
             object: &'a KubernetesObject,
             precondition: Option<&'a LiveObjectIdentity>,
-        ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+        ) -> KubernetesClientFuture<'a, KubernetesClientResult<LiveObjectIdentity>> {
             Box::pin(async move {
                 let object_ref = object.object_ref();
                 let mut inner = self.inner.lock().expect("fake client lock not poisoned");
@@ -1320,7 +1309,12 @@ mod tests {
                         inner.live.insert(key, created_identity(&object_ref));
                     }
                 }
-                Ok(())
+                if precondition.is_some()
+                    && inner.removed_after_create.contains(&live_key(&object_ref))
+                {
+                    return Err(KubernetesClientError::stale("workload removed"));
+                }
+                Ok(created_identity(&object_ref))
             })
         }
 

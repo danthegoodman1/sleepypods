@@ -596,7 +596,10 @@ impl KubernetesMaterializerClient for IdleMember {
         &'a self,
         object: &'a KubernetesObject,
         precondition: Option<&'a control_plane::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+    ) -> KubernetesClientFuture<
+        'a,
+        KubernetesClientResult<control_plane::projection::LiveObjectIdentity>,
+    > {
         self.0.apply_object(object, precondition)
     }
     fn delete_object<'a>(
@@ -1111,7 +1114,10 @@ impl KubernetesMaterializerClient for PodsSettleAt {
         &'a self,
         object: &'a KubernetesObject,
         precondition: Option<&'a control_plane::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+    ) -> KubernetesClientFuture<
+        'a,
+        KubernetesClientResult<control_plane::projection::LiveObjectIdentity>,
+    > {
         self.0.apply_object(object, precondition)
     }
     fn delete_object<'a>(

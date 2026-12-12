@@ -719,12 +719,12 @@ impl FakeCluster {
     }
 
     /// Runs one mutation through any fault injected for it.
-    async fn mutate(
+    async fn mutate<T>(
         &self,
         op: Op,
         object: &RenderedObjectRef,
-        apply: impl FnOnce(&mut ClusterState) -> KubernetesClientResult<()>,
-    ) -> KubernetesClientResult<()> {
+        apply: impl FnOnce(&mut ClusterState) -> KubernetesClientResult<T>,
+    ) -> KubernetesClientResult<T> {
         let fault = {
             let mut state = self.state();
             state.settle();
@@ -761,7 +761,7 @@ impl KubernetesMaterializerClient for FakeCluster {
         &'a self,
         object: &'a KubernetesObject,
         precondition: Option<&'a LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+    ) -> KubernetesClientFuture<'a, KubernetesClientResult<LiveObjectIdentity>> {
         Box::pin(async move {
             let object_ref = object.object_ref();
             match precondition {
@@ -773,7 +773,7 @@ impl KubernetesMaterializerClient for FakeCluster {
                         }
                         state.insert(object, false);
                         state.creates += 1;
-                        Ok(())
+                        Ok(state.objects[&key(&object_ref)].metadata.identity.clone())
                     })
                     .await
                 }
@@ -796,7 +796,7 @@ impl KubernetesMaterializerClient for FakeCluster {
                             live.active_since.get_or_insert_with(Instant::now);
                         }
                         state.patches += 1;
-                        Ok(())
+                        Ok(live.metadata.identity.clone())
                     })
                     .await
                 }

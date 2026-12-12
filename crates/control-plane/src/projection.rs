@@ -1669,7 +1669,7 @@ mod tests {
             &'a self,
             object: &'a KubernetesObject,
             precondition: Option<&'a LiveObjectIdentity>,
-        ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+        ) -> KubernetesClientFuture<'a, KubernetesClientResult<LiveObjectIdentity>> {
             Box::pin(async move {
                 let object_ref = object.object_ref();
                 let key = ref_key(&object_ref);
@@ -1689,7 +1689,7 @@ mod tests {
                         }
                         state.created += 1;
                         stored.identity = identity(&format!("created-{}", state.created));
-                        state.live.insert(key, stored);
+                        state.live.insert(key.clone(), stored);
                         if std::mem::take(&mut state.lose_create_response) {
                             return Err(KubernetesClientError::stale("response lost"));
                         }
@@ -1706,7 +1706,7 @@ mod tests {
                         *live = stored;
                     }
                 }
-                Ok(())
+                Ok(state.live[&key].identity.clone())
             })
         }
 

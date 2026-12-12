@@ -232,6 +232,65 @@ async fn conditional_patch_scales_a_workload_to_its_rendered_replicas() {
 }
 
 #[tokio::test]
+async fn activation_uses_the_post_response_even_if_the_name_is_reused() {
+    for kind in [WorkloadKind::Deployment, WorkloadKind::StatefulSet] {
+        for with_uid in [true, false] {
+            let methods = Arc::new(Mutex::new(Vec::new()));
+            let calls = methods.clone();
+            let service = service_fn(move |req: Request<kube::client::Body>| {
+                calls.lock().unwrap().push(req.method().clone());
+                async move {
+                    let answer = match *req.method() {
+                        Method::POST => {
+                            let mut body = json_body(req).await;
+                            assert_eq!(body["spec"]["replicas"], 0);
+                            if with_uid {
+                                body["metadata"]["uid"] = "original".into();
+                            }
+                            body["metadata"]["resourceVersion"] = "42".into();
+                            response(StatusCode::CREATED, body)
+                        }
+                        Method::PATCH => {
+                            let body = json_body(req).await;
+                            assert_eq!(
+                                body,
+                                json!({"metadata":{"uid":"original"},"spec":{"replicas":1}})
+                            );
+                            // A replacement now holds the name. The API rejects the old UID.
+                            response(StatusCode::UNPROCESSABLE_ENTITY, status(422, "Invalid"))
+                        }
+                        _ => panic!("activation must never look up a replacement by name"),
+                    };
+                    Ok::<_, Infallible>(answer)
+                }
+            });
+            let client = KubeMaterializerClient::new(kube::Client::new(service, "apps"));
+            let manifest = RenderedManifest {
+                instance_generation: Generation::new(2),
+                objects: vec![RenderedManifestObject {
+                    apply_order: ApplyOrder::Workload,
+                    object: rendered_workload(kind),
+                }],
+            };
+            let error = KubernetesMaterializer::new(client)
+                .apply_manifest(&manifest, &[])
+                .await
+                .unwrap_err();
+            let crate::materializer::MaterializerError::Apply { source, .. } = error else {
+                panic!("{error:?}")
+            };
+            assert!(!source.is_permanent() && !source.is_retryable());
+            let expected = if with_uid {
+                vec![Method::POST, Method::PATCH]
+            } else {
+                vec![Method::POST]
+            };
+            assert_eq!(*methods.lock().unwrap(), expected);
+        }
+    }
+}
+
+#[tokio::test]
 async fn activation_scales_the_created_object_on_its_uid_alone() {
     let identity = LiveObjectIdentity {
         uid: "created-uid".into(),

@@ -247,7 +247,10 @@ impl control_plane::KubernetesMaterializerClient for SchedulerKubernetes {
         &'a self,
         object: &'a control_plane::KubernetesObject,
         condition: Option<&'a control_plane::projection::LiveObjectIdentity>,
-    ) -> control_plane::KubernetesClientFuture<'a, control_plane::KubernetesClientResult<()>> {
+    ) -> control_plane::KubernetesClientFuture<
+        'a,
+        control_plane::KubernetesClientResult<control_plane::projection::LiveObjectIdentity>,
+    > {
         Box::pin(async move {
             let json = object.to_kubernetes_json();
             let id = json["metadata"]["labels"]["sleepypods.io/instance-id"]

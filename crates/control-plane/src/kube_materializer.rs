@@ -170,13 +170,14 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
         &'a self,
         object: &'a KubernetesObject,
         precondition: Option<&'a crate::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+    ) -> KubernetesClientFuture<'a, KubernetesClientResult<crate::projection::LiveObjectIdentity>>
+    {
         Box::pin(async move {
             let object_ref = object.object_ref();
             let api = self.dynamic_api(&object_ref)?;
             let mut body = object.to_kubernetes_json();
             let operation = async {
-                match precondition {
+                let stored = match precondition {
                     None => {
                         if is_workload_ref(&object_ref) {
                             body["spec"]["replicas"] = 0.into();
@@ -191,7 +192,6 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
                             &object,
                         )
                         .await
-                        .map(|_| ())
                         .map_err(mutation_error)
                     }
                     Some(identity) => {
@@ -205,10 +205,17 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
                         };
                         api.patch(&object_ref.name, &params, &Patch::Merge(&body))
                             .await
-                            .map(|_| ())
                             .map_err(mutation_error)
                     }
-                }
+                }?;
+                let identity = crate::projection::LiveObjectIdentity {
+                    uid: stored.metadata.uid.unwrap_or_default(),
+                    resource_version: stored.metadata.resource_version.unwrap_or_default(),
+                };
+                validate_identity(&identity).map_err(|_| {
+                    KubernetesClientError::stale("mutation response missing UID or resourceVersion")
+                })?;
+                Ok(identity)
             };
             timeout(self.config.request_timeout, operation)
                 .await

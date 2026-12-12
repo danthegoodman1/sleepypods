@@ -29,7 +29,10 @@ impl KubernetesMaterializerClient for TerminatingDescendant {
         &'a self,
         object: &'a KubernetesObject,
         precondition: Option<&'a control_plane::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+    ) -> KubernetesClientFuture<
+        'a,
+        KubernetesClientResult<control_plane::projection::LiveObjectIdentity>,
+    > {
         self.inner.apply_object(object, precondition)
     }
     fn delete_object<'a>(

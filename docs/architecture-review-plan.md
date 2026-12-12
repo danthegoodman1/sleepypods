@@ -1,0 +1,262 @@
+# SleepyPods architecture and reliability plan
+
+Reviewed [main at 631827d](https://github.com/danthegoodman1/sleepypods/commit/631827d747245978669716029755ea0ef602f930) on 2026-12-12. Its tree matches `improvement-plan` at `5ff3d4c`.
+
+## Overarching Goal
+
+Keep each request, Kubernetes mutation and operator action tied to the instance and workload it was intended for, even when names and addresses are reused. Preserve first-request delivery through short outages and keep the cost of creating many routes predictable.
+
+Start with **Service fallback and force release**. Both can affect another tenant. The activation fix can ship independently. The phase order reflects impact, and the first five phases can proceed independently except where they share an API release.
+
+| Priority | Phases | Evidence driving the decision |
+| --- | --- | --- |
+| Protect tenant boundaries | 1–3 | Another app received the request. A new owner lost its reservation. A scale-up patch named a replacement workload. |
+| Keep lifecycle promises | 4–5 | An expired wake succeeded. Continuous signals delayed deletion. A stream interruption dropped 36 of 100 parked requests. |
+| Make provisioning predictable | 6–7 | Accepted keys failed at wake. A 256-route instance used 771 database round trips. |
+
+## Implementation Principles
+
+- Keep the three services. Frontline can route locally while Postgres owns lifecycle transitions and the sidecar observes active work. Pass existing identities across these boundaries so each component can validate the action it takes.
+- Distinguish the workload's stable projection generation from the instance revision that changes on lifecycle transitions. Reuse those identities across boundaries. Reject missing or stale preconditions before doing work.
+- Keep the [projection safety guarantees](projection-safety.md), including zero-replica creation, conditional writes and reservation retention until proven absence or an audited override. Preserve bounded admission, no request replay and zero warm route RPCs.
+- Coordinate wire changes across the three binaries. Bundle baseline schema changes into one release under the [existing empty-database upgrade policy](operator-guide.md#store-schema-and-lifecycle-apis). Settle old writers and retire old proxies, caches and sidecars before reusing identities. Document any new API limits and reject incompatible clients explicitly.
+
+## Testing Strategy
+
+- On a clean export of main, the workspace run reported 1,022 passed and 22 ignored. The separate [Postgres gate](../scripts/test-postgres-store.sh) ran all 46 tests successfully against Postgres 17. These counts overlap. The additional observations below came from temporary tests in an isolated source copy. No live Kubernetes cluster was used.
+- Turn each reproduction into a failing regression in the named harness before changing behavior. Use paused Tokio time for scheduling, two real database sessions for races and loopback listeners for byte delivery. Record passing test names and artifacts in each ledger as work lands.
+- Rerun the workspace and affected integration gates per phase. For protocol changes run the production-image gates and compare [proxy budgets](proxy-hot-path-budgets.md). For store changes run the complete Postgres inventory, including replay, lock order and round-trip tests.
+
+## Phase 1 — Verify the workload on every managed connection
+
+**Goal**
+
+A stale route may fail within its setup budget. It must never deliver client bytes to a different instance or a later projection of the same ID.
+
+**Finding**
+
+[Service resolution](../crates/control-plane/src/kube_materializer.rs#L583) records a ClusterIP or DNS name. The 90-second default route TTL can outlast that Service. [Frontline](../crates/frontline/src/forward.rs#L154) only builds a Pod route when a Pod address is present. The [claim](../crates/proxy-core/src/pod_route.rs#L134) checks the instance ID alone, and the [Service fallback](proxy-protocol-contract.md#pod-address-first) skips it. With A's Pod refusing connections and A's cached Service address pointed at B's loopback sidecar, **B served A's HTTP/1.1, HTTP/2 and WebSocket requests**. Code inspection showed that [SNI passthrough](../crates/frontline/src/tls.rs#L159) also sends the ClientHello directly to the Service.
+
+**Scope**
+
+- Carry one managed backend value from the [route snapshot](../crates/control-plane/src/postgres/route_ops.rs#L86) and wake reply through [ReadyBackend](../crates/frontline/src/wake.rs#L41). Require instance ID, projection generation, Running revision and Service address. Only the Pod address is optional. Key the connection pool and failed-Pod cache by identity and revision. Confine any URI encoding needed by the pool to the connector.
+- Have the managed sidecar report its own ID and rendered projection generation in a versioned handshake. Verify both on new Pod and Service connections before forwarding client bytes. Share this logic across HTTP, WebSocket and passthrough. Consume the handshake at the TCP sidecar and preserve raw TCP on a separate listener if needed. Reject unknown versions without a plaintext retry. This check assumes trusted sidecars and does not authenticate arbitrary peers.
+- Retire the [caller-supplied backend generation floor](../crates/sleepypods-api/proto/sleepypods/controlplane/v1/control_plane.proto#L112). [Frontline omits it](../crates/frontline/src/control_plane.rs#L67), but the proxy API accepted `i64::MAX` and the next normal [revive](../crates/control-plane/src/postgres/lifecycle_ops.rs#L322) failed with bigint overflow. Use the Running revision for freshness, including deferred wakes and revivals. Keep the projection stable through revival. Version this change, reserve retired field numbers and remove the redundant allocator.
+
+**Completion gate**
+
+Wrong targets receive zero client bytes. If a Pod connection fails, Frontline still reaches a matching Service within the original setup budget, with at most 250 ms spent on the Pod. Preserve pool reuse, cache expiry and route reassignment behavior.
+
+**Testing plan**
+
+Repeat the address swap with a different ID, a newer projection of the same ID, a missing Pod and an old pooled connection. Check the maximum legacy floor, delete/recreate, deferred wake and revival during grace. Run the kind protocol, gRPC, TLS and libpq SNI gates with matching peers and mismatched versions.
+
+### Status ledger
+
+| Status | Type | Item | Evidence / Gap |
+| --- | --- | --- | --- |
+| Incomplete | Scope | 1A — One managed target | Missing required projection in both protobuf replies and pool keys. |
+| Incomplete | Work | 1B — Verify every connection | Missing common connector, TCP sidecar handling and updated [wire contract](proxy-protocol-contract.md). |
+| Incomplete | Work | 1C — Server-owned freshness | Missing versioned API, schema and rollout covering previous maximum values. |
+| Incomplete | Test | Address reuse and lifecycle | Missing [listener regressions](../crates/frontline/src/listener/tests/pod_route.rs) and Postgres lifecycle cases. |
+| Incomplete | Gate | Isolation and successful fallback | Missing zero-byte assertions, kind protocol results and warm/cold latency comparison. |
+
+## Phase 2 — Bind recovery actions to the inspected owner
+
+**Goal**
+
+An operator can override exactly the reservation or materialization they inspected. A stale request cannot affect its successor.
+
+**Finding**
+
+[Force release](../crates/control-plane/src/postgres/materialization_ops.rs#L892) selects owners for update, then searches for the key again in a second statement. Pause after an empty first lookup, commit a new wake reserving the key on another connection, then resume. The store reported **zero owners selected, one row updated**. The new owner's key disappeared. This took one call. [Force delete](../crates/control-plane/src/postgres/materialization_ops.rs#L792) also accepts a reusable materialization ID without an expected generation.
+
+**Scope**
+
+- Return the target, instance ID, projection generation, instance revision, state and attempt from one consistent [status read](../crates/control-plane/src/api/server.rs#L365). Keep live Kubernetes observations explicitly best effort. Require the inspected values on [both force requests](../crates/sleepypods-api/proto/sleepypods/controlplane/v1/control_plane.proto#L608).
+- Lock instance then materialization. Check the exact owner, state, attempt and, for key release, the full key in the write. An absent or changed owner gives a no-op or conflict. Derive the response and audit record from that same locked row, omitting raw key values. Keep force calls single-attempt.
+- Limit standalone key release to stopped, parked cleanup. Refuse a live claim and prevent wake completion from restoring keys from its old copy of the inventory. Keep the operator's obligation to verify detachment and quiesce old work before either override.
+
+**Completion gate**
+
+Only the expected owner can lose a reservation. The affected identities, count and audit agree with the mutation. Normal cleanup still holds keys until absence is proven.
+
+**Testing plan**
+
+Add a pause-and-forward mode to the [Postgres relay](../crates/control-plane/tests/support/postgres_relay.rs). Repeat the empty lookup race, transfer ownership, revive or recreate between inspection and action, and lose a commit reply. Exercise valid overrides, active leases and deferred wakes.
+
+### Status ledger
+
+| Status | Type | Item | Evidence / Gap |
+| --- | --- | --- | --- |
+| Incomplete | Scope | 2A — Inspected identity | Missing coherent status, required API preconditions and [runbook](operator-runbook.md) examples. |
+| Incomplete | Work | 2B — Conditional recovery | Missing guarded writes, inventory ownership and audit correlation. |
+| Incomplete | Test | Replacement and retry races | Missing two-session [recovery](../crates/control-plane/tests/postgres_store/lifecycle_recovery.rs) and [replay](../crates/control-plane/tests/postgres_store/replay_policy.rs) cases. |
+| Incomplete | Gate | Reservation safety | Missing unchanged successor, exact audit assertions and [kind exclusivity](../scripts/test-kind-e2e-exclusivity.sh) results. |
+
+## Phase 3 — Activate the workload returned by Kubernetes
+
+**Goal**
+
+Scale up only the object created by this attempt and remove one API call from a successful wake.
+
+**Finding**
+
+The [Kubernetes client](../crates/control-plane/src/kube_materializer.rs#L186) discards the create response. The [materializer](../crates/control-plane/src/materializer.rs#L300) reads by name and accepts any present object. A fake API returned UID `original` on POST, then a foreign owner with UID `other` on GET. The real client sent a scale-up PATCH conditioned on `other`. This simulates out-of-band replacement while the driver still owns its lease.
+
+**Scope**
+
+- Return the created UID through the Kubernetes client, retry wrapper and lease wrapper. Use it directly for activation after the usual lease renewal. Keep the UID-only activation condition so controller status updates can proceed.
+- Missing UID, an ambiguous write or a stale precondition must return to full ownership inspection. Keep UID and resourceVersion checks for ordinary updates and deletes.
+
+**Completion gate**
+
+The successful workload path performs a zero-replica POST then a PATCH for its returned UID. No replacement receives a successful activation from the old create.
+
+**Testing plan**
+
+Cover Deployment and StatefulSet replacement, a status-only change, a lost POST reply, missing UID and lease loss before activation.
+
+### Status ledger
+
+| Status | Type | Item | Evidence / Gap |
+| --- | --- | --- | --- |
+| Complete | Scope | 3A — Preserve create identity | `KubernetesMaterializerClient::apply_object` returns `LiveObjectIdentity` through retry and lease wrappers. |
+| Complete | Work | 3B — Conditional activation | `materializer.rs` passes the create result into activation. Absent UID and resourceVersion yield a stale result in `kube_materializer.rs`. |
+| Complete | Test | Replacement and lost response | `activation_uses_the_post_response_even_if_the_name_is_reused` passed for Deployment and StatefulSet, including incomplete responses. |
+| In Progress | Gate | One fewer call and safe activation | The conditional client test recorded POST then PATCH, with no GET. Missing deployed projection drift results. |
+
+## Phase 4 — Enforce wake deadlines and guarantee deletion progress
+
+**Goal**
+
+Decide wake success against database time and give deletion finalization regular service under sustained load.
+
+**Findings**
+
+- [Wake completion](../crates/control-plane/src/postgres/materialization_ops.rs#L449) checks the lease but omits the operation deadline. Claim Pending, set the stored deadline to database time minus 1 ms and complete under the live lease. Postgres published Running and Ready. The [local timeout](../crates/control-plane/src/reconciler.rs#L509) still polls work for up to 15 seconds while stopping it.
+- [Deletion finalization](../crates/control-plane/src/reconciler.rs#L313) runs on periodic scans. A biased select places the timer after completions and signals. With a 5 ms fake claim delay and a work signal every 5 ms for 10 virtual seconds, only the startup scan finalized deletions. Two more calls followed in two quiet seconds.
+
+**Scope**
+
+- Follow [failure recording](../crates/control-plane/src/postgres/runtime_work.rs#L206). Lock instance then materialization, sample database time after both waits and guard success on the exact live lease and unexpired wake deadline. An expired wake follows Failed and Deleting with reservations intact. Lease loss leaves the decision to the next owner.
+- Honor cancellation through final inspection and completion retries. Allow a dispatched mutation to settle. Keep cleanup free of a wake deadline.
+- Check whether finalization is due on every successful scan path, regardless of which event woke the driver. Process bounded batches of 32 alongside wake and cleanup claims. Preserve shutdown priority and database outage backoff.
+
+**Completion gate**
+
+No wake authorized at or after expiry becomes Running. With a healthy store, due deletions progress on the next scan under continuous signals and job completions.
+
+**Testing plan**
+
+Hold each database lock across lease or deadline expiry, compare with a timely completion and lose a successful commit reply. Delay final inspection past cancellation. Run more than two deletion batches alongside healthy wakes, then repeat across a store outage.
+
+### Status ledger
+
+| Status | Type | Item | Evidence / Gap |
+| --- | --- | --- | --- |
+| Incomplete | Scope | 4A — Durable deadline | Missing post-lock time check and atomic expiry handling. |
+| Incomplete | Work | 4B — Stop pending steps | Missing cancellation checks around final inspection and retries. |
+| Incomplete | Work | 4C — Fair finalization | Missing due-time check independent of the selected event. |
+| Incomplete | Test | Expiry, shutdown and sustained load | Missing Postgres lock races and paused-clock [reconciler cases](../crates/control-plane/src/reconciler/tests.rs). |
+| Incomplete | Gate | Timely wake and deletion | Missing state, retained-key and batch progress assertions plus restart results. |
+
+## Phase 5 — Keep admitted requests alive through subscription churn
+
+**Goal**
+
+Use the existing 64 concurrent lookups and 256 waiter slots efficiently during recovery. Give a pushed answer priority over a slow refresh.
+
+**Findings**
+
+- Park one request on each of 100 Waking hosts in batches of ten. [Fail the stream](../crates/frontline/src/route.rs#L1002) and make all hosts Running before the 250 ms reconnect. [Admission](../crates/frontline/src/route.rs#L1192) rejected **36 already waiting requests** as saturated within 1 ms.
+- Hold the [fallback refresh](../crates/frontline/src/route.rs#L579) and push Running at 1.51 seconds. A new request hit immediately. The parked request waited another 4.989 seconds for the refresh timeout.
+- The [wire contract](../crates/sleepypods-api/proto/sleepypods/controlplane/v1/control_plane.proto#L168) allows reuse of an unsubscribed ID. Hold A's lookup, unsubscribe, start B with the same ID and finish A first. The [server](../crates/control-plane/src/api/route_subscriptions.rs#L324) emitted A's rules for B and discarded B's answer. This used an in-process gRPC client exercising the contract.
+
+**Scope**
+
+- Let the Frontline actor queue recovery once per host within the admitted waiter bound. Share lookups, service queued hosts fairly, discard cancelled waiters and keep each original deadline. Preserve immediate rejection for excess new work.
+- Keep listening for push, failure, cancellation and timeout while refreshing. Discard superseded results. Coalesce or bound unsent messages when the stream stalls.
+- Give each server registration a private identity. Check it on queued work and completion before changing state or sending a reply. Remove obsolete queue entries on unsubscribe.
+
+**Completion gate**
+
+All 100 admitted requests reach the correct instance before their original deadlines in the reproduction. A valid push releases parked work immediately. Unsubscribed work cannot change a later registration. All queues stay bounded.
+
+**Testing plan**
+
+Use 64, 65, 100 and 256 hosts, repeated stream loss, a blocked sender, cancellation, route reassignment and both lookup completion orders. Check peak concurrency, queue size, final response identity and prompt rejection of excess fresh demand.
+
+### Status ledger
+
+| Status | Type | Item | Evidence / Gap |
+| --- | --- | --- | --- |
+| Incomplete | Scope | 5A — Bounded recovery | Missing fair scheduling and cancellation of stale queued work. |
+| Incomplete | Work | 5B — Push during refresh | Missing interruptible refresh and stale-result protection. |
+| Incomplete | Work | 5C — Subscription lifetime | Missing server-side registration checks and queue removal. |
+| Incomplete | Test | Burst, backpressure and ID reuse | Missing [paused route tests](../crates/frontline/src/route/tests.rs) and [gRPC stream tests](../crates/control-plane/tests/proxy_api_transport.rs). |
+| Incomplete | Gate | Delivery within bounds | Missing peak counts, timing assertions and [kind burst](../scripts/test-kind-e2e-wake-burst.sh) results. |
+
+## Phase 6 — Make accepted route and disk keys storable
+
+**Goal**
+
+Make creation and first wake agree on which inputs the platform supports, independent of how well their bytes compress.
+
+**Finding**
+
+Concatenate the 32-character hexadecimal MD5 values of decimal strings 1 through 128. Replace the first byte with `/` for a valid [4,096-byte path](../crates/sleepypods-api/src/route.rs#L12). The route index entry took 4,136 bytes against a 2,704-byte limit on the test database. As a [volume handle](../crates/control-plane/src/workload.rs#L74), the original string passed the operator create RPC, then the first wake returned Internal. The reservation index entry took 4,128 bytes. Both the [route index](../crates/control-plane/migrations/0001_baseline.sql#L58) and the [reservation index](../crates/control-plane/migrations/0001_baseline.sql#L166) include the full text.
+
+**Scope**
+
+- Preserve the published byte limits. Index fixed-width digests of the canonical [route identity](../crates/control-plane/src/postgres/mapping.rs#L455) and the full reservation tuple of cluster, namespace, key name and value. Use an unambiguous encoding, retain exact values and verify full equality on conflict and release. Refuse distinct colliding values safely.
+- Validate default and supplied values identically. Check rendered keys during [creation](../crates/control-plane/src/instance.rs#L93) and wake. Set explicit byte limits for remaining directly indexed [class and binding IDs](../crates/sleepypods-api/src/ids.rs#L86) and reject oversize requests with InvalidArgument before writing.
+
+**Completion gate**
+
+Valid boundary inputs resolve and wake successfully. Invalid inputs leave no partial records. Conflicting reservations remain mutually exclusive and exact repeated creates stay idempotent.
+
+**Testing plan**
+
+Run the operator and store paths with compressible and incompressible values, UTF-8 byte boundaries, defaults and combined templates. Force a digest collision in a fixture and race identical reservations. Verify baseline installation and rejection of the preceding schema.
+
+### Status ledger
+
+| Status | Type | Item | Evidence / Gap |
+| --- | --- | --- | --- |
+| Incomplete | Scope | 6A — Bounded index keys | Missing baseline, conflict and release logic with full-value comparisons. |
+| Incomplete | Work | 6B — Consistent validation | Missing shared limits for defaults, render results and remaining indexed IDs. |
+| Incomplete | Test | Width and collision matrix | Missing Postgres operator-to-wake, conflict and schema tests. |
+| Incomplete | Gate | Supported inputs survive persistence | Missing successful boundary cases and exact rollback and exclusivity assertions. |
+
+## Phase 7 — Batch route creation under one capacity check
+
+**Goal**
+
+Keep database round trips roughly constant as the route list grows, while retaining atomic creates and complete host rule sets.
+
+**Finding**
+
+[Instance creation](../crates/control-plane/src/postgres/instance_ops.rs#L278) loops over bindings. Each [insert](../crates/control-plane/src/postgres/route_ops.rs#L177) takes the same transaction-wide advisory lock and reads capacity again. Each statement also appends to the [pending change list](../crates/control-plane/migrations/0001_baseline.sql#L303). With one warmed connection and 1 ms injected relay latency, 1, 16 and 256 distinct exact hosts took **6, 51 and 771 round trips**. The last took 2.33 s. A direct one-route create on another connection and suffix, begun 100 ms later, took 2.23 s. These are local measurements.
+
+**Scope**
+
+- Use one insert path for single and bundled creates. Take the capacity lock once before route inserts, bulk insert in one statement and check the final affected rule sets in a subsequent statement with a fresh snapshot. Preserve response order, exact repeat semantics and transactional outbox delivery.
+- Group each affected host and wildcard suffix once. Include unbound names under nested wildcards and reuse the current count and byte accounting. Keep the single lock until measurements justify more concurrency.
+
+**Completion gate**
+
+Target at most ten round trips on a warmed connection for each measured bundle size. Confirm that the unrelated create finishes before the 256-route baseline would have completed, and report how long it waited for the lock. Preserve the 256-rule and 1 MiB limits under concurrent writes.
+
+**Testing plan**
+
+Repeat the latency experiment and record counts and elapsed times for both writers. Compare mixed wildcard and exact bundles against the reference matcher, including concurrent near-limit writes, duplicate IDs, rollback, retries and committed change delivery.
+
+### Status ledger
+
+| Status | Type | Item | Evidence / Gap |
+| --- | --- | --- | --- |
+| Incomplete | Scope | 7A — One insert per bundle | Missing shared batch writer and one capacity lock. |
+| Incomplete | Work | 7B — Check final host loads | Missing grouped suffix calculation and comparison with current semantics. |
+| Incomplete | Test | Scaling and consistency | Missing [round-trip budgets](../crates/control-plane/tests/postgres_store/round_trips.rs), concurrent boundary and outbox tests. |
+| Incomplete | Gate | Bounded trips and atomicity | Missing before/after counts, second-writer timings and complete Postgres gate. |

@@ -105,7 +105,8 @@ impl KubernetesMaterializerClient for NoKubernetes {
         &'a self,
         _: &'a KubernetesObject,
         _precondition: Option<&'a crate::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+    ) -> KubernetesClientFuture<'a, KubernetesClientResult<crate::projection::LiveObjectIdentity>>
+    {
         panic!("API must not apply")
     }
     fn delete_object<'a>(

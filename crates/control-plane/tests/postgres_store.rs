@@ -3778,7 +3778,9 @@ impl control_plane::materializer::KubernetesMaterializerClient for LifecycleKube
         _precondition: Option<&'a control_plane::projection::LiveObjectIdentity>,
     ) -> control_plane::materializer::KubernetesClientFuture<
         'a,
-        control_plane::materializer::KubernetesClientResult<()>,
+        control_plane::materializer::KubernetesClientResult<
+            control_plane::projection::LiveObjectIdentity,
+        >,
     > {
         Box::pin(async move {
             self.applies
@@ -3787,7 +3789,10 @@ impl control_plane::materializer::KubernetesMaterializerClient for LifecycleKube
                 lifecycle_object_key(&object.object_ref()),
                 control_plane::projection::LiveObjectMetadata::from_rendered_object(object),
             );
-            Ok(())
+            Ok(
+                control_plane::projection::LiveObjectMetadata::from_rendered_object(object)
+                    .identity,
+            )
         })
     }
     fn delete_object<'a>(

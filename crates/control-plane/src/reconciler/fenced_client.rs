@@ -46,10 +46,10 @@ impl<C: KubernetesMaterializerClient> FencedKubernetesClient<C> {
     /// Dispatches one mutation under a lease renewed for it. Once dispatched,
     /// the mutation runs to its own timeout: cancelling it would only hide what
     /// the object became.
-    async fn mutate(
+    async fn mutate<T>(
         &self,
-        mutation: KubernetesClientFuture<'_, KubernetesClientResult<()>>,
-    ) -> KubernetesClientResult<()> {
+        mutation: KubernetesClientFuture<'_, KubernetesClientResult<T>>,
+    ) -> KubernetesClientResult<T> {
         if self.cancellation.is_cancelled() {
             return Err(KubernetesClientError::transient(
                 "reconciliation cancelled before dispatch",
@@ -72,7 +72,7 @@ impl<C: KubernetesMaterializerClient> KubernetesMaterializerClient for FencedKub
         &'a self,
         object: &'a KubernetesObject,
         precondition: Option<&'a LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+    ) -> KubernetesClientFuture<'a, KubernetesClientResult<LiveObjectIdentity>> {
         Box::pin(self.mutate(self.inner.apply_object(object, precondition)))
     }
 

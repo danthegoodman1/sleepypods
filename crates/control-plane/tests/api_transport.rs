@@ -3321,10 +3321,18 @@ impl FakeKubernetesClient {
 impl KubernetesMaterializerClient for FakeKubernetesClient {
     fn apply_object<'a>(
         &'a self,
-        _object: &'a control_plane::KubernetesObject,
+        object: &'a control_plane::KubernetesObject,
         _precondition: Option<&'a control_plane::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
-        Box::pin(async { Ok(()) })
+    ) -> KubernetesClientFuture<
+        'a,
+        KubernetesClientResult<control_plane::projection::LiveObjectIdentity>,
+    > {
+        Box::pin(async move {
+            Ok(
+                control_plane::projection::LiveObjectMetadata::from_rendered_object(object)
+                    .identity,
+            )
+        })
     }
 
     fn delete_object<'a>(
