@@ -191,11 +191,11 @@ Use 64, 65, 100 and 256 hosts, repeated stream loss, a blocked sender, cancellat
 
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
-| Incomplete | Scope | 5A — Bounded recovery | Missing fair scheduling and cancellation of stale queued work. |
-| Incomplete | Work | 5B — Push during refresh | Missing interruptible refresh and stale-result protection. |
-| Incomplete | Work | 5C — Subscription lifetime | Missing server-side registration checks and queue removal. |
-| Incomplete | Test | Burst, backpressure and ID reuse | Missing [paused route tests](../crates/frontline/src/route/tests.rs) and [gRPC stream tests](../crates/control-plane/tests/proxy_api_transport.rs). |
-| Incomplete | Gate | Delivery within bounds | Missing peak counts, timing assertions and [kind burst](../scripts/test-kind-e2e-wake-burst.sh) results. |
+| Complete | Scope | 5A — Bounded recovery | `route.rs` queues recovery within existing waiter permits, prunes cancelled replies and drops queued subscribe/unsubscribe pairs. |
+| Complete | Work | 5B — Push during refresh | `running_push_releases_a_waiter_during_a_held_refresh` verifies immediate delivery before the refresh completes. |
+| Complete | Work | 5C — Subscription lifetime | `route_subscriptions.rs` checks the lookup task ID on completion and prunes unsubscribed queued IDs. |
+| Complete | Test | Burst, backpressure and ID reuse | 49 route and 53 proxy transport tests passed, including 64/65/100/256 parked hosts and both ID reuse completion orders. |
+| In Progress | Gate | Delivery within bounds | The paused-clock cases confirmed recovery and fresh admission limits. Missing deployed burst results. |
 
 ## Phase 6 — Make accepted route and disk keys storable
 

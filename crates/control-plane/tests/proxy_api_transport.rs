@@ -2174,3 +2174,44 @@ fn domain_route_entry(
         backend_generation: Some(BackendGeneration::new(9)),
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_reused_subscription_id_ignores_the_previous_lookup() {
+    for previous_first in [true, false] {
+        let store = Arc::new(FakeWakeStore::default());
+        for host in ["first.example.com", "second.example.com"] {
+            store.seed_route_resolved(
+                exact_http(host, None),
+                domain_route_entry(host, "instance-limit", DomainInstanceState::Running),
+            );
+        }
+        let a = Arc::new(tokio::sync::Notify::new());
+        let b = Arc::new(tokio::sync::Notify::new());
+        store.set_resolve_gate(a.clone());
+        let mut proxy =
+            proxy_client_with_route_events(store.clone(), RouteSubscriptionBroker::new());
+        let mut stream = open_stream(&mut proxy).await;
+        stream.send(subscribe_http(1, "first.example.com")).await;
+        stream.quiet().await;
+        assert_eq!(store.resolve_route_requests(), 1);
+        store.set_resolve_gate(b.clone());
+        stream.send(unsubscribe_request(1)).await;
+        stream.send(subscribe_http(1, "second.example.com")).await;
+        stream.quiet().await;
+        assert_eq!(store.resolve_route_requests(), 2);
+
+        if previous_first {
+            a.notify_one();
+            stream.quiet().await;
+        }
+        b.notify_one();
+        assert_eq!(
+            rules_bindings(&stream.rules().await),
+            vec!["second.example.com"]
+        );
+        if !previous_first {
+            a.notify_one();
+        }
+        stream.quiet().await;
+    }
+}

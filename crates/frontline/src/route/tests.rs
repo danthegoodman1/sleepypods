@@ -1234,3 +1234,59 @@ async fn the_actor_stops_when_every_handle_is_gone_and_a_stopped_actor_refuses_r
         Err(FrontlineRouteCoordinatorError::RouteActorClosed)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn parked_hosts_recover_in_bounded_batches_after_loss() {
+    for count in [64, 65, 100, 256] {
+        let h = harness();
+        let mut parked = Vec::new();
+        for n in 0..count {
+            let host = format!("h{n}.example.test");
+            h.control
+                .set_http(&host, entry(&format!("app-{n}"), InstanceState::Waking, 8));
+            parked.push(h.spawn_http(&host, "/"));
+            if n % 10 == 9 {
+                settle().await;
+            }
+        }
+        settle().await;
+        assert_eq!(h.control.live_subscriptions(), count);
+        h.control.fail_streams();
+        settle().await;
+        assert!(parked.iter().all(|f| !f.is_finished()));
+        for n in 0..count {
+            h.control.set_http(
+                &format!("h{n}.example.test"),
+                entry(&format!("app-{n}"), InstanceState::Running, 9),
+            );
+        }
+        for (n, task) in parked.into_iter().enumerate() {
+            assert_eq!(instance(task.await.unwrap()), format!("app-{n}"));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn running_push_releases_a_waiter_during_a_held_refresh() {
+    let h = harness();
+    let host = "a.example.test";
+    h.control
+        .set_http(host, entry("app", InstanceState::Waking, 8));
+    let request = h.spawn_http(host, "/");
+    settle().await;
+    h.control.hold();
+    tokio::time::sleep(Duration::from_millis(1510)).await;
+    assert_eq!(h.control.subscribes(), 2);
+    let start = tokio::time::Instant::now();
+    h.control
+        .set_http(host, entry("app", InstanceState::Running, 9));
+    settle().await;
+    assert_eq!(instance(h.http(host, "/").await), "app");
+
+    assert!(request.is_finished());
+    assert_eq!(instance(request.await.unwrap()), "app");
+    assert!(start.elapsed() < Duration::from_millis(10));
+    h.control.release();
+    settle().await;
+    assert_eq!(instance(h.http(host, "/").await), "app");
+}

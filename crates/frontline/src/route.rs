@@ -294,6 +294,7 @@ where
             pending: HashMap::new(),
             resolving: HashMap::new(),
             registrations: VecDeque::new(),
+            recovery: VecDeque::new(),
             outbox: VecDeque::new(),
             wakes: HashMap::new(),
             wake_calls: tokio::task::JoinSet::new(),
@@ -517,7 +518,7 @@ where
                         });
                     }
                     let resolved = tokio::select! {
-                        resolved = self.resolve(&key, &subscribed_host, None) => resolved,
+                        resolved = self.resolve(&key, &subscribed_host, None, waited_on.is_some()) => resolved,
                         _ = tokio::time::sleep_until(deadline) => {
                             return Err(FrontlineRouteCoordinatorError::RouteDeadline);
                         }
@@ -580,8 +581,13 @@ where
                                 // The push may be late or lost. A failed
                                 // refresh leaves the cached rule set in place,
                                 // and the request keeps waiting on it.
-                                let refresh = self.resolve(&key, &subscribed_host, Some(version));
-                                let _ = tokio::time::timeout_at(deadline, refresh).await;
+                                tokio::select! {
+                                    failure = parked.changed() => {
+                                        if let Some(failure) = failure { return Err(failure); }
+                                    }
+                                    _ = self.resolve(&key, &subscribed_host, Some(version), true) => {}
+                                    _ = tokio::time::sleep_until(deadline) => return Err(FrontlineRouteCoordinatorError::RouteDeadline),
+                                }
                             }
                             _ = tokio::time::sleep_until(deadline) => {
                                 return Err(FrontlineRouteCoordinatorError::RouteDeadline);
@@ -604,12 +610,14 @@ where
         key: &HostKey,
         host: &RouteHost,
         stale_version: Option<u64>,
+        recovering: bool,
     ) -> Result<(), FrontlineRouteCoordinatorError<Wake::Error>> {
         let (reply, result) = oneshot::channel();
         self.command(Command::Resolve {
             key: key.clone(),
             host: host.clone(),
             stale_version,
+            recovering,
             reply,
         })
         .await?;
@@ -765,6 +773,7 @@ enum Command<W> {
         key: HostKey,
         host: RouteHost,
         stale_version: Option<u64>,
+        recovering: bool,
         reply: FlightReply<W>,
     },
     Wake {
@@ -786,6 +795,13 @@ enum SessionEvent {
     ConnectDue,
     Connected(Option<RouteStream>),
     Stream(Option<RouteStreamEvent>),
+}
+
+struct Recovery<W> {
+    key: HostKey,
+    host: RouteHost,
+    stale_version: Option<u64>,
+    reply: FlightReply<W>,
 }
 
 /// One host being resolved.
@@ -846,6 +862,8 @@ struct Actor<Client, Wake: WakeClient> {
     /// Carried-over rule sets waiting for a subscription on the current
     /// stream.
     registrations: VecDeque<HostKey>,
+    // Each queued reply still owns one of the request-side waiter permits.
+    recovery: VecDeque<Recovery<Wake::Error>>,
     /// Requests for the stream, in order, until its channel has room.
     outbox: VecDeque<RouteStreamRequest>,
     wakes: HashMap<WakeKey, WakeCall>,
@@ -874,6 +892,7 @@ where
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             self.connect_when_due();
+            self.resume_recovery();
             self.register_carried_hosts();
             self.flush_outbox();
             self.publish();
@@ -923,8 +942,9 @@ where
                     key,
                     host,
                     stale_version,
+                    recovering,
                     reply,
-                }) => self.on_resolve(key, host, stale_version, reply),
+                }) => self.on_resolve(key, host, stale_version, recovering, reply),
                 Step::Command(Command::Wake { instance, host }) => self.on_wake(instance, host),
                 Step::Tick => self.maintain(),
                 Step::Closed => {
@@ -1070,6 +1090,18 @@ where
                     return;
                 }
                 let pushed = !self.pending.contains_key(&id);
+                // A push on the live subscription supersedes the snapshot
+                // being fetched on a second subscription for the same host.
+                if pushed {
+                    if let Some(refresh) = self.resolving.remove(&key) {
+                        if let Some(flight) = self.pending.remove(&refresh) {
+                            self.unsubscribe(refresh);
+                            self.effects
+                                .replies
+                                .extend(flight.waiters.into_iter().map(|w| (w, Ok(()))));
+                        }
+                    }
+                }
                 if pushed && rules.is_empty() {
                     // The host's last binding was removed, and the control
                     // plane dropped the subscription. The next request asks
@@ -1169,6 +1201,7 @@ where
         key: HostKey,
         host: RouteHost,
         stale_version: Option<u64>,
+        recovering: bool,
         reply: FlightReply<Wake::Error>,
     ) {
         let current = self
@@ -1190,12 +1223,41 @@ where
             return;
         }
         if self.pending.len() >= MAX_ROUTE_FLIGHTS {
+            if recovering {
+                self.recovery.retain(|r| !r.reply.is_closed());
+                if !reply.is_closed() {
+                    self.recovery.push_back(Recovery {
+                        key,
+                        host,
+                        stale_version,
+                        reply,
+                    });
+                }
+                return;
+            }
             self.effects
                 .replies
                 .push((reply, Err(FrontlineRouteCoordinatorError::Saturated)));
             return;
         }
         self.start_flight(key, host, vec![reply]);
+    }
+
+    fn resume_recovery(&mut self) {
+        while self.pending.len() < MAX_ROUTE_FLIGHTS {
+            let Some(waiting) = self.recovery.pop_front() else {
+                break;
+            };
+            if !waiting.reply.is_closed() {
+                self.on_resolve(
+                    waiting.key,
+                    waiting.host,
+                    waiting.stale_version,
+                    true,
+                    waiting.reply,
+                );
+            }
+        }
     }
 
     fn start_flight(
@@ -1379,6 +1441,7 @@ where
     }
 
     fn maintain(&mut self) {
+        self.recovery.retain(|r| !r.reply.is_closed());
         let displaced = self.table.expire(clock(), EXPIRY_BATCH);
         self.release(displaced);
 
@@ -1397,8 +1460,7 @@ where
             };
             self.resolving.remove(&flight.key);
             if matches!(self.session, Session::Open(_)) {
-                self.outbox
-                    .push_back(RouteStreamRequest::Unsubscribe { id });
+                self.unsubscribe(id);
             }
             if !flight.waiters.is_empty() {
                 self.record_call(Operation::SubscribeRoute, Outcome::Timeout);
@@ -1425,8 +1487,7 @@ where
         }
         if matches!(self.session, Session::Open(_)) {
             for id in displaced.unsubscribe {
-                self.outbox
-                    .push_back(RouteStreamRequest::Unsubscribe { id });
+                self.unsubscribe(id);
                 self.record_call(Operation::Unsubscribe, Outcome::Success);
             }
         }
@@ -1436,6 +1497,17 @@ where
         self.effects
             .signals
             .extend(entry.rules.rules().iter().map(WakeKey::of));
+    }
+
+    fn unsubscribe(&mut self, id: SubscriptionId) {
+        // A stalled writer may still have the corresponding subscribe queued.
+        // Drop both messages in that case so repeated timeouts cannot pile up.
+        if let Some(index) = self.outbox.iter().position(|request|
+            matches!(request, RouteStreamRequest::Subscribe { id: queued, .. } if *queued == id)) {
+            self.outbox.remove(index);
+        } else {
+            self.outbox.push_back(RouteStreamRequest::Unsubscribe { id });
+        }
     }
 
     fn flush_outbox(&mut self) {

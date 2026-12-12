@@ -211,10 +211,15 @@ path segments below it.
 | Path over 4,096 bytes | 414, with no lookup |
 | No rule covers the host and path | 404 |
 | The rule's instance is being deleted | 503 |
-| The lookup failed, timed out or found 64 other hosts already resolving | 503 |
+| A fresh lookup failed, timed out or found 64 other hosts already resolving | 503 |
 | 256 requests are already waiting for a lookup or a wake | 503 |
 | The control plane refused the wake, or the wake left the instance Failed | 503 |
 | The instance did not run within the route timeout | 503 |
+
+A request already waiting on a wake keeps its waiter permit and original
+deadline if a lost stream flushes the cache. These lookups queue in arrival
+order behind the 64 active lookups and share work by host. A push on the
+live subscription supersedes an in-flight fallback refresh.
 
 A lookup failure affects only requests for its own host; hosts already cached
 keep serving. A request for an instance that is not running waits for it under
