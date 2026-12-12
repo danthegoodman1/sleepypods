@@ -358,7 +358,6 @@ async fn policy_checks(
                 generation,
                 target.clone(),
                 BackendEndpoint::new("http://10.0.0.1:8080")?,
-                BackendGeneration::new(1),
             ),
         )),
     )
@@ -484,12 +483,19 @@ async fn policy_checks(
         store.enqueue_materialization(materialization.clone()),
     )
     .await?;
+    let expected = control_plane::materialization::MaterializationGuard {
+        materialization_id: materialization,
+        instance_generation: generation,
+        projection_generation: generation,
+        state: MaterializationState::Pending,
+        attempt: 0,
+    };
     check(
         relay,
         "force_delete_materialization",
         Once,
         store.force_delete_materialization(ForceDeleteMaterializationRequest::new(
-            materialization,
+            expected.clone(),
             "operator",
             "fenced old process",
         )),
@@ -500,6 +506,7 @@ async fn policy_checks(
         "force_release_exclusivity_key",
         Once,
         store.force_release_exclusivity_key(ForceReleaseExclusivityKeyRequest::new(
+            expected,
             target.clone(),
             "storage",
             "disk",

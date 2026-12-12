@@ -20,7 +20,7 @@ its lease without any record of the mutations it sent.
   The API server refuses it once the object changes or is replaced.
 - A create has no precondition, so it creates nothing that runs. The
   Deployment or StatefulSet is created with zero replicas. The driver
-  then reads the created object's UID and scales that object up with a patch
+  takes the UID from the create response and scales that object up with a patch
   conditional on the UID. Only the driver that saw the create succeed knows
   the UID, and cleanup removes the object before it proves absence. This one
   patch leaves the resourceVersion out, because the workload's controller
@@ -175,5 +175,7 @@ objects were removed by hand. Before using it on a live cluster, inspect and
 remove the objects and their Pods, and verify that an external singleton
 resource cannot still be attached by the old workload: the force operation
 releases the keys without proving absence. Record that evidence in the
-required operator and reason fields. The same applies to
-`ForceReleaseExclusivityKey`.
+required operator and reason fields. Both force calls reject a live lease
+and require the guard returned by a current status inspection.
+`ForceReleaseExclusivityKey` applies only to parked cleanup without a driver.
+Follow the [recovery procedure](operator-guide.md) before either override.

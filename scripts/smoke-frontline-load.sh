@@ -400,10 +400,16 @@ else
     "${repo_root}"
 fi
 
+# The fixture is private to the current user. Rootless Docker maps that
+# host user to uid 0 inside the container.
+fixture_user="$(id -u):$(id -g)"
+if [[ "$(docker info --format '{{json .SecurityOptions}}')" == *'"name=rootless"'* ]]; then
+  fixture_user="0:0"
+fi
 echo "Starting frontline load-smoke helper"
 docker run -d \
   --name "${helper_name}" \
-  --user "$(id -u):$(id -g)" \
+  --user "${fixture_user}" \
   --volume "${tls_cert_dir}:/control-plane-fixture:ro" \
   --env "SLEEPYPODS_LOAD_SMOKE_CP_CERT_FILE=/control-plane-fixture/platform/cp.crt" \
   --env "SLEEPYPODS_LOAD_SMOKE_CP_KEY_FILE=/control-plane-fixture/platform/cp.key" \

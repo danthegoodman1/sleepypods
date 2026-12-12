@@ -19,9 +19,9 @@ use hyper_util::{
 use proxy_core::{DrainTracker, Shutdown};
 use rcgen::generate_simple_self_signed;
 use sleepypods_api::{
-    BackendEndpoint, BackendGeneration, Generation, Http01ChallengeKey, Http01ChallengeRecord,
-    InstanceId, InstanceState, PathPrefix, RouteBindingId, RouteEntry, RouteHost, RouteIdentity,
-    RouteKind, RouteRule,
+    BackendEndpoint, Generation, Http01ChallengeKey, Http01ChallengeRecord, InstanceId,
+    InstanceState, PathPrefix, RouteBindingId, RouteEntry, RouteHost, RouteIdentity, RouteKind,
+    RouteRule,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -382,6 +382,12 @@ async fn frontline_runtime_wires_tls_passthrough_listener_to_sni_route_and_prese
         let upstream_response = upstream_response.clone();
         async move {
             let (mut stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+            assert_eq!(
+                proxy_core::read_instance_claim(&mut stream, "instance-a", 3)
+                    .await
+                    .unwrap(),
+                None
+            );
             let mut received = vec![0; expected.len()];
             stream
                 .read_exact(&mut received)
@@ -593,7 +599,13 @@ async fn listener_websocket_forwards_cached_ready_route_bidirectionally_and_clos
     );
     let (path_seen_tx, path_seen_rx) = oneshot::channel();
     let upstream_task = tokio::spawn(async move {
-        let (stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+        let (mut stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+        assert_eq!(
+            proxy_core::read_instance_claim(&mut stream, "instance-a", 3)
+                .await
+                .unwrap(),
+            None
+        );
         let mut websocket = accept_hdr_async(
             stream,
             AssertListenerWebSocketRequest {
@@ -1122,7 +1134,13 @@ async fn spawn_http_upstream(
     let addr = listener.local_addr().expect("upstream addr");
     let task = tokio::spawn(async move {
         for _ in 0..requests {
-            let (stream, _) = listener.accept().await.expect("upstream accepts");
+            let (mut stream, _) = listener.accept().await.expect("upstream accepts");
+            assert_eq!(
+                proxy_core::read_instance_claim(&mut stream, "instance-a", 3)
+                    .await
+                    .unwrap(),
+                None
+            );
             http1::Builder::new()
                 .serve_connection(
                     TokioIo::new(stream),
@@ -1156,7 +1174,13 @@ async fn spawn_forwarded_header_asserting_http_upstream(
         .expect("upstream binds");
     let addr = listener.local_addr().expect("upstream addr");
     let task = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("upstream accepts");
+        let (mut stream, _) = listener.accept().await.expect("upstream accepts");
+        assert_eq!(
+            proxy_core::read_instance_claim(&mut stream, "instance-a", 3)
+                .await
+                .unwrap(),
+            None
+        );
         http1::Builder::new()
             .serve_connection(
                 TokioIo::new(stream),
@@ -1247,7 +1271,13 @@ async fn spawn_h2c_grpc_upstream() -> (SocketAddr, JoinHandle<()>) {
         .expect("upstream binds");
     let addr = listener.local_addr().expect("upstream addr");
     let task = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("upstream accepts");
+        let (mut stream, _) = listener.accept().await.expect("upstream accepts");
+        assert_eq!(
+            proxy_core::read_instance_claim(&mut stream, "instance-a", 3)
+                .await
+                .unwrap(),
+            None
+        );
 
         http2::Builder::new(TokioExecutor::new())
             .serve_connection(
@@ -1312,6 +1342,12 @@ async fn spawn_chunked_upstream() -> (SocketAddr, oneshot::Sender<()>, JoinHandl
     let (release_tx, release_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.expect("upstream accepts");
+        assert_eq!(
+            proxy_core::read_instance_claim(&mut stream, "instance-a", 3)
+                .await
+                .unwrap(),
+            None
+        );
         read_until(&mut stream, b"\r\n\r\n").await;
         stream
             .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n")
@@ -1422,8 +1458,8 @@ fn route_entry(
         backend: backend_uri_and_generation
             .as_ref()
             .map(|(uri, _generation)| backend(uri.clone())),
-        backend_generation: backend_uri_and_generation
-            .map(|(_uri, generation)| BackendGeneration::new(generation)),
+        projection_generation: backend_uri_and_generation
+            .map(|(_uri, generation)| Generation::new(generation)),
     }
 }
 

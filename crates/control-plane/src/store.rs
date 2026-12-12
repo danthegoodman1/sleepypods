@@ -176,7 +176,7 @@ pub trait OperatorStore: LifecycleReads {
     fn load_materialization(
         &self,
         request: LoadMaterializationRequest,
-    ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>>;
+    ) -> StoreFuture<'_, StoreResult<Option<crate::materialization::MaterializationInspection>>>;
 
     fn enqueue_materialization(&self, id: MaterializationId) -> StoreFuture<'_, StoreResult<bool>>;
 

@@ -10,7 +10,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use proxy_core::DrainTracker;
-use sleepypods_api::{BackendEndpoint, BackendGeneration, Generation, InstanceId};
+use sleepypods_api::{BackendEndpoint, Generation, InstanceId};
 use tokio::net::TcpListener;
 
 use crate::{
@@ -32,7 +32,13 @@ async fn frontline_http1_forwards_ready_backend_request_and_response() {
     let ready = ready_backend(format!("http://{upstream_addr}"));
 
     let upstream_task = tokio::spawn(async move {
-        let (stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+        let (mut stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+        assert_eq!(
+            proxy_core::read_instance_claim(&mut stream, "instance-a", 11)
+                .await
+                .unwrap(),
+            None
+        );
 
         http1::Builder::new()
             .serve_connection(
@@ -150,7 +156,13 @@ async fn frontline_http2_cleartext_forwards_body_to_h2_upstream() {
     let ready = ready_backend(format!("http://{upstream_addr}"));
 
     let upstream_task = tokio::spawn(async move {
-        let (stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+        let (mut stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+        assert_eq!(
+            proxy_core::read_instance_claim(&mut stream, "instance-a", 11)
+                .await
+                .unwrap(),
+            None
+        );
 
         http2::Builder::new(TokioExecutor::new())
             .serve_connection(
@@ -219,7 +231,13 @@ async fn frontline_h2c_grpc_shaped_forwarding_preserves_body_and_trailers() {
     let grpc_response = Bytes::from_static(b"\0\0\0\0\x05hello");
 
     let upstream_task = tokio::spawn(async move {
-        let (stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+        let (mut stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+        assert_eq!(
+            proxy_core::read_instance_claim(&mut stream, "instance-a", 11)
+                .await
+                .unwrap(),
+            None
+        );
 
         http2::Builder::new(TokioExecutor::new())
             .serve_connection(
@@ -319,6 +337,6 @@ fn ready_backend(uri: impl Into<String>) -> ReadyBackend {
         instance_id: InstanceId::new("instance-a").expect("instance id"),
         instance_generation: Generation::new(7),
         backend: BackendEndpoint::new(uri).expect("backend endpoint"),
-        backend_generation: Some(BackendGeneration::new(11)),
+        projection_generation: Generation::new(11),
     }
 }

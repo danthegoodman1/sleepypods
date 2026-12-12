@@ -167,7 +167,11 @@ pub(super) async fn status(
     else {
         return Ok(None);
     };
-    Ok(Some(MaterializationWorkStatus {
+    Ok(Some(status_from_row(&row)))
+}
+
+pub(super) fn status_from_row(row: &tokio_postgres::Row) -> MaterializationWorkStatus {
+    MaterializationWorkStatus {
         next_attempt_at_unix_millis: row.get("next_attempt_at_unix_millis"),
         operation_deadline_unix_millis: row.get("operation_deadline_unix_millis"),
         operation_remaining: row
@@ -177,7 +181,7 @@ pub(super) async fn status(
         failure_kind: row.get("failure_kind"),
         failure_message: row.get("failure_message"),
         wake_failure_message: row.get("wake_failure_message"),
-    }))
+    }
 }
 
 /// Records one failed attempt and schedules the next after a capped backoff.

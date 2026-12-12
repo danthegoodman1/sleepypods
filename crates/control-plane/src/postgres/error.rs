@@ -65,6 +65,7 @@ pub(crate) fn map_postgres_error(error: tokio_postgres::Error) -> StoreError {
 
 fn unique_violation_resource(constraint: Option<&str>) -> &'static str {
     match constraint {
+        Some("materialization_key_reservations_pkey") => "exclusivity reservation",
         Some("instances_pkey") => "instance",
         Some("route_bindings_pkey") | Some("route_bindings_identity_key_key") => "route binding",
         Some("workload_class_versions_pkey") => "workload class version",

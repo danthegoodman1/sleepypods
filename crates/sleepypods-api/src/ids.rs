@@ -17,16 +17,50 @@ pub struct InvalidInstanceIdError {
     message: &'static str,
 }
 
+/// IDs stored directly in B-tree keys, measured in UTF-8 bytes.
+pub const MAX_RESOURCE_ID_BYTES: usize = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidResourceId {
+    field: &'static str,
+    reason: &'static str,
+}
+
+impl InvalidResourceId {
+    pub fn field(&self) -> &'static str {
+        self.field
+    }
+}
+
+impl fmt::Display for InvalidResourceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.field, self.reason)
+    }
+}
+
+impl Error for InvalidResourceId {}
+
+fn resource_id(field: &'static str, value: String) -> Result<String, InvalidResourceId> {
+    let reason = if value.len() > MAX_RESOURCE_ID_BYTES {
+        "exceeds 1024 bytes"
+    } else if value.contains('\0') {
+        "contains a NUL byte"
+    } else if value.trim().is_empty() {
+        "must not be empty"
+    } else {
+        return Ok(value);
+    };
+    Err(InvalidResourceId { field, reason })
+}
+
 macro_rules! string_newtype {
     ($name:ident) => {
         #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(String);
 
         impl $name {
-            pub fn new(value: impl Into<String>) -> Result<Self, EmptyStringError> {
-                Ok(Self(
-                    NonEmptyString::new(stringify!($name), value)?.into_inner(),
-                ))
+            pub fn new(value: impl Into<String>) -> Result<Self, InvalidResourceId> {
+                resource_id(stringify!($name), value.into()).map(Self)
             }
 
             pub fn as_str(&self) -> &str {
@@ -41,7 +75,7 @@ macro_rules! string_newtype {
         }
 
         impl FromStr for $name {
-            type Err = EmptyStringError;
+            type Err = InvalidResourceId;
 
             fn from_str(value: &str) -> Result<Self, Self::Err> {
                 Self::new(value)
@@ -161,9 +195,6 @@ pub fn is_dns_label(value: &str) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Generation(u64);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BackendGeneration(u64);
-
 impl Generation {
     pub const fn new(value: u64) -> Self {
         Self(value)
@@ -178,23 +209,7 @@ impl Generation {
     }
 }
 
-impl BackendGeneration {
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
 impl fmt::Display for Generation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl fmt::Display for BackendGeneration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }

@@ -164,19 +164,19 @@ pub fn http_upstream_origin(ready: &ReadyBackend) -> Result<Uri, BackendForwardE
         ));
     }
     require_authority(&uri)?;
-    Ok(pod_route(ready)
-        .and_then(|route| route.origin(&uri).ok())
-        .unwrap_or(uri))
+    managed_route(ready)
+        .origin(&uri)
+        .map_err(|_| BackendForwardError::MissingAuthority)
 }
 
-/// The Pod route of a ready `http` backend whose Pod address was recorded.
-fn pod_route(ready: &ReadyBackend) -> Option<PodRoute> {
+pub(crate) fn managed_route(ready: &ReadyBackend) -> PodRoute {
     PodRoute::new(
         ready.instance_id.as_str(),
-        ready.backend_generation?.get(),
-        ready.backend.address()?.socket_addr(),
+        ready.projection_generation.get(),
+        ready.instance_generation.get(),
+        ready.backend.address().map(|address| address.socket_addr()),
     )
-    .ok()
+    .expect("an InstanceId is a DNS label")
 }
 
 fn require_authority(uri: &Uri) -> Result<&http::uri::Authority, BackendForwardError> {

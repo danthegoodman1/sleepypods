@@ -680,7 +680,7 @@ impl tower_service::Service<Uri> for LimitedConnector {
                 Some(stream) => stream,
                 None => {
                     let budget = connect_timeout.saturating_sub(started.elapsed());
-                    tokio::time::timeout(
+                    let stream = tokio::time::timeout(
                         budget,
                         crate::connect::retry_connect(budget, |tcp_timeout| {
                             connector.set_connect_timeout(Some(tcp_timeout));
@@ -694,7 +694,15 @@ impl tower_service::Service<Uri> for LimitedConnector {
                             "upstream HTTP connect timeout",
                         )
                     })??
-                    .into_inner()
+                    .into_inner();
+                    match pod_route {
+                        Some(route) => {
+                            route
+                                .verify(stream, connect_timeout.saturating_sub(started.elapsed()))
+                                .await?
+                        }
+                        None => stream,
+                    }
                 }
             };
             Ok(TokioIo::new(

@@ -1051,7 +1051,7 @@ mod tests {
     };
 
     use crate::{
-        ids::{BackendGeneration, WorkloadClassId},
+        ids::WorkloadClassId,
         instance::{InstanceRecord, InstanceState, InstanceValues},
         manifest::{
             render_manifests, ContainerPortTemplate, ContainerTemplate, EnvVarTemplate,
@@ -1669,7 +1669,7 @@ mod tests {
             &'a self,
             object: &'a KubernetesObject,
             precondition: Option<&'a LiveObjectIdentity>,
-        ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+        ) -> KubernetesClientFuture<'a, KubernetesClientResult<LiveObjectIdentity>> {
             Box::pin(async move {
                 let object_ref = object.object_ref();
                 let key = ref_key(&object_ref);
@@ -1689,7 +1689,7 @@ mod tests {
                         }
                         state.created += 1;
                         stored.identity = identity(&format!("created-{}", state.created));
-                        state.live.insert(key, stored);
+                        state.live.insert(key.clone(), stored);
                         if std::mem::take(&mut state.lose_create_response) {
                             return Err(KubernetesClientError::stale("response lost"));
                         }
@@ -1706,7 +1706,7 @@ mod tests {
                         *live = stored;
                     }
                 }
-                Ok(())
+                Ok(state.live[&key].identity.clone())
             })
         }
 
@@ -1829,7 +1829,6 @@ mod tests {
             target: MaterializationTarget::new("cluster-a", "apps").expect("valid target"),
             state: MaterializationState::Pending,
             backend: None,
-            backend_generation: BackendGeneration::new(7),
             rendered_objects,
             exclusivity_keys: Vec::new(),
             reconciliation_lease: None,

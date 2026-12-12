@@ -26,7 +26,7 @@ async fn accept_instance_claim<IO>(mut io: IO, instance_id: &str) -> std::io::Re
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let first = read_instance_claim(&mut io, instance_id).await?;
+    let first = read_instance_claim(&mut io, instance_id, 1).await?;
     Ok(SidecarIo::new(io, first))
 }
 
@@ -42,7 +42,7 @@ fn counts(connects: &PodRouteConnects) -> [u64; 6] {
 }
 
 fn route(instance: &str, address: &str) -> PodRoute {
-    PodRoute::new(instance, 9, address.parse().unwrap()).unwrap()
+    PodRoute::new(instance, 1, 9, Some(address.parse().unwrap())).unwrap()
 }
 
 #[test]
@@ -72,10 +72,13 @@ fn origins_differ_by_instance_address_and_generation() {
     let service: Uri = "http://10.96.0.10:80".parse().unwrap();
     let address: SocketAddr = "10.244.1.5:15000".parse().unwrap();
     let origins = [
-        PodRoute::new("tenant-a", 9, address).unwrap(),
-        PodRoute::new("tenant-b", 9, address).unwrap(),
-        PodRoute::new("tenant-a", 10, address).unwrap(),
-        PodRoute::new("tenant-a", 9, "10.244.1.6:15000".parse().unwrap()).unwrap(),
+        PodRoute::new("tenant-a", 1, 9, Some(address)).unwrap(),
+        PodRoute::new("tenant-b", 1, 9, Some(address)).unwrap(),
+        PodRoute::new("tenant-a", 1, 10, Some(address)).unwrap(),
+        PodRoute::new("tenant-a", 2, 9, Some(address)).unwrap(),
+        PodRoute::new("tenant-a", 1, 9, None).unwrap(),
+        PodRoute::new("tenant-a", 2, 9, None).unwrap(),
+        PodRoute::new("tenant-a", 1, 9, Some("10.244.1.6:15000".parse().unwrap())).unwrap(),
     ]
     .map(|route| route.origin(&service).unwrap().authority().unwrap().clone());
 
@@ -95,14 +98,14 @@ fn a_pod_route_needs_an_instance_id_that_is_a_dns_label() {
         &"a".repeat(64),
     ] {
         assert!(
-            PodRoute::new(invalid, 1, "10.0.0.1:1".parse().unwrap()).is_err(),
+            PodRoute::new(invalid, 1, 1, Some("10.0.0.1:1".parse().unwrap())).is_err(),
             "{invalid:?}"
         );
     }
 }
 
 #[tokio::test]
-async fn a_sidecar_echoes_a_claim_for_its_own_instance_and_then_serves_the_connection() {
+async fn a_sidecar_acknowledges_a_claim_for_its_own_instance_and_then_serves_the_connection() {
     let (mut client, server) = duplex(1024);
     let sidecar = tokio::spawn(async move {
         let mut io = accept_instance_claim(server, "tenant-a").await.unwrap();
@@ -111,10 +114,10 @@ async fn a_sidecar_echoes_a_claim_for_its_own_instance_and_then_serves_the_conne
         assert_eq!(&request, b"GET ");
     });
 
-    client.write_all(&claim_line("tenant-a")).await.unwrap();
-    let mut echo = vec![0; claim_line("tenant-a").len()];
+    client.write_all(&claim_line("tenant-a", 1)).await.unwrap();
+    let mut echo = vec![0; claim_line("tenant-a", 1).len()];
     client.read_exact(&mut echo).await.unwrap();
-    assert_eq!(echo, claim_line("tenant-a"));
+    assert_eq!(echo, b"\0sleepypods-ready/2 tenant-a 1\n");
     client.write_all(b"GET ").await.unwrap();
     sidecar.await.unwrap();
 }
@@ -122,7 +125,7 @@ async fn a_sidecar_echoes_a_claim_for_its_own_instance_and_then_serves_the_conne
 #[tokio::test]
 async fn a_sidecar_closes_a_claim_for_another_instance_without_an_echo() {
     let (mut client, server) = duplex(1024);
-    client.write_all(&claim_line("tenant-b")).await.unwrap();
+    client.write_all(&claim_line("tenant-b", 1)).await.unwrap();
 
     let error = accept_instance_claim(server, "tenant-a").await.unwrap_err();
 
@@ -134,15 +137,15 @@ async fn a_sidecar_closes_a_claim_for_another_instance_without_an_echo() {
 
 #[tokio::test]
 async fn a_sidecar_refuses_a_malformed_claim() {
-    let mut followed = claim_line("tenant-a");
+    let mut followed = claim_line("tenant-a", 1);
     followed.extend_from_slice(b"GET / HTTP/1.1\r\n");
-    let mut long = b"\0sleepypods-instance ".to_vec();
-    long.extend_from_slice(&[b'a'; 80]);
+    let mut long = b"\0sleepypods-query/2 ".to_vec();
+    long.extend_from_slice(&[b'a'; 100]);
     for (claim, kind) in [
         (followed, std::io::ErrorKind::InvalidData),
         (long, std::io::ErrorKind::InvalidData),
         (
-            b"\0sleepypods-instance tenant-a".to_vec(),
+            b"\0sleepypods-query/2 tenant-a".to_vec(),
             std::io::ErrorKind::UnexpectedEof,
         ),
     ] {
@@ -192,7 +195,7 @@ async fn sidecar(instance: &'static str) -> (SocketAddr, Arc<AtomicUsize>) {
 async fn a_pod_whose_sidecar_confirms_the_instance_connects() {
     let (address, accepted) = sidecar("tenant-a").await;
     let (routes, connects) = counted_routes();
-    let route = PodRoute::new("tenant-a", 1, address).unwrap();
+    let route = PodRoute::new("tenant-a", 1, 1, Some(address)).unwrap();
 
     assert!(routes
         .connect(&route, Duration::from_secs(10))
@@ -207,10 +210,10 @@ async fn a_pod_whose_sidecar_confirms_the_instance_connects() {
 }
 
 #[tokio::test]
-async fn a_pod_of_another_instance_fails_once_per_backend_generation() {
+async fn a_pod_of_another_instance_fails_once_per_route_revision() {
     let (address, accepted) = sidecar("tenant-b").await;
     let (routes, connects) = counted_routes();
-    let stale = PodRoute::new("tenant-a", 1, address).unwrap();
+    let stale = PodRoute::new("tenant-a", 1, 1, Some(address)).unwrap();
 
     assert!(routes
         .connect(&stale, Duration::from_secs(10))
@@ -222,8 +225,8 @@ async fn a_pod_of_another_instance_fails_once_per_backend_generation() {
         .is_none());
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
-    // A new backend generation is a new certification of the address.
-    let recertified = PodRoute::new("tenant-a", 2, address).unwrap();
+    // A new route revision is a new certification of the address.
+    let recertified = PodRoute::new("tenant-a", 1, 2, Some(address)).unwrap();
     assert!(routes
         .connect(&recertified, Duration::from_secs(10))
         .await
@@ -245,7 +248,7 @@ async fn a_refusing_pod_address_fails_at_once() {
 
     let connected = routes
         .connect(
-            &PodRoute::new("tenant-a", 1, address).unwrap(),
+            &PodRoute::new("tenant-a", 1, 1, Some(address)).unwrap(),
             Duration::from_secs(10),
         )
         .await;
@@ -274,7 +277,7 @@ async fn a_silent_pod_address_fails_after_the_attempt_timeout() {
 
     let connected = routes
         .connect(
-            &PodRoute::new("tenant-a", 1, address).unwrap(),
+            &PodRoute::new("tenant-a", 1, 1, Some(address)).unwrap(),
             Duration::from_secs(10),
         )
         .await;
@@ -296,7 +299,7 @@ async fn a_pod_attempt_never_outlasts_the_callers_budget() {
     let connected = timeout(
         Duration::from_millis(200),
         PodRoutes::default().connect(
-            &PodRoute::new("tenant-a", 1, address).unwrap(),
+            &PodRoute::new("tenant-a", 1, 1, Some(address)).unwrap(),
             Duration::from_millis(50),
         ),
     )

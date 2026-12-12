@@ -221,18 +221,28 @@ async fn connect_upstream(
         .unwrap_or(host);
     let port = upstream_origin.port_u16().unwrap_or(80);
     let started = tokio::time::Instant::now();
-    let pod = match PodRoute::from_origin(upstream_origin) {
-        Some(route) => pod_routes.connect(&route, setup_budget).await,
+    let route = PodRoute::from_origin(upstream_origin);
+    let pod = match &route {
+        Some(route) => pod_routes.connect(route, setup_budget).await,
         None => None,
     };
     let stream = match pod {
         Some(stream) => stream,
-        None => crate::connect::connect_tcp_attempts(
-            (host, port),
-            setup_budget.saturating_sub(started.elapsed()),
-        )
-        .await
-        .map_err(connect)?,
+        None => {
+            let stream = crate::connect::connect_tcp_attempts(
+                (host, port),
+                setup_budget.saturating_sub(started.elapsed()),
+            )
+            .await
+            .map_err(connect)?;
+            match route {
+                Some(route) => route
+                    .verify(stream, setup_budget.saturating_sub(started.elapsed()))
+                    .await
+                    .map_err(connect)?,
+                None => stream,
+            }
+        }
     };
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
         .max_buf_size(MAX_REJECTION_BODY)

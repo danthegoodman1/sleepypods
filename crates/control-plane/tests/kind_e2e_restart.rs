@@ -244,7 +244,6 @@ async fn restart_during_wake_recovers_without_stale_backend(
         .wake_instance(ProxyWakeInstanceRequest {
             instance_id: "restart-wake".into(),
             expected_generation: created.generation,
-            backend_generation: None,
         })
         .await?
         .into_inner();
@@ -666,7 +665,6 @@ async fn route_reassignment_after_restart_does_not_serve_stale_backend(
             .wake_instance(ProxyWakeInstanceRequest {
                 instance_id: instance_id.into(),
                 expected_generation: instance.generation,
-                backend_generation: None,
             })
             .await?
             .into_inner();

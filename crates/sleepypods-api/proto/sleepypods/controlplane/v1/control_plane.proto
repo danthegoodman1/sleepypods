@@ -112,9 +112,9 @@ enum SidecarReportIdleUnavailableReason {
 message ProxyWakeInstanceRequest {
   string instance_id = 1;
   uint64 expected_generation = 2;
-  // Optional minimum freshness; the control plane allocates an actual value
-  // greater than the previous materialization generation, including deleted rows.
-  optional uint64 backend_generation = 3;
+  // Older requests cannot choose or advance server-owned generations.
+  reserved 3;
+  reserved "backend_generation";
 }
 
 message ProxyWakeInstanceResponse {
@@ -129,8 +129,11 @@ message ProxyWakeInstanceResponse {
 message ProxyWakeReadyResult {
   string instance_id = 1;
   uint64 instance_generation = 2;
-  string backend_uri = 3;
-  uint64 backend_generation = 4;
+  reserved 3, 4;
+  reserved "backend_generation";
+  // Only clients that understand the managed handshake see the Service.
+  optional uint64 projection_generation = 6;
+  string backend_uri = 7;
   // The ready backend's Pod address, as IP and port with IPv6 bracketed.
   optional string backend_address = 5;
 }
@@ -225,9 +228,11 @@ message ProxyRouteEntry {
   string instance_id = 2;
   InstanceState instance_state = 3;
   uint64 instance_generation = 4;
+  reserved 5, 6;
+  reserved "backend_generation";
+  optional uint64 projection_generation = 8;
   // The ready backend's Service address.
-  optional string backend_uri = 5;
-  optional uint64 backend_generation = 6;
+  optional string backend_uri = 9;
   // The ready backend's Pod address, as IP and port with IPv6 bracketed: the
   // ready endpoint's IP on the sidecar's listen port. HTTP and WebSocket
   // forwarding try it before backend_uri.
@@ -602,10 +607,21 @@ message ReconcileMaterializationResponse {
   string failure_message = 14;
   // Why the last wake ended in failure; kept while its cleanup retries.
   string wake_failure_message = 15;
+  // Pass this snapshot back unchanged for either force operation.
+  MaterializationGuard guard = 16;
+}
+
+message MaterializationGuard {
+  string materialization_id = 1;
+  uint64 instance_generation = 2;
+  uint64 projection_generation = 3;
+  string state = 4;
+  uint64 attempt = 5;
 }
 
 // Addresses the instance's materialization in this control plane's target.
 message ForceDeleteMaterializationRequest {
+  MaterializationGuard expected = 4;
   string instance_id = 1;
   string operator = 2;
   string reason = 3;
@@ -640,6 +656,7 @@ message ProjectionObservation {
 }
 
 message ForceReleaseExclusivityKeyRequest {
+  MaterializationGuard expected = 7;
   string cluster_id = 1;
   string namespace = 2;
   string key_name = 3;

@@ -156,7 +156,17 @@ impl FrontlineTlsAdapter {
         Client: AsyncRead + AsyncWrite + Unpin,
     {
         let upstream = passthrough_backend_addr(ready)?;
+        let started = tokio::time::Instant::now();
         let upstream = proxy_core::connect_tcp(upstream, self.resources.setup_timeout())
+            .await
+            .map_err(TlsPassthroughError::Connect)?;
+        let upstream = crate::forward::managed_route(ready)
+            .verify(
+                upstream,
+                self.resources
+                    .setup_timeout()
+                    .saturating_sub(started.elapsed()),
+            )
             .await
             .map_err(TlsPassthroughError::Connect)?;
         let client = PrefixedStream::new(client_hello.bytes, client);

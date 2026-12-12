@@ -85,7 +85,6 @@ async fn wake(
     .wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
         instance_id: instance.id.as_str().to_owned(),
         expected_generation: instance.generation.get(),
-        backend_generation: None,
     }))
     .await?
     .into_inner())
@@ -323,11 +322,16 @@ async fn postgres_force_delete_leaves_a_wakeable_instance() -> TestResult {
     with_store(|store, raw| async move {
         let class = class(&store, "force-class").await?;
         let force = |id: control_plane::MaterializationId| {
-            store.force_delete_materialization(ForceDeleteMaterializationRequest::new(
-                id,
-                "operator",
-                "old driver fenced; cluster cleanup confirmed",
-            ))
+            let store = &store;
+            async move {
+                store
+                    .force_delete_materialization(ForceDeleteMaterializationRequest::new(
+                        inspect_guard(store, &id).await?,
+                        "operator",
+                        "old driver fenced; cluster cleanup confirmed",
+                    ))
+                    .await
+            }
         };
         // Whatever state the force delete leaves, it has a work row or can
         // accept a wake.
@@ -346,7 +350,18 @@ async fn postgres_force_delete_leaves_a_wakeable_instance() -> TestResult {
         let waking_target = target("force-waking");
         let pending = accepted(&store, &class, &waking_target, "force-waking").await?;
         let before = instance(&store, &pending.instance_id).await?;
+        let inspected = inspect_guard(&store, &pending.id).await?;
         force(pending.id.clone()).await?;
+        let audit = raw.query_one(
+            "SELECT materialization_id, instance_generation, projection_generation, state, attempt
+             FROM materialization_operator_audit_events WHERE operation = 'force_delete_materialization'",
+            &[],
+        ).await?;
+        assert_eq!(audit.get::<_, &str>("materialization_id"), inspected.materialization_id.as_str());
+        assert_eq!(audit.get::<_, i64>("instance_generation") as u64, inspected.instance_generation.get());
+        assert_eq!(audit.get::<_, i64>("projection_generation") as u64, inspected.projection_generation.get());
+        assert_eq!(audit.get::<_, &str>("state"), "pending");
+        assert_eq!(audit.get::<_, i64>("attempt"), 0);
         let settled = instance(&store, &pending.instance_id).await?;
         assert_eq!(settled.state, InstanceState::Failed);
         assert_eq!(settled.generation, before.generation.next());
@@ -558,6 +573,13 @@ async fn postgres_cleanup_retries_until_it_succeeds_and_a_failed_wake_ends() -> 
         let claimed = claim_next(&store, MaterializationState::Pending, &wake_target, "driver", LEASE)
             .await?
             .ok_or("the wake is due")?;
+        let completion = CompleteWakeReconciliationRequest::new(
+            claimed.id.clone(), "driver", claimed.reconciliation_lease.as_ref().unwrap().attempt,
+            complete_for_reconciled_pending(&pending, "http://10.0.0.1:80"),
+        );
+        let late = store.complete_wake_reconciliation(completion).await;
+        assert!(matches!(late, Err(StoreError::LeaseConflict { ref message }) if message.contains("deadline")), "{late:?}");
+        assert_eq!(instance(&store, &pending.instance_id).await?.state, InstanceState::Waking);
         assert!(fail(&claimed, false).await?);
         assert_eq!(
             instance(&store, &pending.instance_id).await?.state,
@@ -596,7 +618,10 @@ impl KubernetesMaterializerClient for IdleMember {
         &'a self,
         object: &'a KubernetesObject,
         precondition: Option<&'a control_plane::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+    ) -> KubernetesClientFuture<
+        'a,
+        KubernetesClientResult<control_plane::projection::LiveObjectIdentity>,
+    > {
         self.0.apply_object(object, precondition)
     }
     fn delete_object<'a>(
@@ -676,7 +701,8 @@ async fn postgres_pod_address_is_recorded_and_cleared_with_the_backend() -> Test
         let deleted = store
             .load_materialization(LoadMaterializationRequest::new(claimed.id))
             .await?
-            .ok_or("the row is gone")?;
+            .ok_or("the row is gone")?
+            .record;
         assert_eq!(deleted.state, MaterializationState::Deleted);
         assert_eq!(deleted.backend, None);
         let stored: Option<String> = raw
@@ -801,10 +827,7 @@ async fn postgres_wake_during_drain_grace_revives_the_projection() -> TestResult
             Some(POD_ADDRESS),
             "the Pod is the same one, so its address stands"
         );
-        assert_eq!(
-            projection.backend_generation.get(),
-            awake.materialization.backend_generation.get() + 1
-        );
+        assert!(projection.instance_generation > awake.materialization.instance_generation);
         assert_eq!(projection.rendered_objects, awake.materialization.rendered_objects);
         assert_eq!(intents().await?, 0);
         assert!(
@@ -925,6 +948,40 @@ async fn postgres_completions_and_deletion_share_one_lock_order() -> TestResult 
         )
         .await?;
         let locker_task = tokio::spawn(connection);
+        // A plain row lock (no update) must not let a pre-wait clock
+        // authorize a completion once either budget has run out.
+        for (name, column, lock) in [
+            ("wake-budget", "operation_deadline_unix_millis", "SELECT 1 FROM instances WHERE instance_id = $1 FOR UPDATE"),
+            ("wake-lease", "reconcile_lease_expires_at_unix_millis", "SELECT 1 FROM materializations WHERE instance_id = $1 FOR UPDATE"),
+            ("wake-expiry", "operation_deadline_unix_millis", "SELECT 1 FROM materializations WHERE instance_id = $1 FOR UPDATE"),
+        ] {
+            let tgt = target(name);
+            let pending = accepted(&store, &class, &tgt, name).await?;
+            let claimed = claim_next(&store, MaterializationState::Pending, &tgt, "driver", LEASE).await?.unwrap();
+            let request = CompleteWakeReconciliationRequest::new(
+                claimed.id.clone(), "driver", claimed.reconciliation_lease.as_ref().unwrap().attempt,
+                complete_for_reconciled_pending(&pending, "http://10.0.0.1:80"),
+            );
+            raw.execute(&format!("UPDATE materializations SET {column} = (extract(epoch from clock_timestamp()) * 1000)::bigint + 500 WHERE materialization_id = $1"), &[&claimed.id.as_str()]).await?;
+            let holder = locker.transaction().await?;
+            holder.query_one(lock, &[&name]).await?;
+            let waiting_store = store.clone();
+            let job = tokio::spawn(async move { waiting_store.complete_wake_reconciliation(request).await });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let row = raw.query_one(
+                        "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock')",
+                        &[&sessions],
+                    ).await.unwrap();
+                    if row.get::<_,bool>(0) { break; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await?;
+            tokio::time::sleep(Duration::from_millis(510)).await;
+            holder.rollback().await?;
+            assert!(matches!(job.await?, Err(StoreError::LeaseConflict { .. })));
+            assert_eq!(instance(&store, &pending.instance_id).await?.state, InstanceState::Waking);
+        }
         for completion in ["complete-wake", "finalize-sleep", "mark-deleted"] {
             for deletion_first in [false, true] {
                 let name = format!("order-{completion}-{deletion_first}");
@@ -1111,7 +1168,10 @@ impl KubernetesMaterializerClient for PodsSettleAt {
         &'a self,
         object: &'a KubernetesObject,
         precondition: Option<&'a control_plane::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+    ) -> KubernetesClientFuture<
+        'a,
+        KubernetesClientResult<control_plane::projection::LiveObjectIdentity>,
+    > {
         self.0.apply_object(object, precondition)
     }
     fn delete_object<'a>(
@@ -1366,4 +1426,192 @@ async fn postgres_delete_of_a_running_instance_has_no_drain_grace() -> TestResul
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn postgres_wide_keys_survive_operator_create_route_resolution_and_wake() -> TestResult {
+    with_store(exercise_wide_keys).await
+}
+
+async fn exercise_wide_keys(store: PostgresStore, raw: tokio_postgres::Client) -> TestResult {
+    use control_plane::api::StoreBackedOperatorApi;
+    use pb::operator_control_plane_server::OperatorControlPlane;
+
+    let class = exclusive_workload_class();
+    store
+        .create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone()))
+        .await?;
+    let disk: String = raw
+        .query_one(
+            "SELECT string_agg(md5(i::text), '' ORDER BY i) FROM generate_series(1,128) i",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(disk.len(), 4096);
+    let path = format!("/{}", &disk[1..]);
+    let target = target("wide");
+    let api = StoreBackedOperatorApi::new(
+        Arc::new(store.clone()),
+        KubernetesMaterializer::new(LifecycleKubernetes::default()),
+        target.clone(),
+    );
+    let request = pb::CreateInstanceRequest {
+        instance_id: "wide".into(),
+        workload_class: Some(pb::WorkloadClassVersionRef {
+            class_id: class.reference.class_id.as_str().into(),
+            version: class.reference.version.get(),
+        }),
+        values: [
+            ("tenant".into(), "wide".into()),
+            ("volume_handle".into(), disk.clone()),
+            ("license_handle".into(), "é".repeat(2048)),
+        ]
+        .into(),
+        routes: vec![pb::InstanceRoute {
+            route_binding_id: "x".repeat(1024),
+            identity: Some(pb::RouteIdentity {
+                kind: Some(pb::route_identity::Kind::Http(pb::HttpRouteIdentity {
+                    host: Some(pb::RouteHost {
+                        kind: pb::RouteHostKind::Exact as i32,
+                        host: "wide.example.com".into(),
+                    }),
+                    path_prefix: Some(path.clone()),
+                })),
+            }),
+        }],
+    };
+    let mut bad_id = request.clone();
+    bad_id.routes[0].route_binding_id.push('x');
+    let mut bad_class = request.clone();
+    bad_class.workload_class.as_mut().unwrap().class_id = "č".repeat(513);
+    let mut bad_value = request.clone();
+    bad_value.values.get_mut("volume_handle").unwrap().push('x');
+    for invalid in [bad_id, bad_class, bad_value] {
+        let error = api
+            .create_instance(tonic::Request::new(invalid))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+    let count: i64 = raw
+        .query_one("SELECT count(*) FROM instances", &[])
+        .await?
+        .get(0);
+    assert_eq!(count, 0);
+    let created = api
+        .create_instance(tonic::Request::new(request.clone()))
+        .await?
+        .into_inner();
+    assert_eq!(
+        created,
+        api.create_instance(tonic::Request::new(request))
+            .await?
+            .into_inner()
+    );
+
+    let identity = http_identity("wide.example.com", Some(&path));
+    let route = resolve_route(&store, identity.clone(), target.clone())
+        .await?
+        .unwrap();
+    assert_eq!(route.route_binding_id.as_str(), "x".repeat(1024));
+    let duplicate = create_route_binding_request("different-id", "wide", identity);
+    assert!(matches!(
+        store.create_route_binding(duplicate).await,
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    let owner = instance(&store, &route.instance_id).await?;
+    wake(&store, &target, &owner).await?;
+    let pending = active(&store, &target, &owner.id).await?.unwrap();
+    assert_eq!(
+        pending.exclusivity_keys,
+        class.render_exclusivity_keys(&owner.values)?
+    );
+    let competing = create_exclusive_instance(
+        &store,
+        &class.reference,
+        "competing",
+        &disk,
+        "other-license",
+    )
+    .await?;
+    let keys = class.render_exclusivity_keys(&competing.instance.values)?;
+    let conflict = accept_projection(&store, &competing.instance, &target, vec![], keys)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(conflict,StoreError::ExclusivityConflict { owner_instance_id: Some(id), .. } if id == "wide")
+    );
+    assert!(active(&store, &target, &competing.instance.id)
+        .await?
+        .is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_digest_collisions_never_reuse_or_misidentify_an_owner() -> TestResult {
+    with_store(exercise_digest_collisions).await
+}
+
+async fn exercise_digest_collisions(
+    store: PostgresStore,
+    raw: tokio_postgres::Client,
+) -> TestResult {
+    // Force collisions in this test's empty schema before inserting any keys.
+    raw.batch_execute(
+        "CREATE OR REPLACE FUNCTION storage_digest(value text) RETURNS bytea
+            LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$ SELECT sha256(''::bytea) $$",
+    )
+    .await?;
+    let class = class(&store, "collision-class").await?;
+    let a = store
+        .create_instance(create_instance_request(
+            "owner-a",
+            class.reference.clone(),
+            vec![],
+        ))
+        .await?
+        .instance;
+    let b = store
+        .create_instance(create_instance_request("owner-b", class.reference, vec![]))
+        .await?
+        .instance;
+    let first = create_route_binding_request("first", "owner-a", sni_identity("a.example.com"));
+    let bound = store.create_route_binding(first.clone()).await?;
+    assert_eq!(bound, store.create_route_binding(first).await?);
+    let other = create_route_binding_request("second", "owner-b", sni_identity("b.example.com"));
+    assert!(matches!(
+        store.create_route_binding(other).await,
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    let target = target("collision");
+    let keys = |disk| vec![RenderedExclusivityKey::new("disk", disk)];
+    let (left, right) = tokio::join!(
+        accept_projection(&store, &a, &target, vec![], keys("same")),
+        accept_projection(&store, &b, &target, vec![], keys("same")),
+    );
+    let (owner, loser, error) = match (left, right) {
+        (Ok(_), Err(error)) => (&a, &b, error),
+        (Err(error), Ok(_)) => (&b, &a, error),
+        result => panic!("expected one owner, got {result:?}"),
+    };
+    assert!(
+        matches!(error,StoreError::ExclusivityConflict { owner_instance_id: Some(id), .. } if id == owner.id.as_str())
+    );
+    let distinct = accept_projection(&store, loser, &target, vec![], keys("other")).await;
+    assert!(matches!(
+        distinct,
+        Err(StoreError::AlreadyExists {
+            resource: "exclusivity reservation"
+        })
+    ));
+    assert!(active(&store, &target, &loser.id).await?.is_none());
+    assert_eq!(
+        active(&store, &target, &owner.id)
+            .await?
+            .unwrap()
+            .exclusivity_keys,
+        keys("same")
+    );
+    Ok(())
 }

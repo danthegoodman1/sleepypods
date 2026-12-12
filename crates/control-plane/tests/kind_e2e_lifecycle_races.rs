@@ -254,7 +254,6 @@ async fn concurrent_wake_calls_converge(
                 .wake_instance(ProxyWakeInstanceRequest {
                     instance_id: "lifecycle-concurrent".to_owned(),
                     expected_generation: created.generation,
-                    backend_generation: None,
                 })
                 .await?
                 .into_inner();
@@ -880,7 +879,6 @@ async fn failed_wake_retry_rejects_stale_generation(
         .wake_instance(ProxyWakeInstanceRequest {
             instance_id: "lifecycle-failed-retry".to_owned(),
             expected_generation: failed.generation,
-            backend_generation: None,
         })
         .await?
         .into_inner();
@@ -1232,7 +1230,6 @@ async fn route_reassignment_invalidates_active_subscription(
             .wake_instance(ProxyWakeInstanceRequest {
                 instance_id: instance_id.to_owned(),
                 expected_generation: instance.generation,
-                backend_generation: None,
             })
             .await?
             .into_inner();

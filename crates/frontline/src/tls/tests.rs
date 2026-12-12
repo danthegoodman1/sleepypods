@@ -7,7 +7,7 @@ use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use proxy_core::DrainTracker;
 use rcgen::generate_simple_self_signed;
-use sleepypods_api::{BackendEndpoint, BackendGeneration, Generation, InstanceId, RouteIdentity};
+use sleepypods_api::{BackendEndpoint, Generation, InstanceId, RouteIdentity};
 use tokio::{
     io::{self, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -110,7 +110,13 @@ async fn https_termination_composes_with_frontline_http_forwarding() {
     let ready = ready_backend(format!("http://{upstream_addr}"));
 
     let upstream_task = tokio::spawn(async move {
-        let (stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+        let (mut stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+        assert_eq!(
+            proxy_core::read_instance_claim(&mut stream, "instance-a", 11)
+                .await
+                .unwrap(),
+            None
+        );
         http1::Builder::new()
             .serve_connection(
                 TokioIo::new(stream),
@@ -207,6 +213,12 @@ async fn passthrough_extracts_sni_and_preserves_preread_prefix_and_tail() {
         let upstream_response = upstream_response.clone();
         async move {
             let (mut stream, _) = upstream_listener.accept().await.expect("upstream accepts");
+            assert_eq!(
+                proxy_core::read_instance_claim(&mut stream, "instance-a", 11)
+                    .await
+                    .unwrap(),
+                None
+            );
             let mut received = vec![0; expected.len()];
             stream
                 .read_exact(&mut received)
@@ -291,6 +303,12 @@ async fn passthrough_waits_for_late_listener_after_refusal_and_sends_prefix_once
     let listener = TcpListener::bind(address).await.unwrap();
     let upstream = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            proxy_core::read_instance_claim(&mut socket, "instance-a", 11)
+                .await
+                .unwrap(),
+            None
+        );
         let mut actual = Vec::new();
         socket.read_to_end(&mut actual).await.unwrap();
         assert_eq!(actual, expected);
@@ -416,7 +434,7 @@ fn ready_backend(uri: impl Into<String>) -> ReadyBackend {
         instance_id: InstanceId::new("instance-a").expect("instance id"),
         instance_generation: Generation::new(7),
         backend: BackendEndpoint::new(uri).expect("backend endpoint"),
-        backend_generation: Some(BackendGeneration::new(11)),
+        projection_generation: Generation::new(11),
     }
 }
 
@@ -548,6 +566,35 @@ async fn passthrough_setup_timeout_and_cancellation_do_not_redial() {
 }
 
 #[tokio::test]
+async fn passthrough_withholds_clienthello_from_a_reused_service() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ready = ready_backend(format!("tcp://{}", listener.local_addr().unwrap()));
+    let (mut client, proxy_side) = io::duplex(4096);
+    client
+        .write_all(&client_hello(Some(sni_extension(b"db.example.com"))))
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+    let adapter = FrontlineTlsAdapter::new(TlsCertificateStore::disabled());
+    let wrong_sidecar = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut query = [0; b"\0sleepypods-query/2 instance-a 11\n".len()];
+        stream.read_exact(&mut query).await.unwrap();
+        assert_eq!(&query, b"\0sleepypods-query/2 instance-a 11\n");
+        stream
+            .write_all(b"\0sleepypods-ready/2 instance-a 12\n")
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        let mut leaked = Vec::new();
+        stream.read_to_end(&mut leaked).await.unwrap();
+        assert!(leaked.is_empty());
+    };
+    let (result, ()) = tokio::join!(passthrough(&adapter, &ready, proxy_side), wrong_sidecar);
+    assert!(result.is_err());
+}
+
+#[tokio::test]
 async fn passthrough_does_not_replay_after_clienthello_dispatch() {
     use std::time::Duration;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -562,6 +609,12 @@ async fn passthrough_does_not_replay_after_clienthello_dispatch() {
         passthrough(&adapter, &ready, proxy_side).await
     });
     let (mut upstream, _) = listener.accept().await.unwrap();
+    assert_eq!(
+        proxy_core::read_instance_claim(&mut upstream, "instance-a", 11)
+            .await
+            .unwrap(),
+        None
+    );
     let mut actual = vec![0; expected.len()];
     upstream.read_exact(&mut actual).await.unwrap();
     assert_eq!(actual, expected);

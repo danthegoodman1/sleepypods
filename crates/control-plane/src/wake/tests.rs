@@ -105,7 +105,8 @@ impl KubernetesMaterializerClient for NoKubernetes {
         &'a self,
         _: &'a KubernetesObject,
         _precondition: Option<&'a crate::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+    ) -> KubernetesClientFuture<'a, KubernetesClientResult<crate::projection::LiveObjectIdentity>>
+    {
         panic!("API must not apply")
     }
     fn delete_object<'a>(
@@ -232,7 +233,6 @@ async fn wake_during_drain_grace_answers_with_the_revived_projection() {
         target: request().target,
         state: MaterializationState::Ready,
         backend: Some(backend.clone()),
-        backend_generation: BackendGeneration::new(8),
         rendered_objects: Vec::new(),
         exclusivity_keys: Vec::new(),
         reconciliation_lease: None,

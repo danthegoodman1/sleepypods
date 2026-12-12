@@ -77,6 +77,7 @@ const DEFAULT_WEBSOCKET_STREAM_BYTES: u64 = 262_144;
 const DEFAULT_WEBSOCKET_STREAM_CHUNK_SIZE: u64 = 16_384;
 const DEFAULT_ROUTE_HOST: &str = "app.example.test";
 const DEFAULT_ROUTE_PATH: &str = "/smoke";
+const COLD_INSTANCE: &str = "frontline-load-smoke-cold-instance";
 const DEFAULT_COLD_ROUTE_PATH: &str = "/cold-smoke";
 const DEFAULT_GRPC_BACKEND_ADDR: &str = "0.0.0.0:18082";
 const REAL_GRPC_PATH: &str = "/sleepypods.controlplane.v1.ProxyControlPlane/WakeInstance";
@@ -210,23 +211,59 @@ async fn run_server(config: ServerConfig) -> Result<(), BoxError> {
         config.websocket_stream_bytes, config.websocket_stream_chunk_size
     );
 
-    let backend = serve_backend(
-        backend_listener,
+    // Keep a distinct cold target so the wake cannot use a warmed pool.
+    let cold_listener = TcpListener::bind((backend_addr.ip(), 0)).await?;
+    let backend_uri: Uri = config.backend_uri.parse()?;
+    let cold_uri = format!(
+        "http://{}:{}",
+        backend_uri.host().ok_or("missing backend host")?,
+        cold_listener.local_addr()?.port()
+    );
+    let cold_backend = serve_backend(
+        cold_listener,
+        COLD_INSTANCE,
         stats.clone(),
         config.websocket_stream_bytes,
         config.websocket_stream_chunk_size,
     );
+    let backend = serve_backend(
+        backend_listener,
+        "frontline-load-smoke-instance",
+        stats.clone(),
+        config.websocket_stream_bytes,
+        config.websocket_stream_chunk_size,
+    );
+    let grpc_listener = TcpListener::bind(grpc_backend_addr).await?;
+    let (ready, incoming) = tokio::sync::mpsc::channel(128);
+    let accept_grpc = async move {
+        loop {
+            let (mut stream, _) = grpc_listener.accept().await?;
+            // serve_with_incoming leaves this to us. Match tonic's normal
+            // listener so the direct and managed paths use the same setup.
+            stream.set_nodelay(true)?;
+            let ready = ready.clone();
+            tokio::spawn(async move {
+                if accept_backend(&mut stream, "frontline-load-smoke-real-grpc-instance")
+                    .await
+                    .is_ok()
+                {
+                    let _ = ready.send(Ok::<_, io::Error>(stream)).await;
+                }
+            });
+        }
+    };
     let grpc_backend = Server::builder()
         .add_service(ProxyControlPlaneServer::new(GeneratedGrpcBackend::new(
             stats.clone(),
         )))
-        .serve(grpc_backend_addr);
+        .serve_with_incoming(ReceiverStream::new(incoming));
     let delivery = certificates::Delivery::from_env(&config.route_host)?;
     let mut service = FakeProxyControlPlane::new(
         config.route_host,
         config.route_path,
         config.cold_route_path,
         config.backend_uri,
+        cold_uri,
         config.grpc_backend_uri,
         stats,
     );
@@ -241,23 +278,43 @@ async fn run_server(config: ServerConfig) -> Result<(), BoxError> {
 
     tokio::select! {
         result = backend => result,
+        result = cold_backend => result,
+        result = accept_grpc => result,
         result = grpc_backend => result.map_err(|error| Box::new(error) as BoxError),
         result = control_plane => result.map_err(|error| Box::new(error) as BoxError),
     }
 }
 
+// The direct leg of the comparison speaks the application protocol. The
+// proxied leg starts with the same managed handshake as a real sidecar.
+async fn accept_backend(stream: &mut tokio::net::TcpStream, instance: &str) -> io::Result<()> {
+    timeout(REQUEST_TIMEOUT, async {
+        let mut first = [0; 1];
+        if stream.peek(&mut first).await? == 1 && first[0] == 0 {
+            proxy_core::read_instance_claim(stream, instance, 1).await?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
 async fn serve_backend(
     listener: TcpListener,
+    instance: &'static str,
     stats: SmokeStats,
     websocket_stream_bytes: u64,
     websocket_stream_chunk_size: u64,
 ) -> Result<(), BoxError> {
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (mut stream, _) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
         let stats = stats.clone();
 
         tokio::spawn(async move {
+            if accept_backend(&mut stream, instance).await.is_err() {
+                return;
+            }
             let service = service_fn(move |request| {
                 let stats = stats.clone();
 
@@ -637,6 +694,7 @@ struct FakeProxyControlPlane {
     route_path: Arc<str>,
     cold_route_path: Arc<str>,
     backend_uri: Arc<str>,
+    cold_backend_uri: Arc<str>,
     grpc_backend_uri: Arc<str>,
     stats: SmokeStats,
     certificates: Option<Arc<certificates::Delivery>>,
@@ -648,6 +706,7 @@ impl FakeProxyControlPlane {
         route_path: String,
         cold_route_path: String,
         backend_uri: String,
+        cold_backend_uri: String,
         grpc_backend_uri: String,
         stats: SmokeStats,
     ) -> Self {
@@ -656,6 +715,7 @@ impl FakeProxyControlPlane {
             route_path: route_path.into(),
             cold_route_path: cold_route_path.into(),
             backend_uri: backend_uri.into(),
+            cold_backend_uri: cold_backend_uri.into(),
             grpc_backend_uri: grpc_backend_uri.into(),
             stats,
             certificates: None,
@@ -754,7 +814,7 @@ impl FakeProxyControlPlane {
             instance_generation: 1,
             backend_uri: Some(backend_uri.to_owned()),
             backend_address: None,
-            backend_generation: Some(1),
+            projection_generation: Some(1),
         }
     }
 
@@ -763,18 +823,18 @@ impl FakeProxyControlPlane {
         if self.stats.snapshot().wake_instance_calls > 0 {
             return self.route_entry_for(
                 "frontline-load-smoke-cold-route",
-                "frontline-load-smoke-cold-instance",
-                &self.backend_uri,
+                COLD_INSTANCE,
+                &self.cold_backend_uri,
             );
         }
         pb::ProxyRouteEntry {
             route_binding_id: "frontline-load-smoke-cold-route".to_owned(),
-            instance_id: "frontline-load-smoke-cold-instance".to_owned(),
+            instance_id: COLD_INSTANCE.to_owned(),
             instance_state: pb::InstanceState::Cold as i32,
             instance_generation: 1,
             backend_uri: None,
             backend_address: None,
-            backend_generation: None,
+            projection_generation: None,
         }
     }
 }
@@ -829,6 +889,11 @@ impl ProxyControlPlane for FakeProxyControlPlane {
     ) -> Result<Response<pb::ProxyWakeInstanceResponse>, Status> {
         let request = request.into_inner();
         self.stats.record_wake_instance();
+        let backend_uri = if request.instance_id == COLD_INSTANCE {
+            &self.cold_backend_uri
+        } else {
+            &self.backend_uri
+        };
 
         Ok(Response::new(pb::ProxyWakeInstanceResponse {
             outcome: Some(pb::proxy_wake_instance_response::Outcome::Ready(
@@ -836,8 +901,8 @@ impl ProxyControlPlane for FakeProxyControlPlane {
                     backend_address: None,
                     instance_id: request.instance_id,
                     instance_generation: request.expected_generation,
-                    backend_uri: self.backend_uri.to_string(),
-                    backend_generation: 1,
+                    backend_uri: backend_uri.to_string(),
+                    projection_generation: Some(1),
                 },
             )),
         }))
@@ -939,7 +1004,7 @@ impl ProxyControlPlane for GeneratedGrpcBackend {
                     instance_id: request.instance_id,
                     instance_generation: request.expected_generation,
                     backend_uri: "http://generated-grpc-backend.example.test".to_owned(),
-                    backend_generation: 1,
+                    projection_generation: Some(1),
                 },
             )),
         }))
@@ -1696,7 +1761,6 @@ async fn send_generated_grpc_request(
         client.wake_instance(pb::ProxyWakeInstanceRequest {
             instance_id: format!("generated-grpc-load-smoke-{request_id}"),
             expected_generation: 7,
-            backend_generation: Some(1),
         }),
     )
     .await
@@ -1706,7 +1770,7 @@ async fn send_generated_grpc_request(
     let Some(pb::proxy_wake_instance_response::Outcome::Ready(ready)) = response.outcome else {
         return Err(Box::new(ResponseValidationError::UnexpectedGrpcOutcome));
     };
-    if ready.instance_generation != 7 || ready.backend_generation != 1 {
+    if ready.instance_generation != 7 || ready.projection_generation != Some(1) {
         return Err(Box::new(ResponseValidationError::UnexpectedGrpcOutcome));
     }
 
@@ -2222,6 +2286,7 @@ mod tests {
             "/smoke".to_owned(),
             "/cold-smoke".to_owned(),
             "http://127.0.0.1:18080".to_owned(),
+            "http://127.0.0.1:18083".to_owned(),
             "http://127.0.0.1:18082".to_owned(),
             stats,
         )
@@ -2313,7 +2378,8 @@ mod tests {
         let rules = subscribe(&service, pb::RouteKind::Http, "app.example.test");
         let cold = rules.rules[0].route.as_ref().expect("route");
         assert_eq!(cold.instance_state, pb::InstanceState::Running as i32);
-        assert_eq!(cold.backend_uri.as_deref(), Some("http://127.0.0.1:18080"));
+        assert_eq!(cold.instance_id, super::COLD_INSTANCE);
+        assert_eq!(cold.backend_uri.as_deref(), Some("http://127.0.0.1:18083"));
     }
 
     #[tokio::test]

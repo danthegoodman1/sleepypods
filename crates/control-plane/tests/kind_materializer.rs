@@ -8,10 +8,10 @@ use std::{
 
 use control_plane::{
     projection::{ProjectionPlan, ProjectionReconciler},
-    render_manifests, BackendGeneration, ContainerPortTemplate, ContainerTemplate, Generation,
-    InstanceId, InstanceRecord, InstanceState, InstanceValues, KubeMaterializerClient,
-    KubernetesMaterializer, KubernetesMaterializerClient, ManifestTemplate, MaterializationId,
-    MaterializationRecord, MaterializationState, MaterializationTarget, PersistentVolumeAccessMode,
+    render_manifests, ContainerPortTemplate, ContainerTemplate, Generation, InstanceId,
+    InstanceRecord, InstanceState, InstanceValues, KubeMaterializerClient, KubernetesMaterializer,
+    KubernetesMaterializerClient, ManifestTemplate, MaterializationId, MaterializationRecord,
+    MaterializationState, MaterializationTarget, PersistentVolumeAccessMode,
     PersistentVolumeReclaimPolicy, PersistentVolumeSourceTemplate, RenderManifestRequest,
     RenderedManifest, RenderedObjectRef, ResolvedSleepPolicy, ServicePortTemplate, ServiceTemplate,
     SidecarTemplate, TemplateText, TemplateTextPart, VolumeTemplate, WorkloadClassId,
@@ -94,7 +94,6 @@ async fn run_materializer_lifecycle(client: Client, namespace: &str) -> TestResu
         target: MaterializationTarget::new("kind", namespace)?,
         state: MaterializationState::Pending,
         backend: None,
-        backend_generation: BackendGeneration::new(1),
         rendered_objects: refs.clone(),
         exclusivity_keys: Vec::new(),
         reconciliation_lease: None,

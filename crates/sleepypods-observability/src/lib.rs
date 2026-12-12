@@ -56,7 +56,7 @@ pub enum PodRouteOutcome {
     ClaimRejected,
     /// Another connect or claim error, such as an unreachable network.
     Error,
-    /// The route failed before at this backend generation, so frontline went
+    /// The route failed before at this route revision, so frontline went
     /// straight to the Service.
     KnownFailed,
 }

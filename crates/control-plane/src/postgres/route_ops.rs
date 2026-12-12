@@ -1,13 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use deadpool_postgres::{GenericClient, Transaction};
 
 use crate::{
-    ids::{InstanceId, RouteBindingId},
     route::{
         CreateRouteBindingRequest, DeleteRouteBindingRequest, GetRouteBindingRequest, HostRules,
-        ResolveHostRulesRequest, RouteBindingRecord, RouteEntry, RouteIdentity, RouteKind,
-        RouteRule, HOST_RULE_OVERHEAD_BYTES, MAX_HOST_RULES, MAX_HOST_RULES_BYTES,
+        ResolveHostRulesRequest, RouteBindingRecord, RouteEntry, RouteKind, RouteRule,
+        HOST_RULE_OVERHEAD_BYTES, MAX_HOST_RULES, MAX_HOST_RULES_BYTES,
     },
     store::{StoreError, StoreResult},
 };
@@ -15,7 +14,10 @@ use crate::{
 use super::{
     connection::PostgresStore,
     error::map_postgres_error,
-    mapping::{route_binding_from_row, route_binding_row_from_row, route_identity_parts},
+    mapping::{
+        route_binding_from_row, route_binding_row_from_row, route_host_kind_to_db,
+        route_identity_key,
+    },
     sql,
 };
 
@@ -25,17 +27,15 @@ pub(crate) async fn create_route_binding(
 ) -> StoreResult<RouteBindingRecord> {
     let mut client = store.client().await?;
     let transaction = client.transaction().await.map_err(map_postgres_error)?;
-    match insert_route_binding(
-        &transaction,
-        &request.route_binding_id,
-        &request.instance_id,
-        &request.identity,
-    )
-    .await
-    {
-        Ok(created) => {
+    let binding = RouteBindingRecord {
+        id: request.route_binding_id,
+        instance_id: request.instance_id,
+        identity: request.identity,
+    };
+    match insert_route_bindings(&transaction, std::slice::from_ref(&binding)).await {
+        Ok(()) => {
             transaction.commit().await.map_err(map_postgres_error)?;
-            return Ok(created);
+            return Ok(binding);
         }
         Err(StoreError::AlreadyExists { .. }) => {}
         Err(error) => return Err(error),
@@ -43,12 +43,8 @@ pub(crate) async fn create_route_binding(
     transaction.rollback().await.map_err(map_postgres_error)?;
     // A binding holds this ID or this identity. The binding under this ID is
     // the one the request describes when it names the same instance and identity.
-    match load_route_binding_record(&client, request.route_binding_id.as_str()).await? {
-        Some(stored)
-            if stored.instance_id == request.instance_id && stored.identity == request.identity =>
-        {
-            Ok(stored)
-        }
+    match load_route_binding_record(&client, binding.id.as_str()).await? {
+        Some(stored) if stored == binding => Ok(stored),
         _ => Err(StoreError::AlreadyExists {
             resource: "route binding",
         }),
@@ -87,10 +83,10 @@ pub(crate) const HOST_RULES_SQL: &str = "
     SELECT bindings.route_binding_id, bindings.instance_id, bindings.identity_kind,
         bindings.host_kind, bindings.host, bindings.path_prefix,
         instances.state, instances.generation, ready.backend_uri, ready.backend_address,
-        ready.backend_generation
+        ready.projection_generation
     FROM route_bindings bindings JOIN instances USING (instance_id)
     LEFT JOIN LATERAL (
-        SELECT backend_uri, backend_address, backend_generation FROM materializations
+        SELECT backend_uri, backend_address, projection_generation FROM materializations
         WHERE instance_id = bindings.instance_id
             AND instance_generation = instances.generation
             AND cluster_id = $4 AND namespace = $5 AND state = 'ready'
@@ -136,7 +132,7 @@ pub(crate) async fn resolve_host_rules(
             let state: String = row.get("state");
             let backend_uri: Option<String> = row.get("backend_uri");
             let backend_address: Option<String> = row.get("backend_address");
-            let backend_generation: Option<i64> = row.get("backend_generation");
+            let projection_generation: Option<i64> = row.get("projection_generation");
             Ok(RouteRule {
                 identity: route.identity,
                 entry: RouteEntry {
@@ -150,8 +146,8 @@ pub(crate) async fn resolve_host_rules(
                         backend_uri,
                         backend_address,
                     )?,
-                    backend_generation: backend_generation
-                        .map(super::mapping::backend_generation_from_i64)
+                    projection_generation: projection_generation
+                        .map(super::mapping::generation_from_i64)
                         .transpose()?,
                 },
             })
@@ -173,132 +169,145 @@ fn proper_suffixes(host: &str) -> impl Iterator<Item = &str> {
     host.match_indices('.').map(|(index, _)| &host[index + 1..])
 }
 
-/// Inserts a binding when every host rule set it joins keeps room for it.
-pub(super) async fn insert_route_binding(
+/// Single and bundled creates use the same write. The supplied records
+/// already contain the canonical values and remain in request order.
+pub(super) async fn insert_route_bindings(
     transaction: &Transaction<'_>,
-    route_binding_id: &RouteBindingId,
-    instance_id: &InstanceId,
-    identity: &RouteIdentity,
-) -> StoreResult<RouteBindingRecord> {
-    let parts = route_identity_parts(identity);
-    let route_binding_id = route_binding_id.as_str();
-    let instance_id = instance_id.as_str();
-    let path_prefix = parts.path_prefix.as_deref();
-    let row = sql::query_one(
-        transaction,
-        "
-            INSERT INTO route_bindings (
-                route_binding_id,
-                instance_id,
-                identity_key,
-                identity_kind,
-                host_kind,
-                host,
-                path_prefix
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            RETURNING route_binding_id, instance_id, identity_kind, host_kind, host, path_prefix
-            ",
-        &[
-            &route_binding_id,
-            &instance_id,
-            &parts.key,
-            &parts.identity_kind,
-            &parts.host_kind,
-            &parts.host,
-            &path_prefix,
-        ],
-    )
-    .await?;
-    let created = route_binding_from_row(&row)?;
-    check_host_rule_room(transaction, identity).await?;
-
-    Ok(created)
-}
-
-// What a binding counts against its rule sets' byte budget, less
-// HOST_RULE_OVERHEAD_BYTES.
-macro_rules! rule_text_bytes {
-    () => {
-        "octet_length(route_binding_id) + octet_length(instance_id)
-        + octet_length(host) + COALESCE(octet_length(path_prefix), 0)"
-    };
-}
-
-/// Refuses the binding just inserted when it gives some name a rule set larger
-/// than one Subscribe answer carries: more than `MAX_HOST_RULES` rules or
-/// `MAX_HOST_RULES_BYTES` bytes.
-///
-/// A name's rule set holds its exact bindings and the wildcard bindings on its
-/// proper suffixes. An exact binding joins its own host's set. A wildcard
-/// binding joins the set of every name under its suffix; the largest of those
-/// belongs to a bound name, or to an unbound name directly under a wildcard
-/// binding at or below the suffix.
-///
-/// Binding creates take turns on a transaction lock of their own, held until
-/// commit, so this check sees every binding committed before this one and a
-/// concurrent create waits for this one. Deletes only shrink rule sets and
-/// take no part.
-async fn check_host_rule_room(
-    transaction: &Transaction<'_>,
-    identity: &RouteIdentity,
+    bindings: &[RouteBindingRecord],
 ) -> StoreResult<()> {
-    #[derive(Clone, Copy, Default)]
-    struct Load {
-        rules: usize,
-        bytes: usize,
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    let mut ids = Vec::with_capacity(bindings.len());
+    let mut instances = Vec::with_capacity(bindings.len());
+    let mut keys = Vec::with_capacity(bindings.len());
+    let mut kinds = Vec::with_capacity(bindings.len());
+    let mut host_kinds = Vec::with_capacity(bindings.len());
+    let mut hosts = Vec::with_capacity(bindings.len());
+    let mut paths = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        let identity = &binding.identity;
+        ids.push(binding.id.as_str());
+        instances.push(binding.instance_id.as_str());
+        keys.push(route_identity_key(identity));
+        kinds.push(route_kind_to_db(identity.kind()));
+        host_kinds.push(route_host_kind_to_db(identity.host().kind()));
+        hosts.push(identity.host().as_str());
+        paths.push(identity.path_prefix().map(|path| path.as_str()));
     }
 
+    // Serialize before inserting, so competing bundles cannot hold unique
+    // keys while waiting for this lock. Each subsequent statement gets a
+    // fresh READ COMMITTED snapshot. Concurrent deletes only free space.
     sql::execute(
         transaction,
         "SELECT pg_advisory_xact_lock('route_bindings'::regclass::oid::bigint)",
         &[],
     )
     .await?;
-    let kind = route_kind_to_db(identity.kind());
-    let host = identity.host().as_str();
-    let wildcard = identity.host().is_wildcard();
-    let suffixes: Vec<&str> = proper_suffixes(host).collect();
-    let mut rows = sql::query(
+    sql::execute(
         transaction,
-        concat!(
-            "SELECT host_kind, host, ",
-            rule_text_bytes!(),
-            " AS text_bytes FROM route_bindings
-                WHERE identity_kind = $1 AND (host = $2
-                    OR (host_kind = 'wildcard_suffix' AND host = ANY($3::text[])))"
-        ),
-        &[&kind, &host, &suffixes],
+        "
+        INSERT INTO route_bindings (
+            route_binding_id, instance_id, identity_key, identity_kind, host_kind, host, path_prefix
+        )
+        SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[],
+                             $5::text[], $6::text[], $7::text[])",
+        &[&ids, &instances, &keys, &kinds, &host_kinds, &hosts, &paths],
     )
     .await?;
-    let under = format!(".{host}");
-    if wildcard {
-        rows.extend(
-            sql::query(
-                transaction,
-                concat!(
-                    "SELECT host_kind, host, ",
-                    rule_text_bytes!(),
-                    " AS text_bytes
-                        FROM route_bindings WHERE identity_kind = $1 AND right(host, $2) = $3"
-                ),
-                &[&kind, &(under.len() as i32), &under],
-            )
-            .await?,
-        );
+    for kind in [RouteKind::Http, RouteKind::Sni] {
+        check_host_rule_room(transaction, kind, bindings).await?;
     }
+    Ok(())
+}
 
+// Keep the common exact-host query indexable even with a generic plan.
+// Only a new wildcard requires finding every bound name below its suffix.
+macro_rules! host_loads {
+    ($descendants:literal) => {
+        concat!(
+            "SELECT host_kind, host, count(*) AS rules,
+                sum(octet_length(route_binding_id) + octet_length(instance_id)
+                    + octet_length(host) + COALESCE(octet_length(path_prefix), 0)) AS text_bytes
+             FROM route_bindings
+             WHERE identity_kind = $1 AND (
+                (host_kind = 'exact' AND host = ANY($2::text[]))
+                OR (host_kind = 'wildcard_suffix' AND host = ANY($3::text[]))",
+            $descendants,
+            ") GROUP BY host_kind, host"
+        )
+    };
+}
+
+/// Check each affected name against the final transaction state. For an
+/// unbound name the largest set is immediately below a wildcard suffix.
+/// Include all wildcard ancestors, even if no rule on them changed.
+async fn check_host_rule_room(
+    transaction: &Transaction<'_>,
+    kind: RouteKind,
+    bindings: &[RouteBindingRecord],
+) -> StoreResult<()> {
+    let mut exact_hosts = HashSet::new();
+    let mut suffixes = HashSet::new();
+    let mut roots = HashSet::new();
+    for route in bindings
+        .iter()
+        .filter(|route| route.identity.kind() == kind)
+    {
+        let host = route.identity.host();
+        suffixes.extend(proper_suffixes(host.as_str()));
+        if host.is_wildcard() {
+            roots.insert(host.as_str());
+            suffixes.insert(host.as_str());
+        } else {
+            exact_hosts.insert(host.as_str());
+        }
+    }
+    if exact_hosts.is_empty() && roots.is_empty() {
+        return Ok(());
+    }
+    let kind = route_kind_to_db(kind);
+    let exact_hosts: Vec<_> = exact_hosts.into_iter().collect();
+    let suffixes: Vec<_> = suffixes.into_iter().collect();
+    let rows = if roots.is_empty() {
+        sql::query(
+            transaction,
+            host_loads!(""),
+            &[&kind, &exact_hosts, &suffixes],
+        )
+        .await?
+    } else {
+        // Hosts never contain '%' or backslash. An underscore is literal.
+        let patterns: Vec<_> = roots
+            .iter()
+            .filter(|root| !proper_suffixes(root).any(|ancestor| roots.contains(ancestor)))
+            .map(|root| format!("%.{}", root.replace('_', r"\_")))
+            .collect();
+        sql::query(
+            transaction,
+            host_loads!(" OR host LIKE ANY($4::text[])"),
+            &[&kind, &exact_hosts, &suffixes, &patterns],
+        )
+        .await?
+    };
+
+    #[derive(Clone, Copy)]
+    struct Load {
+        rules: usize,
+        bytes: usize,
+    }
     let mut exact: HashMap<String, Load> = HashMap::new();
     let mut wildcards: HashMap<String, Load> = HashMap::new();
-    for row in &rows {
+    for row in rows {
         let names = if row.get::<_, &str>("host_kind") == "exact" {
             &mut exact
         } else {
             &mut wildcards
         };
-        let load = names.entry(row.get("host")).or_default();
-        load.rules += 1;
-        load.bytes += row.get::<_, i32>("text_bytes") as usize + HOST_RULE_OVERHEAD_BYTES;
+        let rules = row.get::<_, i64>("rules") as usize;
+        let bytes = row.get::<_, i64>("text_bytes") as usize + rules * HOST_RULE_OVERHEAD_BYTES;
+        names.insert(row.get("host"), Load { rules, bytes });
     }
     let check = |name: &str, own: Load, names: &str| {
         let load = proper_suffixes(name)
@@ -320,18 +329,11 @@ async fn check_host_rule_room(
         }
         Ok(())
     };
-    if !wildcard {
-        return check(host, exact.get(host).copied().unwrap_or_default(), "host");
-    }
-    for (name, own) in &exact {
-        if name.ends_with(&under) {
-            check(name, *own, "host")?;
-        }
+    for (name, own) in exact {
+        check(&name, own, "host")?;
     }
     for (name, own) in &wildcards {
-        if name == host || name.ends_with(&under) {
-            check(name, *own, "the names under")?;
-        }
+        check(name, *own, "the names under")?;
     }
     Ok(())
 }

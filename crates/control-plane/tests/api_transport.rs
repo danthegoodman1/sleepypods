@@ -44,12 +44,11 @@ use control_plane::projection::{
     ANNOTATION_MATERIALIZATION_ID, LABEL_MANAGED_BY, LABEL_MANAGED_BY_VALUE,
 };
 use control_plane::{
-    AuthConfig, BackendEndpoint, BackendGeneration, CallerRole, ControlPlaneAuth,
-    ControlPlaneStore, Generation, InstanceId, InstanceRecord,
-    InstanceState as DomainInstanceState, KubernetesClientError, KubernetesClientFuture,
-    KubernetesClientResult, KubernetesMaterializer, KubernetesMaterializerClient,
-    MaterializationId, MaterializationRecord, MaterializationState, MaterializationTarget,
-    RenderedExclusivityKey, RenderedObjectRef, StaticBearerTokens,
+    AuthConfig, BackendEndpoint, CallerRole, ControlPlaneAuth, ControlPlaneStore, Generation,
+    InstanceId, InstanceRecord, InstanceState as DomainInstanceState, KubernetesClientError,
+    KubernetesClientFuture, KubernetesClientResult, KubernetesMaterializer,
+    KubernetesMaterializerClient, MaterializationId, MaterializationRecord, MaterializationState,
+    MaterializationTarget, RenderedExclusivityKey, RenderedObjectRef, StaticBearerTokens,
 };
 use http_body_util::{BodyExt, Full};
 use prost::Message;
@@ -190,7 +189,6 @@ fn materialization(
         target,
         state,
         backend: Some(BackendEndpoint::new("http://example").expect("backend is valid")),
-        backend_generation: BackendGeneration::new(generation),
         rendered_objects: vec![
             object_ref("v1", "Service", "apps", &format!("{instance_id}-svc")),
             object_ref("apps/v1", "Deployment", "apps", instance_id),
@@ -1074,8 +1072,28 @@ async fn force_delete_materialization_returns_projection_observations_without_ku
     let service =
         StoreBackedOperatorApi::new(store, operator_materializer(client.clone()), target());
 
+    let missing = service
+        .force_delete_materialization(tonic::Request::new(ForceDeleteMaterializationRequest {
+            instance_id: instance_id.clone(),
+            operator: "operator-a".into(),
+            reason: "no inspection".into(),
+            expected: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), tonic::Code::InvalidArgument);
+
     let force_deleted = service
         .force_delete_materialization(tonic::Request::new(ForceDeleteMaterializationRequest {
+            expected: service
+                .reconcile_materialization(tonic::Request::new(ReconcileMaterializationRequest {
+                    instance_id: "instance-force-delete-observe".to_owned(),
+                    status_only: true,
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .guard,
             instance_id,
             operator: "operator-a".to_owned(),
             reason: "manual cleanup already inspected".to_owned(),
@@ -1114,6 +1132,15 @@ async fn force_release_exclusivity_key_returns_scoped_inspect_failed_projection_
 
     let force_release = service
         .force_release_exclusivity_key(tonic::Request::new(ForceReleaseExclusivityKeyRequest {
+            expected: service
+                .reconcile_materialization(tonic::Request::new(ReconcileMaterializationRequest {
+                    instance_id: "instance-force-release-inspect-fails".to_owned(),
+                    status_only: true,
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .guard,
             cluster_id: "cluster-a".to_owned(),
             namespace: "apps".to_owned(),
             key_name: "disk".to_owned(),
@@ -1392,6 +1419,15 @@ async fn store_backed_operator_methods_cover_workload_routes_and_http01() {
     store.seed_materialization(force_materialization);
     let force_deleted = service
         .force_delete_materialization(tonic::Request::new(ForceDeleteMaterializationRequest {
+            expected: service
+                .reconcile_materialization(tonic::Request::new(ReconcileMaterializationRequest {
+                    instance_id: "instance-force-delete".to_owned(),
+                    status_only: true,
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .guard,
             instance_id: force_instance_id.clone(),
             operator: "operator-a".to_owned(),
             reason: "inspected cleanup completed".to_owned(),
@@ -1419,6 +1455,15 @@ async fn store_backed_operator_methods_cover_workload_routes_and_http01() {
     store.seed_materialization(force_release_materialization);
     let force_release = service
         .force_release_exclusivity_key(tonic::Request::new(ForceReleaseExclusivityKeyRequest {
+            expected: service
+                .reconcile_materialization(tonic::Request::new(ReconcileMaterializationRequest {
+                    instance_id: "instance-force-release".to_owned(),
+                    status_only: true,
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .guard,
             cluster_id: "cluster-a".to_owned(),
             namespace: "apps".to_owned(),
             key_name: "disk".to_owned(),
@@ -3321,10 +3366,18 @@ impl FakeKubernetesClient {
 impl KubernetesMaterializerClient for FakeKubernetesClient {
     fn apply_object<'a>(
         &'a self,
-        _object: &'a control_plane::KubernetesObject,
+        object: &'a control_plane::KubernetesObject,
         _precondition: Option<&'a control_plane::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
-        Box::pin(async { Ok(()) })
+    ) -> KubernetesClientFuture<
+        'a,
+        KubernetesClientResult<control_plane::projection::LiveObjectIdentity>,
+    > {
+        Box::pin(async move {
+            Ok(
+                control_plane::projection::LiveObjectMetadata::from_rendered_object(object)
+                    .identity,
+            )
+        })
     }
 
     fn delete_object<'a>(

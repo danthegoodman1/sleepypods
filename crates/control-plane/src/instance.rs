@@ -85,6 +85,9 @@ impl CreateInstanceRequest {
             .map_err(CreateInstanceValidationError::WorkloadClass)?;
         self.values = workload_class.value_schema.validate_values(&self.values)?;
         workload_class.sleep_policy.resolve(&self.values)?;
+        workload_class
+            .render_exclusivity_keys(&self.values)
+            .map_err(CreateInstanceValidationError::Render)?;
         Ok(self)
     }
 
@@ -113,9 +116,6 @@ impl CreateInstanceRequest {
             options,
         )
         .map_err(CreateInstanceValidationError::Render)?;
-        workload_class
-            .render_exclusivity_keys(&self.values)
-            .map_err(CreateInstanceValidationError::Render)?;
         Ok(())
     }
 }
@@ -194,6 +194,37 @@ mod tests {
             validated.values,
             values([("image", "example/app:1"), ("tenant", "acme")])
         );
+    }
+
+    #[test]
+    fn validate_defaults_and_combined_keys_in_utf8_bytes_before_creation() {
+        use crate::{manifest::TemplateTextPart, workload::WorkloadExclusivityKeyTemplate};
+
+        for invalid in ["é".repeat(2049), "line\nbreak".to_owned()] {
+            let schema = WorkloadValueSchema::new(true).with_field(
+                "disk",
+                WorkloadValueFieldRule::optional_with_default(&invalid),
+            );
+            assert!(schema.validate_values(&InstanceValues::new()).is_err());
+            assert!(workload_class(schema).validate().is_err());
+        }
+        let mut class = workload_class(WorkloadValueSchema::new(true));
+        class.exclusivity_keys = vec![WorkloadExclusivityKeyTemplate::new(
+            "disk",
+            TemplateText::from_parts(vec![
+                TemplateTextPart::Literal("a/".into()),
+                TemplateTextPart::InstanceValue("disk".into()),
+            ]),
+        )];
+        let at_limit = "é".repeat(2047);
+        for (disk, valid) in [(&at_limit, true), (&format!("{at_limit}x"), false)] {
+            let request = create_request().with_values(values([("disk", disk.as_str())]));
+            assert_eq!(
+                class.render_exclusivity_keys(&request.values).is_ok(),
+                valid
+            );
+            assert_eq!(request.validate_values_against(&class).is_ok(), valid);
+        }
     }
 
     #[test]

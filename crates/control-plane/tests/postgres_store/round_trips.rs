@@ -23,10 +23,18 @@ struct MemberPods;
 impl KubernetesMaterializerClient for MemberPods {
     fn apply_object<'a>(
         &'a self,
-        _object: &'a KubernetesObject,
+        object: &'a KubernetesObject,
         _precondition: Option<&'a control_plane::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
-        Box::pin(async { Ok(()) })
+    ) -> KubernetesClientFuture<
+        'a,
+        KubernetesClientResult<control_plane::projection::LiveObjectIdentity>,
+    > {
+        Box::pin(async move {
+            Ok(
+                control_plane::projection::LiveObjectMetadata::from_rendered_object(object)
+                    .identity,
+            )
+        })
     }
     fn delete_object<'a>(
         &'a self,
@@ -119,7 +127,6 @@ async fn postgres_lifecycle_operations_fit_their_round_trip_budgets() -> TestRes
                 proxy.wake_instance(tonic::Request::new(pb::ProxyWakeInstanceRequest {
                     instance_id: cold.id.as_str().to_owned(),
                     expected_generation: cold.generation.get(),
-                    backend_generation: None,
                 })),
             )
             .await;
@@ -184,6 +191,74 @@ async fn postgres_lifecycle_operations_fit_their_round_trip_budgets() -> TestRes
             renew <= FENCING_BUDGET,
             "fencing one mutation took {renew} round trips"
         );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn postgres_route_creation_round_trips_stay_bounded_as_bundles_grow() -> TestResult {
+    with_store(|store, raw| async move {
+        let base = std::env::var("SLEEPYPODS_POSTGRES_URL")?;
+        let schema: String = raw
+            .query_one("SELECT current_schema()::text", &[])
+            .await?
+            .get(0);
+        let relay = postgres_relay::Relay::with_latency(&base, Duration::from_millis(1)).await?;
+        let mut cfg =
+            PostgresStoreConfig::new(connection_url_with_search_path(&relay.url(&base)?, &schema))?;
+        cfg.max_connections = 1;
+        let relayed = PostgresStore::connect(&cfg).await?;
+        let class = class(&store, "route-bundle").await?;
+        for (name, total) in [("warm", 1), ("single", 1), ("small", 16), ("large", 256)] {
+            let routes = (0..total)
+                .map(|n| http_identity(&format!("{name}-{n}.example.test"), None))
+                .collect();
+            let instance = create_instance_request(name, class.reference.clone(), routes);
+            let create = async {
+                let start = std::time::Instant::now();
+                let (trips, result) =
+                    round_trips(&relay, relayed.create_instance(instance.clone())).await;
+                eprintln!(
+                    "bundle {total} ({name}): {trips} trips in {:?}",
+                    start.elapsed()
+                );
+                assert!(
+                    name == "warm" || trips <= 10,
+                    "{total} routes took {trips} trips"
+                );
+                let created = result?;
+                assert!(created
+                    .route_bindings
+                    .iter()
+                    .map(|route| (&route.id, &route.identity))
+                    .eq(instance
+                        .route_bindings
+                        .iter()
+                        .map(|route| (&route.id, &route.identity))));
+                Ok::<_, StoreError>(())
+            };
+            if total == 256 {
+                // A direct writer on a distinct suffix contends only on
+                // shared database work. Report timing, gate on trip counts.
+                let unrelated = async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let start = std::time::Instant::now();
+                    store
+                        .create_instance(create_instance_request(
+                            "unrelated",
+                            class.reference.clone(),
+                            vec![http_identity("unrelated.other.com", None)],
+                        ))
+                        .await?;
+                    eprintln!("independent creation took {:?}", start.elapsed());
+                    Ok::<_, StoreError>(())
+                };
+                tokio::try_join!(create, unrelated)?;
+            } else {
+                create.await?;
+            }
+        }
         Ok(())
     })
     .await

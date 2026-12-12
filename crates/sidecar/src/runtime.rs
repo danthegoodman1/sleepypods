@@ -27,6 +27,7 @@ pub struct SidecarRuntimeConfig {
     proxy: SidecarProxyConfig,
     instance_id: InstanceId,
     generation: Generation,
+    managed_tcp: bool,
     idle_report: IdleReportConfig,
     drain_grace_timeout: Duration,
     active_streams_collector: RuntimeActiveStreamsCollector,
@@ -53,11 +54,19 @@ impl SidecarRuntimeConfig {
             proxy: SidecarProxyConfig::new(app_port)?,
             instance_id,
             generation,
+            managed_tcp: false,
             idle_report,
             drain_grace_timeout,
             active_streams_collector: RuntimeActiveStreamsCollector::default(),
             admission: proxy_core::ProxyAdmission::new(proxy_core::ProxyResourceConfig::default()),
         })
+    }
+
+    /// Managed SNI connections require a sidecar handshake. Standalone TCP
+    /// retains its byte-transparent listener, including server-first protocols.
+    pub fn with_managed_tcp(mut self, managed: bool) -> Self {
+        self.managed_tcp = managed;
+        self
     }
 
     pub fn with_resource_config(mut self, config: proxy_core::ProxyResourceConfig) -> Self {
@@ -175,7 +184,7 @@ where
             let mut stream = stream;
             let claim = tokio::time::timeout(
                 setup_timeout,
-                proxy_core::read_instance_claim(&mut stream, &instance_id),
+                proxy_core::read_instance_claim(&mut stream, &instance_id, config.generation.get()),
             );
             let opened = tokio::select! {
                 _ = shutdown.cancelled() => None,
@@ -224,8 +233,27 @@ where
             return Err(stream);
         };
         let proxy = serving.proxy.clone();
+        let identity = config.managed_tcp.then(|| config.instance_id.clone());
+        let setup = config.admission.config().setup_timeout();
+        let shutdown = shutdown.clone();
         Ok(async move {
             let (_connection, _request) = (connection, request);
+            let mut stream = stream;
+            if let Some(id) = identity {
+                let claim = proxy_core::read_instance_claim(
+                    &mut stream,
+                    id.as_str(),
+                    config.generation.get(),
+                );
+                let accepted = tokio::select! {
+                    _ = shutdown.cancelled() => false,
+                    result = tokio::time::timeout(setup, claim) => matches!(result, Ok(Ok(None))),
+                };
+                if !accepted {
+                    proxy_core::close_refused(stream);
+                    return;
+                }
+            }
             let _ = proxy.forward_tcp(stream).await;
         })
     })

@@ -94,7 +94,7 @@ fn running_at(instance: &str, backend: String) -> sleepypods_api::RouteEntry {
 #[tokio::test]
 async fn a_ready_route_forwards_the_request_to_its_backend() {
     let (upstream, upstream_task) =
-        spawn_http_upstream(2, StatusCode::ACCEPTED, READY_RESPONSE).await;
+        spawn_http_upstream("app", 2, StatusCode::ACCEPTED, READY_RESPONSE).await;
     let h = harness();
     h.control.set_http(
         "app.example.com",
@@ -191,7 +191,8 @@ async fn a_host_without_a_route_is_not_found() {
 
 #[tokio::test]
 async fn a_cold_route_is_woken_and_forwarded_once_its_instance_runs() {
-    let (upstream, upstream_task) = spawn_http_upstream(2, StatusCode::OK, COLD_RESPONSE).await;
+    let (upstream, upstream_task) =
+        spawn_http_upstream("cold", 2, StatusCode::OK, COLD_RESPONSE).await;
     let h = Arc::new(harness());
     h.control
         .set_http("cold.example.com", entry("cold", InstanceState::Cold, 4));
@@ -385,6 +386,7 @@ fn an_http01_answer_records_a_result_metric_and_a_log_event() {
 }
 
 async fn spawn_http_upstream(
+    instance: &'static str,
     requests: usize,
     status: StatusCode,
     body: &'static [u8],
@@ -395,7 +397,13 @@ async fn spawn_http_upstream(
     let addr = listener.local_addr().expect("upstream addr");
     let remaining = Arc::new(AtomicUsize::new(requests));
     let task = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("upstream accepts");
+        let (mut stream, _) = listener.accept().await.expect("upstream accepts");
+        assert_eq!(
+            proxy_core::read_instance_claim(&mut stream, instance, 7)
+                .await
+                .unwrap(),
+            None
+        );
         let service_remaining = Arc::clone(&remaining);
         http1::Builder::new()
             .serve_connection(

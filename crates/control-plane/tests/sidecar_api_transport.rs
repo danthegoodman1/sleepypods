@@ -954,10 +954,18 @@ impl KubernetesMaterializerClient for FakeKubernetesClient {
 
     fn apply_object<'a>(
         &'a self,
-        _object: &'a control_plane::KubernetesObject,
+        object: &'a control_plane::KubernetesObject,
         _precondition: Option<&'a control_plane::projection::LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
-        Box::pin(async { Ok(()) })
+    ) -> KubernetesClientFuture<
+        'a,
+        KubernetesClientResult<control_plane::projection::LiveObjectIdentity>,
+    > {
+        Box::pin(async move {
+            Ok(
+                control_plane::projection::LiveObjectMetadata::from_rendered_object(object)
+                    .identity,
+            )
+        })
     }
 
     fn delete_object<'a>(
@@ -1057,7 +1065,6 @@ fn ready_materialization(instance_id: &str, generation: u64) -> MaterializationR
         target: target(),
         state: MaterializationState::Ready,
         backend: Some(BackendEndpoint::new("http://example").expect("backend is valid")),
-        backend_generation: control_plane::BackendGeneration::new(generation),
         rendered_objects: vec![object_ref("apps/v1", "Deployment", "apps", instance_id)],
         exclusivity_keys: vec![],
         reconciliation_lease: None,

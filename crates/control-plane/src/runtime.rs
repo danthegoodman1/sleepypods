@@ -1696,10 +1696,13 @@ pub(crate) mod tests {
     impl KubernetesMaterializerClient for NoopKubernetesClient {
         fn apply_object<'a>(
             &'a self,
-            _object: &'a KubernetesObject,
+            object: &'a KubernetesObject,
             _precondition: Option<&'a crate::projection::LiveObjectIdentity>,
-        ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
-            Box::pin(async { Ok(()) })
+        ) -> KubernetesClientFuture<'a, KubernetesClientResult<crate::projection::LiveObjectIdentity>>
+        {
+            Box::pin(async move {
+                Ok(crate::projection::LiveObjectMetadata::from_rendered_object(object).identity)
+            })
         }
 
         fn delete_object<'a>(
@@ -2030,7 +2033,10 @@ pub(crate) mod tests {
             fn load_materialization(
                 &self,
                 _request: LoadMaterializationRequest,
-            ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>> {
+            ) -> StoreFuture<
+                '_,
+                StoreResult<Option<crate::materialization::MaterializationInspection>>,
+            > {
                 failing()
             }
             fn enqueue_materialization(

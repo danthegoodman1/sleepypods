@@ -9,7 +9,7 @@ use crate::{
         route_events::RouteSubscriptionBroker,
         store_error_to_status,
     },
-    ids::{BackendGeneration, Generation, InstanceId},
+    ids::{Generation, InstanceId},
     instance::{self as domain_instance, InstanceState},
     materialization::{MaterializationRecord, MaterializationTarget},
     materializer::{KubernetesMaterializer, KubernetesMaterializerClient},
@@ -182,16 +182,11 @@ fn proxy_wake_request_from_proto(
     request: pb::ProxyWakeInstanceRequest,
     target: MaterializationTarget,
 ) -> Result<wake::WakeInstanceRequest, Status> {
-    let mut wake_request = wake::WakeInstanceRequest::new(
+    let wake_request = wake::WakeInstanceRequest::new(
         InstanceId::new(request.instance_id).map_err(invalid_argument_status)?,
         Generation::new(request.expected_generation),
         target,
     );
-    if let Some(backend_generation) = request.backend_generation {
-        wake_request =
-            wake_request.with_backend_generation(BackendGeneration::new(backend_generation));
-    }
-
     Ok(wake_request)
 }
 
@@ -206,7 +201,7 @@ fn proxy_ready_response(
                     instance_id: instance.id.as_str().to_owned(),
                     instance_generation: instance.generation.get(),
                     backend_uri: backend.uri().to_owned(),
-                    backend_generation: materialization.backend_generation.get(),
+                    projection_generation: Some(materialization.projection_generation.get()),
                     backend_address: backend.address().map(|address| address.to_string()),
                 },
             )),
@@ -295,9 +290,9 @@ pub(super) fn route_entry_to_proto(entry: domain_route::RouteEntry) -> pb::Proxy
         instance_state: instance_state_to_proto(entry.instance_state) as i32,
         instance_generation: entry.instance_generation.get(),
         backend_uri: entry.backend.map(|backend| backend.uri().to_owned()),
-        backend_generation: entry
-            .backend_generation
-            .map(|backend_generation| backend_generation.get()),
+        projection_generation: entry
+            .projection_generation
+            .map(|projection_generation| projection_generation.get()),
         backend_address,
     }
 }

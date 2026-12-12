@@ -331,7 +331,6 @@ async fn assert_invalid_control_plane_credentials_fail(config: &E2eConfig) -> Te
         .wake_instance(ProxyWakeInstanceRequest {
             instance_id: INSTANCE_ID.to_owned(),
             expected_generation: 0,
-            backend_generation: None,
         })
         .await
         .expect_err("invalid proxy credentials must fail");
@@ -441,7 +440,6 @@ async fn begin_abandoned_wake(
         .wake_instance(ProxyWakeInstanceRequest {
             instance_id: ABANDONED_INSTANCE_ID.to_owned(),
             expected_generation: created.generation,
-            backend_generation: None,
         })
         .await?
         .into_inner();

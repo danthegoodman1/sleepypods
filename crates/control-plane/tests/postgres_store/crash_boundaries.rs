@@ -262,7 +262,7 @@ impl FaultyKubernetes {
         &self,
         object: &control_plane::KubernetesObject,
         precondition: Option<&control_plane::projection::LiveObjectIdentity>,
-    ) -> control_plane::KubernetesClientResult<()> {
+    ) -> control_plane::KubernetesClientResult<control_plane::projection::LiveObjectIdentity> {
         let object_ref = object.object_ref();
         let key = lifecycle_object_key(&object_ref);
         let mut objects = self.objects.lock().unwrap();
@@ -278,6 +278,7 @@ impl FaultyKubernetes {
             (None, None) => metadata.identity.uid = format!("uid-{}", self.next_version()),
         }
         metadata.identity.resource_version = self.next_version();
+        let identity = metadata.identity.clone();
         objects.insert(
             key,
             LiveObject {
@@ -288,7 +289,7 @@ impl FaultyKubernetes {
         let active = objects.values().filter(|live| live.active).count();
         self.most_active
             .fetch_max(active, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
+        Ok(identity)
     }
 
     fn delete(
@@ -310,11 +311,11 @@ impl FaultyKubernetes {
     }
 
     /// Runs one workload mutation, failing it when it is the armed one.
-    async fn inject(
+    async fn inject<T>(
         &self,
         mutation: Mutation,
-        apply: impl FnOnce() -> control_plane::KubernetesClientResult<()>,
-    ) -> control_plane::KubernetesClientResult<()> {
+        apply: impl FnOnce() -> control_plane::KubernetesClientResult<T>,
+    ) -> control_plane::KubernetesClientResult<T> {
         let injection = self
             .armed
             .lock()
@@ -346,7 +347,10 @@ impl control_plane::KubernetesMaterializerClient for FaultyKubernetes {
         &'a self,
         object: &'a control_plane::KubernetesObject,
         precondition: Option<&'a control_plane::projection::LiveObjectIdentity>,
-    ) -> control_plane::KubernetesClientFuture<'a, control_plane::KubernetesClientResult<()>> {
+    ) -> control_plane::KubernetesClientFuture<
+        'a,
+        control_plane::KubernetesClientResult<control_plane::projection::LiveObjectIdentity>,
+    > {
         Box::pin(async move {
             if !Self::is_workload(&object.object_ref()) {
                 return self.create_or_patch(object, precondition);
@@ -544,7 +548,6 @@ async fn fault_recovery(
         let request = pb::ProxyWakeInstanceRequest {
             instance_id: instance.id.as_str().to_owned(),
             expected_generation: instance.generation.get(),
-            backend_generation: None,
         };
         async move { api.wake_instance(tonic::Request::new(request)).await }
     };

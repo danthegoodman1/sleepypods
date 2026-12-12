@@ -593,8 +593,16 @@ A route host is an ASCII DNS name or IPv4 address without a port or path, at
 most 253 characters long. Each dot-separated label has 1 to 63 letters, digits,
 hyphens or underscores and starts and ends without a hyphen. The control plane
 lowercases the host and rejects any other form with `InvalidArgument`, so every
-stored route names a host a request can carry. A path prefix starts with `/`
-and is at most 4,096 bytes, the longest path frontline routes.
+stored route names a host a request can carry. A path prefix starts with `/`,
+contains no NUL bytes and is at most 4,096 bytes, the longest path frontline routes.
+
+Workload class and route binding IDs must be nonblank, contain no NUL
+bytes and fit in 1,024 UTF-8 bytes. Cluster ID and target namespace together
+have a 959-byte limit, leaving room for the separators and a 63-byte
+instance ID in a materialization ID. Supplied values, schema defaults and
+each fully rendered exclusivity key value must be printable text of at most
+4,096 UTF-8 bytes. An exclusivity key must also be nonblank. Creation
+validates the combined value after template substitution.
 
 A host's rule set holds its exact bindings and the wildcard bindings on its
 suffixes, and one Subscribe answer carries it. `CreateRouteBinding` and
@@ -704,7 +712,7 @@ persistent permission or discovery issue.
 
 `ForceDeleteMaterialization` removes a materialization's record, inventory and
 exclusivity keys in one audited transaction, without touching Kubernetes. It
-takes the `instance_id`, an operator name and an audit reason. Use it when the
+takes the `instance_id`, the inspection guard, an operator name and an audit reason. Use it when the
 cluster the materialization lived in is gone or its objects were removed by
 hand. The same transaction leaves the instance where its next wake can start:
 Waking becomes Failed, Running becomes Cold, and Draining becomes Cold with its
@@ -715,9 +723,16 @@ remove the objects and their Pods and verify that no external singleton
 resource can still be attached by the old workload: the operation releases the
 keys without proving absence. Record the evidence in the required audit reason.
 
-`ForceReleaseExclusivityKey` removes a rendered key from matching active
-materializations without deleting the materialization. It requires the exact
-target, key name, key value, operator, and reason. The response includes
+Both force calls require a current inspection. After stopping the old driver
+and settling outstanding requests, call `ReconcileMaterialization` with
+`status_only=true`. Pass its `guard` unchanged as `expected`. It names the
+materialization, instance revision, projection generation, state and attempt.
+An old client omitting this field is refused. A live lease or changed guard
+requires inspection again. After an ambiguous response, inspect before acting.
+
+`ForceReleaseExclusivityKey` removes one key only from the inspected cleanup
+parked on a permanent ownership conflict, with no lease. It requires the exact
+target, key name, key value, operator, reason and guard. The response includes
 best-effort projection observations for materializations that held the released
 key when the operation ran. This is a last-resort escape hatch; using it while
 external singleton resources still exist can allow two instances to attach the
@@ -898,15 +913,17 @@ Service.
   the Service ClusterIP and the ready endpoint's Pod address as the backend.
   Frontline connects to the Pod address first, so the first request does not
   wait for kube-proxy to program the Service; a frontline that cannot reach Pod
-  addresses spends at most 250 ms on one attempt per backend generation and
+  addresses spends at most 250 ms on one attempt per route revision and
   then uses the Service. The frontline
   waits within its bounded routing deadline until authoritative updates report a
   ready backend, preserving the first cold request through the asynchronous wake.
-  The optional `backend_generation` request is a minimum; acceptance allocates a
-  value strictly newer than the prior materialization, including deleted rows.
+  The control plane allocates the projection generation from the instance
+  revision. Frontline verifies the ID and projection on every new connection,
+  including Service connections and SNI passthrough. See the
+  [connection protocol](proxy-protocol-contract.md#pod-address-first).
 - Wake during drain: before the drain deadline, the wake returns the instance
   to `Running` on the same Pod and projection generation, with a new instance
-  generation and backend generation, and the activation floor restarts from
+  generation. The activation floor restarts from
   that moment. After the deadline, the API durably queues the next incarnation
   while the instance remains `Draining`; finishing cleanup and promoting the
   queued wake are one transaction. Delete cancels the queued wake in its
@@ -951,7 +968,11 @@ empty database at startup and refuses a database an earlier schema created;
 start a deployment from an earlier schema on an empty database and recreate
 its classes, instances, routes and certificates. Stop every control-plane
 writer and settle its in-flight Kubernetes requests before the new controller
-starts; mixed old and new lifecycle drivers are unsupported.
+starts. Retire old proxies and cached routes and stop old projections before
+reusing identities. Regenerate operator clients for the materialization
+guard, and deploy matching Frontline, control-plane and sidecar images.
+Managed connections use the [v2 handshake](proxy-protocol-contract.md#pod-address-first).
+Mixed deployments are unsupported.
 
 `DeleteInstance` requires `expected_generation` and answers `accepted` once
 deletion is durable. Poll `GetInstance` for completion instead of repeating the

@@ -118,7 +118,11 @@ enum Lookup {
     Queued,
     /// In flight. `since` is the event count when it began; `again` records a
     /// dependency event that arrived meanwhile.
-    Running { since: u64, again: bool },
+    Running {
+        task: tokio::task::Id,
+        since: u64,
+        again: bool,
+    },
     /// The proxy holds the current rule set.
     Idle,
 }
@@ -165,10 +169,10 @@ impl HostSubscriptions {
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     Ok(event) => self.handle_event(event),
                 },
-                Some(finished) = self.lookups.join_next(), if !self.lookups.is_empty() => {
-                    let (id, result) =
+                Some(finished) = self.lookups.join_next_with_id(), if !self.lookups.is_empty() => {
+                    let (task, (id, result)) =
                         finished.map_err(|_| Status::internal("route lookup task failed"))?;
-                    self.finish_lookup(id, result).await?;
+                    self.finish_lookup(task, id, result).await?;
                 }
             }
         }
@@ -246,10 +250,6 @@ impl HostSubscriptions {
             if !matches!(subscription.lookup, Lookup::Queued) {
                 continue;
             }
-            subscription.lookup = Lookup::Running {
-                since: self.events_seen,
-                again: false,
-            };
             let request = ResolveHostRulesRequest::new(
                 subscription.kind,
                 subscription.host.clone(),
@@ -257,12 +257,17 @@ impl HostSubscriptions {
             );
             let store = self.store.clone();
             let deadline = self.limits.lookup_timeout;
-            self.lookups.spawn(async move {
+            let task = self.lookups.spawn(async move {
                 let result = tokio::time::timeout(deadline, store.resolve_host_rules(request))
                     .await
                     .unwrap_or_else(|_| Err(StoreError::unavailable("route lookup timed out")));
                 (id, result)
             });
+            subscription.lookup = Lookup::Running {
+                task: task.id(),
+                since: self.events_seen,
+                again: false,
+            };
         }
     }
 
@@ -323,17 +328,27 @@ impl HostSubscriptions {
 
     async fn finish_lookup(
         &mut self,
+        task: tokio::task::Id,
         id: u64,
         result: Result<HostRules, StoreError>,
     ) -> Result<(), Status> {
         let Some(subscription) = self.subscriptions.get_mut(&id) else {
             return Ok(());
         };
-        let Lookup::Running { since, again } =
-            std::mem::replace(&mut subscription.lookup, Lookup::Idle)
+        // A client can reuse an ID immediately after unsubscribe. Only the
+        // currently registered task can finish this lookup.
+        let Lookup::Running {
+            task: expected,
+            since,
+            again,
+        } = subscription.lookup
         else {
             return Ok(());
         };
+        if task != expected {
+            return Ok(());
+        }
+        subscription.lookup = Lookup::Idle;
         match result {
             Err(error) => {
                 self.remove(id);
@@ -459,6 +474,9 @@ impl HostSubscriptions {
         let Some(subscription) = self.subscriptions.remove(&id) else {
             return;
         };
+        if matches!(subscription.lookup, Lookup::Queued) {
+            self.waiting.retain(|queued| *queued != id);
+        }
         let hosts = self.hosts_mut(subscription.kind);
         if let Some(ids) = hosts.get_mut(subscription.host.as_str()) {
             ids.remove(&id);
@@ -639,7 +657,7 @@ mod tests {
     use super::rules_response;
     use crate::{
         api::proxy::MAX_PROXY_RESPONSE_BYTES,
-        ids::{BackendGeneration, Generation, InstanceId, RouteBindingId, DNS_LABEL_MAX_LEN},
+        ids::{Generation, InstanceId, RouteBindingId, DNS_LABEL_MAX_LEN},
         instance::InstanceState,
         materialization::{BackendAddress, BackendEndpoint},
         route::{
@@ -700,7 +718,7 @@ mod tests {
                         backend: Some(
                             BackendEndpoint::with_address(backend.clone(), pod_address).unwrap(),
                         ),
-                        backend_generation: Some(BackendGeneration::new(u64::MAX)),
+                        projection_generation: Some(Generation::new(u64::MAX)),
                     },
                 });
             }

@@ -21,7 +21,7 @@ use std::{
 
 use control_plane::OperatorStore;
 use control_plane::{
-    materialization::AcceptWakeRequest, BackendEndpoint, BackendGeneration, BeginSleepRequest,
+    materialization::AcceptWakeRequest, BackendEndpoint, BeginSleepRequest,
     ClaimNextMaterializationRequest, CompleteWakeReconciliationRequest, CompleteWakeRequest,
     ControlPlaneStore, CreateInstanceRequest, CreateWorkloadClassVersionRequest,
     FinalizeSleepReconciliationRequest, FinalizeSleepRequest, InstanceId, InstanceRecord,
@@ -123,15 +123,12 @@ async fn cycle_until(
     deadline: Instant,
     transitions: &AtomicU64,
 ) -> TestResult {
-    let mut backend = 1;
     while Instant::now() < deadline {
-        backend += 2;
         let pending = RecordMaterializationRequest::new(
             instance.id.clone(),
             instance.generation.next(),
             target.clone(),
             MaterializationState::Pending,
-            BackendGeneration::new(backend),
         );
         let waking = store
             .accept_wake(AcceptWakeRequest {
@@ -140,14 +137,12 @@ async fn cycle_until(
             })
             .await?;
         let claimed = claim(store, MaterializationState::Pending, target).await?;
-        let mut complete = CompleteWakeRequest::new(
+        let complete = CompleteWakeRequest::new(
             waking.id.clone(),
             waking.generation,
             target.clone(),
             BackendEndpoint::new("http://throughput.apps:80")?,
-            claimed.backend_generation,
         );
-        complete.rendered_objects = claimed.rendered_objects.clone();
         let running = store
             .complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(
                 claimed.id.clone(),

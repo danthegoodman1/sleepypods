@@ -252,7 +252,8 @@ impl OperatorStore for PostgresStore {
     fn load_materialization(
         &self,
         request: LoadMaterializationRequest,
-    ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>> {
+    ) -> StoreFuture<'_, StoreResult<Option<crate::materialization::MaterializationInspection>>>
+    {
         self.repeated(move || materialization_ops::load_materialization(self, request.clone()))
     }
 

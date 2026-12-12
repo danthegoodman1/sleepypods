@@ -41,8 +41,8 @@ pub use http01::{
     PutHttp01ChallengeRequest,
 };
 pub use ids::{
-    materialization_id, BackendGeneration, Generation, InstanceId, MaterializationId,
-    NonEmptyString, RouteBindingId, WorkloadClassId,
+    materialization_id, Generation, InstanceId, MaterializationId, NonEmptyString, RouteBindingId,
+    WorkloadClassId,
 };
 pub use instance::{
     CreateInstanceRequest, CreateInstanceResult, CreateInstanceValidationError, GetInstanceRequest,

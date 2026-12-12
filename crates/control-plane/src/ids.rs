@@ -5,7 +5,7 @@ use sleepypods_api::MaterializationTarget;
 pub fn materialization_id(
     instance_id: &InstanceId,
     target: &MaterializationTarget,
-) -> Result<MaterializationId, EmptyStringError> {
+) -> Result<MaterializationId, InvalidResourceId> {
     MaterializationId::new(format!(
         "{}:{}:{}",
         instance_id.as_str(),

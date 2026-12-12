@@ -1,32 +1,9 @@
-//! Connections that reach a sidecar at its Pod address.
-//!
-//! Frontline knows two addresses for a ready sidecar: its Service and the Pod
-//! address the control plane recorded when the instance turned ready. The
-//! Service turns routable only once kube-proxy programs it, a moment after
-//! readiness; the Pod address answers at once. Pod addresses are reused, and
-//! every sidecar of a class listens on the same port, so a stale Pod address
-//! can reach another instance's sidecar.
-//!
-//! A connection to a Pod address therefore opens with an instance claim, and
-//! frontline sends no request until the sidecar confirms it:
-//!
-//! ```text
-//! frontline -> sidecar   \0sleepypods-instance <instance-id>\n
-//! sidecar -> frontline   the same line, when it names the sidecar's instance
-//! ```
-//!
-//! A sidecar closes a connection whose claim names another instance, so its
-//! app never sees a request meant for another instance. Frontline then uses
-//! the Service, which reaches only the instance's own Pods, and stops trying
-//! that Pod address until the control plane certifies a new backend
-//! generation. A connection whose first byte is anything else is plain HTTP.
-//!
-//! The pooled HTTP client keys connections by URI authority, so the Pod route
-//! travels in the userinfo of the Service origin: connections for different
-//! instances, Pod addresses or backend generations never share a pool.
-//!
-//! Every attempt counts once, by how it ended, in a process-wide counter that
-//! `PodRouteConnectsCollector` exports.
+//! A managed connection must reach the sidecar of the selected projection.
+//! HTTP tries the Pod first, then the Service. Passthrough uses the Service.
+//! Each new connection verifies the same identity before any client bytes.
+//! The revision isolates pools and failed addresses across drain revival,
+//! even though the sidecar retains its original projection generation.
+
 use std::{
     collections::HashSet,
     fmt, io,
@@ -55,19 +32,20 @@ pub const POD_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
 /// The first byte of a claim. No HTTP/1.1 request or HTTP/2 preface starts
 /// with it.
 const CLAIM_MARK: u8 = 0;
-const CLAIM_PREFIX: &[u8] = b"\0sleepypods-instance ";
+const CLAIM_PREFIX: &[u8] = b"\0sleepypods-query/2 ";
 /// A claim carries an instance ID, which is a DNS label.
-const MAX_CLAIM_BYTES: usize = CLAIM_PREFIX.len() + DNS_LABEL_MAX_LEN + 1;
+const MAX_CLAIM_BYTES: usize = CLAIM_PREFIX.len() + DNS_LABEL_MAX_LEN + 1 + 20 + 1;
 /// Failed Pod routes one proxy remembers. A full memory starts over.
 const MAX_FAILED_POD_ROUTES: usize = 4096;
 
 /// A Pod address frontline tries before the Service: the instance the sidecar
-/// there must serve and the backend generation that recorded the address.
+/// there must serve and the revision that recorded the address.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PodRoute {
     instance_id: String,
-    backend_generation: u64,
-    address: SocketAddr,
+    projection: u64,
+    revision: u64,
+    address: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,8 +59,9 @@ pub enum InvalidPodRoute {
 impl PodRoute {
     pub fn new(
         instance_id: impl Into<String>,
-        backend_generation: u64,
-        address: SocketAddr,
+        projection: u64,
+        revision: u64,
+        address: Option<SocketAddr>,
     ) -> Result<Self, InvalidPodRoute> {
         let instance_id = instance_id.into();
         if !is_dns_label(&instance_id) {
@@ -90,28 +69,29 @@ impl PodRoute {
         }
         Ok(Self {
             instance_id,
-            backend_generation,
+            projection,
+            revision,
             address,
         })
     }
 
     #[cfg(test)]
     pub fn address(&self) -> SocketAddr {
-        self.address
+        self.address.expect("route has a Pod")
     }
 
-    /// `service` with this route in its userinfo:
-    /// `<instance>.<generation>.<address>@<service authority>`. The address is
-    /// written with `-` for `:` and `_` before the port, which userinfo allows.
+    /// Keep managed identities distinct in Hyper's origin-keyed pool. The
+    /// authority written to the app never contains this private prefix.
     pub fn origin(&self, service: &Uri) -> Result<Uri, InvalidPodRoute> {
         let authority = service.authority().ok_or(InvalidPodRoute::InvalidOrigin)?;
         let host = authority_without_userinfo(authority);
-        let ip = self.address.ip().to_string().replace(':', "-");
+        let address = self.address.map_or_else(
+            || "service".to_owned(),
+            |a| format!("{}_{}", a.ip().to_string().replace(':', "-"), a.port()),
+        );
         let routed = format!(
-            "{}.{}.{ip}_{}@{host}",
-            self.instance_id,
-            self.backend_generation,
-            self.address.port()
+            "{}.{}.{}.{address}@{host}",
+            self.instance_id, self.projection, self.revision
         );
         let mut parts = service.clone().into_parts();
         parts.authority =
@@ -119,20 +99,30 @@ impl PodRoute {
         Uri::from_parts(parts).map_err(|_| InvalidPodRoute::InvalidOrigin)
     }
 
-    /// The route an origin carries, if any.
     pub(crate) fn from_origin(uri: &Uri) -> Option<Self> {
         let (userinfo, _) = uri.authority()?.as_str().rsplit_once('@')?;
-        let mut fields = userinfo.splitn(3, '.');
+        let mut fields = userinfo.splitn(4, '.');
         let instance_id = fields.next()?;
-        let backend_generation = fields.next()?.parse().ok()?;
-        let (ip, port) = fields.next()?.rsplit_once('_')?;
-        let ip: IpAddr = ip.replace('-', ":").parse().ok()?;
-        let address = SocketAddr::new(ip, port.parse().ok()?);
-        Self::new(instance_id, backend_generation, address).ok()
+        let projection = fields.next()?.parse().ok()?;
+        let revision = fields.next()?.parse().ok()?;
+        let address = match fields.next()? {
+            "service" => None,
+            address => {
+                let (ip, port) = address.rsplit_once('_')?;
+                let ip: IpAddr = ip.replace('-', ":").parse().ok()?;
+                Some(SocketAddr::new(ip, port.parse().ok()?))
+            }
+        };
+        Self::new(instance_id, projection, revision, address).ok()
     }
 
-    fn claim(&self) -> Vec<u8> {
-        claim_line(&self.instance_id)
+    /// Both the TCP connect and this confirmation consume the setup budget.
+    pub async fn verify(&self, mut stream: TcpStream, budget: Duration) -> io::Result<TcpStream> {
+        let line = claim_line(&self.instance_id, self.projection);
+        tokio::time::timeout(budget, claim(&mut stream, line))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        Ok(stream)
     }
 }
 
@@ -163,7 +153,7 @@ impl PodRouteConnects {
 }
 
 /// The Pod routes one proxy has seen fail, so a stale Pod address costs one
-/// attempt per backend generation.
+/// attempt per route revision.
 #[derive(Clone, Debug)]
 pub(crate) struct PodRoutes {
     failed: Arc<Mutex<HashSet<PodRoute>>>,
@@ -193,22 +183,26 @@ impl PodRoutes {
     /// [`POD_ATTEMPT_TIMEOUT`] or `budget`, whichever is shorter. `None` means
     /// the caller uses the Service.
     pub(crate) async fn connect(&self, route: &PodRoute, budget: Duration) -> Option<TcpStream> {
+        let address = route.address?;
         if self.failed().contains(route) {
             self.connects.count(PodRouteOutcome::KnownFailed);
             return None;
         }
         let attempt = async {
             let mut stream =
-                TcpStream::connect(route.address)
+                TcpStream::connect(address)
                     .await
                     .map_err(|error| match error.kind() {
                         io::ErrorKind::ConnectionRefused => PodRouteOutcome::Refused,
                         _ => PodRouteOutcome::Error,
                     })?;
             crate::listener::configure_socket(&stream).map_err(|_| PodRouteOutcome::Error)?;
-            claim(&mut stream, &route.claim())
-                .await
-                .map_err(|_| PodRouteOutcome::ClaimRejected)?;
+            claim(
+                &mut stream,
+                claim_line(&route.instance_id, route.projection),
+            )
+            .await
+            .map_err(|_| PodRouteOutcome::ClaimRejected)?;
             Ok(stream)
         };
         let outcome = match tokio::time::timeout(POD_ATTEMPT_TIMEOUT.min(budget), attempt).await {
@@ -235,9 +229,13 @@ impl PodRoutes {
     }
 }
 
-/// Sends the claim and waits for the sidecar to echo it.
-async fn claim(stream: &mut TcpStream, line: &[u8]) -> io::Result<()> {
-    stream.write_all(line).await?;
+/// Use a distinct response marker so an echo cannot confirm a route.
+fn acknowledge(line: &mut [u8]) {
+    line[..CLAIM_PREFIX.len()].copy_from_slice(b"\0sleepypods-ready/2 ");
+}
+async fn claim(stream: &mut TcpStream, mut line: Vec<u8>) -> io::Result<()> {
+    stream.write_all(&line).await?;
+    acknowledge(&mut line);
     let mut echo = [0; MAX_CLAIM_BYTES];
     stream.read_exact(&mut echo[..line.len()]).await?;
     if echo[..line.len()] != *line {
@@ -249,13 +247,17 @@ async fn claim(stream: &mut TcpStream, line: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads a connection's instance claim, if it opens with one, and echoes it
-/// when it names `instance_id`. Returns `None` after the echo, or the first
+/// Reads a connection's instance claim, if it opens with one, and acknowledges it
+/// when it names `instance_id`. Returns `None` after the acknowledgement, or the first
 /// byte of a connection that opens with anything else, which is plain HTTP;
 /// [`SidecarIo::new`] then serves the connection. A claim for another
 /// instance, or a malformed one, is an error, and the caller closes the
 /// connection without serving a request.
-pub async fn read_instance_claim<IO>(io: &mut IO, instance_id: &str) -> io::Result<Option<u8>>
+pub async fn read_instance_claim<IO>(
+    io: &mut IO,
+    instance_id: &str,
+    projection: u64,
+) -> io::Result<Option<u8>>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
@@ -267,7 +269,7 @@ where
         return Ok(Some(line[0]));
     }
     let mut length = 1;
-    // The client sends nothing after its claim until the echo arrives.
+    // The client sends nothing after its claim until the acknowledgement arrives.
     loop {
         if length == line.len() {
             return Err(invalid_claim("the instance claim is too long"));
@@ -284,22 +286,25 @@ where
             break;
         }
     }
-    let expected = claim_line(instance_id);
+    let mut expected = claim_line(instance_id, projection);
     if line[..length] != *expected {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "the instance claim names another instance",
         ));
     }
+    acknowledge(&mut expected);
     io.write_all(&expected).await?;
     io.flush().await?;
     Ok(None)
 }
 
-fn claim_line(instance_id: &str) -> Vec<u8> {
+fn claim_line(instance_id: &str, projection: u64) -> Vec<u8> {
     let mut line = Vec::with_capacity(MAX_CLAIM_BYTES);
     line.extend_from_slice(CLAIM_PREFIX);
     line.extend_from_slice(instance_id.as_bytes());
+    line.push(b' ');
+    line.extend_from_slice(projection.to_string().as_bytes());
     line.push(b'\n');
     line
 }

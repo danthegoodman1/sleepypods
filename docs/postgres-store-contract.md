@@ -10,9 +10,14 @@ the request path; `HostRules` in `sleepypods-api` holds that ranking for both
 sides, and a property test checks it against Postgres for random binding sets.
 A host with more than 256 applicable bindings is refused. Route creation keeps
 every name within that count and a 1 MiB budget of rule bytes: it checks the
-rule sets a new binding joins after its insert, while it holds a
-transaction-scoped advisory lock on route bindings, so concurrent creates take
-turns and other writers do not wait for them. An uncommitted concurrent
+final rule sets after inserting the entire bundle in one statement. Single
+and bundled creates acquire the same transaction-scoped advisory lock before
+inserting any binding. A subsequent statement for each affected protocol
+reads a fresh snapshot, grouping counts and bytes by host and host kind.
+Exact names need their own bindings and wildcard ancestors. A new wildcard
+also needs the names below it, including unbound names beneath nested
+wildcards. A limit violation rolls back the whole transaction, including
+the instance and unpublished change records. An uncommitted concurrent
 deletion leaves the old complete snapshot visible; once the deletion commits,
 the rule set is empty. This is snapshot consistency, with no promise
 that a returned backend stays live after the query completes. The rule sets the
@@ -37,6 +42,15 @@ cascading deletes release their reservations. Lease-only changes skip the work.
 The lifecycle driver remains responsible for proving cleanup before it commits
 Deleted or clears refs/keys. Reservation constraints do not establish Kubernetes
 absence on their own.
+
+The `baseline-bounded-keys` schema indexes the SHA-256 digest of each
+canonical route identity and four consecutive SHA-256 digests for the
+cluster, namespace, key name and value of each logical reservation.
+Their index sizes are independent of text compression. The original fields
+remain authoritative for repeated creates, conflict attribution and release.
+A digest collision between distinct values refuses the second write without
+identifying it as a repeat or reporting an unrelated owner. The migration
+check rejects previous baselines. See the [input limits](operator-guide.md).
 
 ## Clock ownership
 
@@ -218,7 +232,7 @@ behind another applies only if its guard still holds. A refused write costs one
 more read, which names the error.
 
 `accept_wake` commits the next Waking revision and the complete Pending
-projection (refs, reservations, target, projection stamp, backend freshness)
+projection (refs, reservations, target, projection stamp)
 in one transaction. A wake that arrives during Draining persists a deferred
 intent; `finalize_sleep_reconciliation` releases the old refs and promotes that
 intent in the same transaction. Cancellation after any successful acceptance
@@ -241,9 +255,16 @@ cannot claim another cluster's projection.
 `projection_generation` stays fixed from Pending through Ready and Deleting;
 instance `generation` remains the CAS revision.
 `instance_generation_watermarks` retain per-ID revisions permanently; deleting
-the resource leaves them. The optional wake
-`backend_generation` is a floor: the transaction allocates at least that value
-and strictly above the prior stored value.
+the resource leaves them. A new projection takes the wake revision.
+Reviving a drain changes only the instance revision. The old wake floor
+is reserved in protobuf and ignored. There is no separate backend counter.
+
+Deploy the matching control plane, Frontline and sidecar images together.
+Regenerate API clients. Drain old connections and projections and discard
+old route caches before serving traffic. The managed TCP mode and v2
+handshake require matching peers. The new baseline rejects older schemas.
+Use a fresh schema for this pre-release version after reconciling any
+existing resources and reservations.
 
 ## Lease fencing
 

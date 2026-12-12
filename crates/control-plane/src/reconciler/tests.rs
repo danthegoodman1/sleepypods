@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::{
-    ids::{BackendGeneration, Generation, InstanceId, MaterializationId, WorkloadClassId},
+    ids::{Generation, InstanceId, MaterializationId, WorkloadClassId},
     instance::InstanceValues,
     manifest::{
         render_manifests, ContainerPortTemplate, ContainerTemplate, KubernetesObject,
@@ -140,7 +140,6 @@ fn row(id: &str, state: MaterializationState, stamp: u64) -> MaterializationReco
         target: target(),
         state,
         backend: None,
-        backend_generation: BackendGeneration::new(stamp),
         rendered_objects: Vec::new(),
         exclusivity_keys: vec![],
         reconciliation_lease: None,
@@ -186,6 +185,8 @@ struct Row {
 
 #[derive(Default)]
 struct StoreState {
+    pending_deletions: usize,
+    claim_time: Option<Duration>,
     instances: BTreeMap<String, InstanceRecord>,
     rows: BTreeMap<String, Row>,
     failures: Vec<RecordMaterializationFailure>,
@@ -354,8 +355,13 @@ impl LifecycleReads for FakeStore {
 }
 
 impl ReconcilerStore for FakeStore {
-    fn finalize_instance_deletions(&self, _limit: usize) -> StoreFuture<'_, StoreResult<usize>> {
-        Box::pin(async { Ok(0) })
+    fn finalize_instance_deletions(&self, limit: usize) -> StoreFuture<'_, StoreResult<usize>> {
+        Box::pin(async move {
+            let mut state = self.state();
+            let count = state.pending_deletions.min(limit);
+            state.pending_deletions -= count;
+            Ok(count)
+        })
     }
 
     fn claim_next_materialization_reconciliation<'a>(
@@ -363,6 +369,10 @@ impl ReconcilerStore for FakeStore {
         request: ClaimNextMaterializationRequest,
     ) -> StoreFuture<'a, StoreResult<Option<MaterializationRecord>>> {
         Box::pin(async move {
+            let delay = self.state().claim_time;
+            if let Some(t) = delay {
+                tokio::time::sleep(t).await;
+            }
             let mut state = self.state();
             state.reachable()?;
             if state.unavailable_scans > 0 {
@@ -719,12 +729,12 @@ impl FakeCluster {
     }
 
     /// Runs one mutation through any fault injected for it.
-    async fn mutate(
+    async fn mutate<T>(
         &self,
         op: Op,
         object: &RenderedObjectRef,
-        apply: impl FnOnce(&mut ClusterState) -> KubernetesClientResult<()>,
-    ) -> KubernetesClientResult<()> {
+        apply: impl FnOnce(&mut ClusterState) -> KubernetesClientResult<T>,
+    ) -> KubernetesClientResult<T> {
         let fault = {
             let mut state = self.state();
             state.settle();
@@ -761,7 +771,7 @@ impl KubernetesMaterializerClient for FakeCluster {
         &'a self,
         object: &'a KubernetesObject,
         precondition: Option<&'a LiveObjectIdentity>,
-    ) -> KubernetesClientFuture<'a, KubernetesClientResult<()>> {
+    ) -> KubernetesClientFuture<'a, KubernetesClientResult<LiveObjectIdentity>> {
         Box::pin(async move {
             let object_ref = object.object_ref();
             match precondition {
@@ -773,7 +783,7 @@ impl KubernetesMaterializerClient for FakeCluster {
                         }
                         state.insert(object, false);
                         state.creates += 1;
-                        Ok(())
+                        Ok(state.objects[&key(&object_ref)].metadata.identity.clone())
                     })
                     .await
                 }
@@ -796,7 +806,7 @@ impl KubernetesMaterializerClient for FakeCluster {
                             live.active_since.get_or_insert_with(Instant::now);
                         }
                         state.patches += 1;
-                        Ok(())
+                        Ok(live.metadata.identity.clone())
                     })
                     .await
                 }
@@ -1864,4 +1874,20 @@ fn operation_budget_uses_database_duration_and_deducts_request_time() {
         operation_budget(None, Duration::from_secs(1)).unwrap(),
         Duration::from_secs(599)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn continuous_signals_cannot_starve_deletion_batches() {
+    let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    store.state().claim_time = Some(Duration::from_millis(5));
+    store.state().pending_deletions = 96;
+    store.add_wake("healthy");
+    let h = start(&store, &cluster);
+    for _ in 0..2000 {
+        crate::runtime_work::signal_lifecycle_work();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(store.state().pending_deletions, 0);
+    assert_eq!(store.instance_state("healthy"), InstanceState::Running);
+    h.stop().await.unwrap();
 }

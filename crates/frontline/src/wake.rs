@@ -1,9 +1,7 @@
 //! What a request does with the route its host and path selected, and the
 //! wake call that starts a sleeping instance.
 
-use sleepypods_api::{
-    BackendEndpoint, BackendGeneration, Generation, InstanceId, InstanceState, RouteEntry,
-};
+use sleepypods_api::{BackendEndpoint, Generation, InstanceId, InstanceState, RouteEntry};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WakeInstanceRequest {
@@ -19,7 +17,7 @@ pub enum WakeInstanceResponse {
         instance_id: InstanceId,
         generation: Generation,
         backend: BackendEndpoint,
-        backend_generation: Option<BackendGeneration>,
+        projection_generation: Generation,
     },
     StillWaking {
         instance_id: InstanceId,
@@ -44,7 +42,7 @@ pub struct ReadyBackend {
     /// The Service address, with the Pod address that HTTP forwarding tries
     /// first.
     pub backend: BackendEndpoint,
-    pub backend_generation: Option<BackendGeneration>,
+    pub projection_generation: Generation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,14 +88,14 @@ pub fn route_disposition(entry: &RouteEntry) -> RouteDisposition {
         })
     };
     match entry.instance_state {
-        InstanceState::Running => match &entry.backend {
-            Some(backend) => RouteDisposition::Ready(ReadyBackend {
+        InstanceState::Running => match (&entry.backend, entry.projection_generation) {
+            (Some(backend), Some(projection_generation)) => RouteDisposition::Ready(ReadyBackend {
                 instance_id: entry.instance_id.clone(),
                 instance_generation: entry.instance_generation,
                 backend: backend.clone(),
-                backend_generation: entry.backend_generation,
+                projection_generation,
             }),
-            None => pending(true),
+            _ => pending(true),
         },
         InstanceState::Cold | InstanceState::Failed | InstanceState::Draining => pending(true),
         InstanceState::Waking => pending(false),
@@ -109,8 +107,7 @@ pub fn route_disposition(entry: &RouteEntry) -> RouteDisposition {
 #[cfg(test)]
 mod tests {
     use sleepypods_api::{
-        BackendEndpoint, BackendGeneration, Generation, InstanceId, InstanceState, RouteBindingId,
-        RouteEntry,
+        BackendEndpoint, Generation, InstanceId, InstanceState, RouteBindingId, RouteEntry,
     };
 
     use super::{route_disposition, RouteDisposition, WakeUnavailableReason};
@@ -128,7 +125,7 @@ mod tests {
                 )
                 .unwrap()
             }),
-            backend_generation: backend.then(|| BackendGeneration::new(3)),
+            projection_generation: backend.then(|| Generation::new(3)),
         }
     }
 
@@ -142,7 +139,7 @@ mod tests {
                     Some("10.244.0.7:15000".parse().unwrap())
                 );
                 assert_eq!(ready.instance_generation, Generation::new(7));
-                assert_eq!(ready.backend_generation, Some(BackendGeneration::new(3)));
+                assert_eq!(ready.projection_generation, Generation::new(3));
             }
             other => panic!("expected ready, got {other:?}"),
         }

@@ -89,9 +89,20 @@ async fn insert_instance_and_routes(
     transaction: &Transaction<'_>,
     request: &CreateInstanceRequest,
 ) -> StoreResult<CreateInstanceResult> {
+    let instance = insert_instance(transaction, request).await?;
+    let route_bindings: Vec<_> = request
+        .route_bindings
+        .iter()
+        .map(|route| RouteBindingRecord {
+            id: route.id.clone(),
+            instance_id: instance.id.clone(),
+            identity: route.identity.clone(),
+        })
+        .collect();
+    super::route_ops::insert_route_bindings(transaction, &route_bindings).await?;
     Ok(CreateInstanceResult {
-        instance: insert_instance(transaction, request).await?,
-        route_bindings: insert_route_bindings(transaction, request).await?,
+        instance,
+        route_bindings,
     })
 }
 
@@ -273,26 +284,6 @@ async fn insert_instance(
             ],).await?;
 
     instance_from_row(&row)
-}
-
-async fn insert_route_bindings(
-    transaction: &Transaction<'_>,
-    request: &CreateInstanceRequest,
-) -> StoreResult<Vec<RouteBindingRecord>> {
-    let mut route_bindings = Vec::with_capacity(request.route_bindings.len());
-    for route in &request.route_bindings {
-        route_bindings.push(
-            super::route_ops::insert_route_binding(
-                transaction,
-                &route.id,
-                &request.instance_id,
-                &route.identity,
-            )
-            .await?,
-        );
-    }
-
-    Ok(route_bindings)
 }
 
 async fn load_route_bindings_for_instance(
