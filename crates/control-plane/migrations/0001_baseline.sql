@@ -55,16 +55,25 @@ END $$;
 CREATE TRIGGER retain_instance_generation BEFORE INSERT OR UPDATE OF generation ON instances
     FOR EACH ROW EXECUTE FUNCTION retain_instance_generation();
 
+-- Index fixed-width bytes, even for incompressible text. Conversion to
+-- UTF-8 is fixed for the lifetime of this database. Keep the full text for
+-- equality checks and never resolve an owner from the digest alone.
+CREATE FUNCTION storage_digest(value text) RETURNS bytea
+    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+    SELECT sha256(convert_to(value, 'UTF8'))
+$$;
+
 CREATE TABLE route_bindings (
     route_binding_id text PRIMARY KEY,
     instance_id text NOT NULL REFERENCES instances (instance_id) ON DELETE CASCADE,
-    identity_key text NOT NULL UNIQUE,
+    identity_key text NOT NULL,
     identity_kind text NOT NULL CHECK (identity_kind IN ('http', 'sni')),
     host_kind text NOT NULL CHECK (host_kind IN ('exact', 'wildcard_suffix')),
     host text NOT NULL,
     path_prefix text,
     CHECK (identity_kind = 'http' OR path_prefix IS NULL)
 );
+CREATE UNIQUE INDEX route_bindings_identity_key_key ON route_bindings (storage_digest(identity_key));
 CREATE INDEX route_bindings_instance_id_idx ON route_bindings (instance_id);
 CREATE INDEX route_bindings_identity_lookup_idx ON route_bindings (identity_kind, host_kind, host);
 
@@ -167,7 +176,11 @@ CREATE TABLE materialization_key_reservations (
     key_name text NOT NULL,
     key_value text NOT NULL,
     materialization_id text NOT NULL REFERENCES materializations ON DELETE CASCADE ON UPDATE CASCADE,
-    PRIMARY KEY (cluster_id, namespace, key_name, key_value)
+    -- Four fixed-size components give each field an unambiguous boundary.
+    reservation_digest bytea GENERATED ALWAYS AS (
+        storage_digest(cluster_id) || storage_digest(namespace) ||
+        storage_digest(key_name) || storage_digest(key_value)
+    ) STORED PRIMARY KEY
 );
 CREATE INDEX materialization_key_reservations_owner_idx
     ON materialization_key_reservations (materialization_id);
@@ -217,13 +230,20 @@ BEGIN
         FROM jsonb_array_elements(NEW.exclusivity_keys) k ORDER BY 1, 2
     LOOP
         INSERT INTO materialization_key_reservations
+            (cluster_id, namespace, key_name, key_value, materialization_id)
         VALUES (NEW.cluster_id, NEW.namespace, ref.name, ref.value, NEW.materialization_id)
         ON CONFLICT DO NOTHING;
         IF NOT FOUND THEN
             SELECT m.instance_id, m.instance_generation INTO owner_id, owner_generation
             FROM materialization_key_reservations r JOIN materializations m USING (materialization_id)
-            WHERE r.cluster_id = NEW.cluster_id AND r.namespace = NEW.namespace
+            WHERE r.reservation_digest = storage_digest(NEW.cluster_id) || storage_digest(NEW.namespace)
+                    || storage_digest(ref.name) || storage_digest(ref.value)
+                AND r.cluster_id = NEW.cluster_id AND r.namespace = NEW.namespace
                 AND r.key_name = ref.name AND r.key_value = ref.value;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION USING ERRCODE = '23505', MESSAGE = 'reservation digest collision',
+                    CONSTRAINT = 'materialization_key_reservations_pkey';
+            END IF;
             RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'exclusivity_conflict',
                 DETAIL = jsonb_build_object('cluster_id', NEW.cluster_id, 'namespace', NEW.namespace,
                     'key_name', ref.name, 'owner_instance_id', owner_id, 'owner_generation', owner_generation)::text;

@@ -1,4 +1,4 @@
-use crate::ids::{EmptyStringError, NonEmptyString};
+use crate::ids::{EmptyStringError, NonEmptyString, DNS_LABEL_MAX_LEN, MAX_RESOURCE_ID_BYTES};
 use std::{error::Error, fmt, net::SocketAddr, str::FromStr};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +28,7 @@ pub struct InvalidBackendAddress {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidMaterializationTarget {
     field: &'static str,
+    reason: &'static str,
 }
 
 impl MaterializationTarget {
@@ -36,15 +37,27 @@ impl MaterializationTarget {
         namespace: impl Into<String>,
     ) -> Result<Self, InvalidMaterializationTarget> {
         let cluster_id = cluster_id.into();
-        if cluster_id.trim().is_empty() {
-            return Err(InvalidMaterializationTarget {
-                field: "cluster_id",
-            });
-        }
-
         let namespace = namespace.into();
-        if namespace.trim().is_empty() {
-            return Err(InvalidMaterializationTarget { field: "namespace" });
+        for (field, value) in [("cluster_id", &cluster_id), ("namespace", &namespace)] {
+            if value.trim().is_empty() {
+                return Err(InvalidMaterializationTarget {
+                    field,
+                    reason: "must not be empty",
+                });
+            }
+            if value.contains('\0') {
+                return Err(InvalidMaterializationTarget {
+                    field,
+                    reason: "contains a NUL byte",
+                });
+            }
+        }
+        // Reserve the two separators and the longest possible instance ID.
+        if cluster_id.len() + namespace.len() + 2 + DNS_LABEL_MAX_LEN > MAX_RESOURCE_ID_BYTES {
+            return Err(InvalidMaterializationTarget {
+                field: "cluster_id and namespace",
+                reason: "exceed the materialization ID limit",
+            });
         }
 
         Ok(Self {
@@ -152,7 +165,7 @@ impl Error for InvalidBackendAddress {}
 
 impl fmt::Display for InvalidMaterializationTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "materialization target {} must not be empty", self.field)
+        write!(f, "materialization target {} {}", self.field, self.reason)
     }
 }
 
@@ -171,6 +184,13 @@ mod tests {
             error.to_string(),
             "materialization target namespace must not be empty"
         );
+    }
+
+    #[test]
+    fn target_fits_a_materialization_id_for_any_instance() {
+        assert!(MaterializationTarget::new("x".repeat(955), "apps").is_ok());
+        assert!(MaterializationTarget::new("x".repeat(956), "apps").is_err());
+        assert!(MaterializationTarget::new("x\0", "apps").is_err());
     }
 
     #[test]

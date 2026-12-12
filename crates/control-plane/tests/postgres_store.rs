@@ -3725,7 +3725,7 @@ async fn postgres_migrations_apply_atomically_once_and_fail_closed() -> TestResu
         let store = PostgresStore::connect(&config).await?;
         store.run_migrations().await?;
         raw.execute(
-            "UPDATE control_plane_schema_migrations SET name = 'wrong-name' WHERE version = 1",
+            "UPDATE control_plane_schema_migrations SET name = 'baseline-managed-backends' WHERE version = 1",
             &[],
         )
         .await?;

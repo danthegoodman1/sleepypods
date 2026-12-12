@@ -38,6 +38,15 @@ The lifecycle driver remains responsible for proving cleanup before it commits
 Deleted or clears refs/keys. Reservation constraints do not establish Kubernetes
 absence on their own.
 
+The `baseline-bounded-keys` schema indexes the SHA-256 digest of each
+canonical route identity and four consecutive SHA-256 digests for the
+cluster, namespace, key name and value of each logical reservation.
+Their index sizes are independent of text compression. The original fields
+remain authoritative for repeated creates, conflict attribution and release.
+A digest collision between distinct values refuses the second write without
+identifying it as a repeat or reporting an unrelated owner. The migration
+check rejects previous baselines. See the [input limits](operator-guide.md).
+
 ## Clock ownership
 
 The store owns every timestamp it compares. Callers pass durations, not
@@ -218,7 +227,7 @@ behind another applies only if its guard still holds. A refused write costs one
 more read, which names the error.
 
 `accept_wake` commits the next Waking revision and the complete Pending
-projection (refs, reservations, target, projection stamp, backend freshness)
+projection (refs, reservations, target, projection stamp)
 in one transaction. A wake that arrives during Draining persists a deferred
 intent; `finalize_sleep_reconciliation` releases the old refs and promotes that
 intent in the same transaction. Cancellation after any successful acceptance

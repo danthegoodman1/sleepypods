@@ -128,6 +128,9 @@ impl LoadWorkloadClassVersionRequest {
 
 impl WorkloadClassVersion {
     pub fn validate(&self) -> Result<(), WorkloadClassValidationError> {
+        self.value_schema
+            .validate_declarations()
+            .map_err(WorkloadClassValidationError::ValueSchema)?;
         self.template
             .workload
             .validate_replicas()
@@ -153,9 +156,6 @@ impl WorkloadClassVersion {
     /// renders again with the instance's own values.
     pub fn validate_renderable(&self, namespace: &str) -> Result<(), WorkloadClassValidationError> {
         self.validate()?;
-        self.value_schema
-            .validate_declarations()
-            .map_err(WorkloadClassValidationError::ValueSchema)?;
         let manifest_values = self.template.referenced_values();
         let key_values = self
             .exclusivity_keys
@@ -216,6 +216,12 @@ impl WorkloadClassVersion {
             .iter()
             .map(|key| {
                 let value = key.value.render(values)?;
+                validate_value_text(&key.name, &value).map_err(|error| {
+                    ManifestRenderError::InvalidField {
+                        field: "exclusivity_keys.value",
+                        message: error.to_string(),
+                    }
+                })?;
                 if value.trim().is_empty() {
                     return Err(ManifestRenderError::InvalidField {
                         field: "exclusivity_keys.value",
@@ -257,16 +263,17 @@ impl WorkloadValueSchema {
 
     /// Field names under the platform's prefix are supplied by the platform.
     fn validate_declarations(&self) -> Result<(), ValueSchemaError> {
-        match self
-            .fields
-            .keys()
-            .find(|field| field.starts_with(RESERVED_VALUE_PREFIX))
-        {
-            Some(field) => Err(ValueSchemaError::ReservedField {
-                field: field.clone(),
-            }),
-            None => Ok(()),
+        for (field, rule) in &self.fields {
+            if field.starts_with(RESERVED_VALUE_PREFIX) {
+                return Err(ValueSchemaError::ReservedField {
+                    field: field.clone(),
+                });
+            }
+            if let Some(value) = &rule.default {
+                validate_value_text(field, value)?;
+            }
         }
+        Ok(())
     }
 
     /// Whether every instance of the class carries `field`.
@@ -317,6 +324,7 @@ impl WorkloadValueSchema {
             }
 
             if let Some(default) = &rule.default {
+                validate_value_text(field, default)?;
                 validated.insert(field.clone(), default.clone());
             } else if rule.required {
                 return Err(ValueSchemaError::MissingRequiredField {

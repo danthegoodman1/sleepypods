@@ -596,6 +596,14 @@ lowercases the host and rejects any other form with `InvalidArgument`, so every
 stored route names a host a request can carry. A path prefix starts with `/`
 and is at most 4,096 bytes, the longest path frontline routes.
 
+Workload class and route binding IDs must be nonblank, contain no NUL
+bytes and fit in 1,024 UTF-8 bytes. Cluster ID and target namespace together
+have a 959-byte limit, leaving room for the separators and a 63-byte
+instance ID in a materialization ID. Supplied values, schema defaults and
+each fully rendered exclusivity key value must be printable text of at most
+4,096 UTF-8 bytes. An exclusivity key must also be nonblank. Creation
+validates the combined value after template substitution.
+
 A host's rule set holds its exact bindings and the wildcard bindings on its
 suffixes, and one Subscribe answer carries it. `CreateRouteBinding` and
 `CreateInstance` therefore return `InvalidArgument` for a route that would give

@@ -1427,3 +1427,191 @@ async fn postgres_delete_of_a_running_instance_has_no_drain_grace() -> TestResul
     })
     .await
 }
+
+#[tokio::test]
+async fn postgres_wide_keys_survive_operator_create_route_resolution_and_wake() -> TestResult {
+    with_store(exercise_wide_keys).await
+}
+
+async fn exercise_wide_keys(store: PostgresStore, raw: tokio_postgres::Client) -> TestResult {
+    use control_plane::api::StoreBackedOperatorApi;
+    use pb::operator_control_plane_server::OperatorControlPlane;
+
+    let class = exclusive_workload_class();
+    store
+        .create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone()))
+        .await?;
+    let disk: String = raw
+        .query_one(
+            "SELECT string_agg(md5(i::text), '' ORDER BY i) FROM generate_series(1,128) i",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(disk.len(), 4096);
+    let path = format!("/{}", &disk[1..]);
+    let target = target("wide");
+    let api = StoreBackedOperatorApi::new(
+        Arc::new(store.clone()),
+        KubernetesMaterializer::new(LifecycleKubernetes::default()),
+        target.clone(),
+    );
+    let request = pb::CreateInstanceRequest {
+        instance_id: "wide".into(),
+        workload_class: Some(pb::WorkloadClassVersionRef {
+            class_id: class.reference.class_id.as_str().into(),
+            version: class.reference.version.get(),
+        }),
+        values: [
+            ("tenant".into(), "wide".into()),
+            ("volume_handle".into(), disk.clone()),
+            ("license_handle".into(), "é".repeat(2048)),
+        ]
+        .into(),
+        routes: vec![pb::InstanceRoute {
+            route_binding_id: "x".repeat(1024),
+            identity: Some(pb::RouteIdentity {
+                kind: Some(pb::route_identity::Kind::Http(pb::HttpRouteIdentity {
+                    host: Some(pb::RouteHost {
+                        kind: pb::RouteHostKind::Exact as i32,
+                        host: "wide.example.com".into(),
+                    }),
+                    path_prefix: Some(path.clone()),
+                })),
+            }),
+        }],
+    };
+    let mut bad_id = request.clone();
+    bad_id.routes[0].route_binding_id.push('x');
+    let mut bad_class = request.clone();
+    bad_class.workload_class.as_mut().unwrap().class_id = "č".repeat(513);
+    let mut bad_value = request.clone();
+    bad_value.values.get_mut("volume_handle").unwrap().push('x');
+    for invalid in [bad_id, bad_class, bad_value] {
+        let error = api
+            .create_instance(tonic::Request::new(invalid))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+    let count: i64 = raw
+        .query_one("SELECT count(*) FROM instances", &[])
+        .await?
+        .get(0);
+    assert_eq!(count, 0);
+    let created = api
+        .create_instance(tonic::Request::new(request.clone()))
+        .await?
+        .into_inner();
+    assert_eq!(
+        created,
+        api.create_instance(tonic::Request::new(request))
+            .await?
+            .into_inner()
+    );
+
+    let identity = http_identity("wide.example.com", Some(&path));
+    let route = resolve_route(&store, identity.clone(), target.clone())
+        .await?
+        .unwrap();
+    assert_eq!(route.route_binding_id.as_str(), "x".repeat(1024));
+    let duplicate = create_route_binding_request("different-id", "wide", identity);
+    assert!(matches!(
+        store.create_route_binding(duplicate).await,
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    let owner = instance(&store, &route.instance_id).await?;
+    wake(&store, &target, &owner).await?;
+    let pending = active(&store, &target, &owner.id).await?.unwrap();
+    assert_eq!(
+        pending.exclusivity_keys,
+        class.render_exclusivity_keys(&owner.values)?
+    );
+    let competing = create_exclusive_instance(
+        &store,
+        &class.reference,
+        "competing",
+        &disk,
+        "other-license",
+    )
+    .await?;
+    let keys = class.render_exclusivity_keys(&competing.instance.values)?;
+    let conflict = accept_projection(&store, &competing.instance, &target, vec![], keys)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(conflict,StoreError::ExclusivityConflict { owner_instance_id: Some(id), .. } if id == "wide")
+    );
+    assert!(active(&store, &target, &competing.instance.id)
+        .await?
+        .is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_digest_collisions_never_reuse_or_misidentify_an_owner() -> TestResult {
+    with_store(exercise_digest_collisions).await
+}
+
+async fn exercise_digest_collisions(
+    store: PostgresStore,
+    raw: tokio_postgres::Client,
+) -> TestResult {
+    // Force collisions in this test's empty schema before inserting any keys.
+    raw.batch_execute(
+        "CREATE OR REPLACE FUNCTION storage_digest(value text) RETURNS bytea
+            LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$ SELECT sha256(''::bytea) $$",
+    )
+    .await?;
+    let class = class(&store, "collision-class").await?;
+    let a = store
+        .create_instance(create_instance_request(
+            "owner-a",
+            class.reference.clone(),
+            vec![],
+        ))
+        .await?
+        .instance;
+    let b = store
+        .create_instance(create_instance_request("owner-b", class.reference, vec![]))
+        .await?
+        .instance;
+    let first = create_route_binding_request("first", "owner-a", sni_identity("a.example.com"));
+    let bound = store.create_route_binding(first.clone()).await?;
+    assert_eq!(bound, store.create_route_binding(first).await?);
+    let other = create_route_binding_request("second", "owner-b", sni_identity("b.example.com"));
+    assert!(matches!(
+        store.create_route_binding(other).await,
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    let target = target("collision");
+    let keys = |disk| vec![RenderedExclusivityKey::new("disk", disk)];
+    let (left, right) = tokio::join!(
+        accept_projection(&store, &a, &target, vec![], keys("same")),
+        accept_projection(&store, &b, &target, vec![], keys("same")),
+    );
+    let (owner, loser, error) = match (left, right) {
+        (Ok(_), Err(error)) => (&a, &b, error),
+        (Err(error), Ok(_)) => (&b, &a, error),
+        result => panic!("expected one owner, got {result:?}"),
+    };
+    assert!(
+        matches!(error,StoreError::ExclusivityConflict { owner_instance_id: Some(id), .. } if id == owner.id.as_str())
+    );
+    let distinct = accept_projection(&store, loser, &target, vec![], keys("other")).await;
+    assert!(matches!(
+        distinct,
+        Err(StoreError::AlreadyExists {
+            resource: "exclusivity reservation"
+        })
+    ));
+    assert!(active(&store, &target, &loser.id).await?.is_none());
+    assert_eq!(
+        active(&store, &target, &owner.id)
+            .await?
+            .unwrap()
+            .exclusivity_keys,
+        keys("same")
+    );
+    Ok(())
+}

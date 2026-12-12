@@ -224,10 +224,10 @@ Run the operator and store paths with compressible and incompressible values, UT
 
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
-| Incomplete | Scope | 6A — Bounded index keys | Missing baseline, conflict and release logic with full-value comparisons. |
-| Incomplete | Work | 6B — Consistent validation | Missing shared limits for defaults, render results and remaining indexed IDs. |
-| Incomplete | Test | Width and collision matrix | Missing Postgres operator-to-wake, conflict and schema tests. |
-| Incomplete | Gate | Supported inputs survive persistence | Missing successful boundary cases and exact rollback and exclusivity assertions. |
+| Complete | Scope | 6A — Bounded index keys | `baseline-bounded-keys` indexes SHA-256 of the route key and each reservation component. Conflicts check the full tuple. Release still checks the exact inspected owner, name and value. |
+| Complete | Work | 6B — Consistent validation | Resource IDs and targets have UTF-8 byte bounds. `validate_value_text` runs on defaults, supplied values and rendered keys. `validate_values_against` checks the finished keys before insert. |
+| Complete | Test | Width and collision matrix | `postgres_wide_keys_survive_operator_create_route_resolution_and_wake` and `postgres_digest_collisions_never_reuse_or_misidentify_an_owner` passed for long, competing and forced colliding inputs. The migration test rejects `baseline-managed-backends`. |
+| Complete | Gate | Supported inputs survive persistence | All 48 Postgres tests passed. Oversized inputs left no instances. Exact retries returned the original binding, racing claims had one winner, and colliding keys left the owner unchanged. |
 
 ## Phase 7 — Batch route creation under one capacity check
 
