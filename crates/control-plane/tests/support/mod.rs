@@ -323,27 +323,17 @@ impl TestStore {
             &[DomainInstanceState::Waking],
             DomainInstanceState::Running,
         )?;
-        let projection_generation = self
-            .materializations
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|record| {
-                record.instance_id == request.instance_id && record.target == request.target
-            })
-            .map_or(instance.generation, |record| record.projection_generation);
-        let materialization = fake_materialization_record(RecordMaterializationRequest {
-            instance_id: request.instance_id,
-            instance_generation: instance.generation,
-            projection_generation,
-            target: request.target,
-            state: MaterializationState::Ready,
-            backend: Some(request.backend),
-            backend_generation: request.backend_generation,
-            rendered_objects: request.rendered_objects,
-            exclusivity_keys: request.exclusivity_keys,
-        });
-        self.seed_materialization(materialization.clone());
+        let mut rows = self.materializations.lock().unwrap();
+        let row = rows
+            .iter_mut()
+            .find(|r| r.instance_id == request.instance_id && r.target == request.target)
+            .expect("pending projection");
+        row.instance_generation = instance.generation;
+        row.state = MaterializationState::Ready;
+        row.backend = Some(request.backend);
+        row.backend_generation = request.backend_generation;
+        row.reconciliation_lease = None;
+        let materialization = row.clone();
         Ok(CompleteWakeResult {
             instance,
             materialization,
@@ -966,7 +956,10 @@ impl OperatorStore for TestStore {
     fn load_materialization<'a>(
         &'a self,
         request: LoadMaterializationRequest,
-    ) -> StoreFuture<'a, StoreResult<Option<MaterializationRecord>>> {
+    ) -> StoreFuture<
+        'a,
+        StoreResult<Option<control_plane::materialization::MaterializationInspection>>,
+    > {
         Box::pin(async move {
             Ok(self
                 .materializations
@@ -974,7 +967,23 @@ impl OperatorStore for TestStore {
                 .unwrap()
                 .iter()
                 .find(|record| record.id == request.materialization_id)
-                .cloned())
+                .cloned()
+                .map(
+                    |record| control_plane::materialization::MaterializationInspection {
+                        guard: control_plane::materialization::MaterializationGuard {
+                            materialization_id: record.id.clone(),
+                            state: record.state,
+                            instance_generation: record.instance_generation,
+                            projection_generation: record.projection_generation,
+                            attempt: record
+                                .reconciliation_lease
+                                .as_ref()
+                                .map_or(0, |lease| lease.attempt),
+                        },
+                        status: Default::default(),
+                        record,
+                    },
+                ))
         })
     }
 
@@ -986,7 +995,7 @@ impl OperatorStore for TestStore {
             let mut records = self.materializations.lock().unwrap();
             let Some(record) = records
                 .iter_mut()
-                .find(|record| record.id == request.materialization_id)
+                .find(|record| record.id == request.expected.materialization_id)
             else {
                 return Ok(None);
             };
@@ -1012,7 +1021,8 @@ impl OperatorStore for TestStore {
                 .unwrap()
                 .iter_mut()
                 .filter(|record| {
-                    record.target == request.target
+                    record.id == request.expected.materialization_id
+                        && record.target == request.target
                         && record.state != MaterializationState::Deleted
                         && record.exclusivity_keys.iter().any(|key| {
                             key.name == request.key_name && key.value == request.key_value
@@ -1373,14 +1383,13 @@ pub async fn lifecycle_conformance(store: &dyn ControlPlaneStore) -> StoreResult
         "a stale generation conflicts"
     );
     let claimed = claim(store, MaterializationState::Pending, &target).await?;
-    let mut complete = CompleteWakeRequest::new(
+    let complete = CompleteWakeRequest::new(
         created.id.clone(),
         waking.generation,
         target.clone(),
         BackendEndpoint::new("http://shared.example:8080").unwrap(),
         claimed.backend_generation,
     );
-    complete.rendered_objects = claimed.rendered_objects.clone();
     let ready = store
         .complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(
             claimed.id.clone(),

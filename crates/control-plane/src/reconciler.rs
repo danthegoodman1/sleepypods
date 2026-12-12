@@ -623,15 +623,13 @@ where
             ));
         }
 
-        let mut complete = CompleteWakeRequest::new(
+        let complete = CompleteWakeRequest::new(
             materialization.instance_id.clone(),
             materialization.instance_generation,
             materialization.target.clone(),
             backend,
             materialization.backend_generation,
         );
-        complete.rendered_objects = materialization.rendered_objects.clone();
-        complete.exclusivity_keys = materialization.exclusivity_keys.clone();
         let request = CompleteWakeReconciliationRequest::new(
             materialization.id.clone(),
             self.config.owner.clone(),

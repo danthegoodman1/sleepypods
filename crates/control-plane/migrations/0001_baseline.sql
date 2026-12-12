@@ -240,7 +240,11 @@ CREATE TRIGGER materialization_reservations
 CREATE TABLE materialization_operator_audit_events (
     audit_id bigserial PRIMARY KEY,
     operation text NOT NULL,
-    materialization_id text,
+    materialization_id text NOT NULL,
+    instance_generation bigint NOT NULL,
+    projection_generation bigint NOT NULL,
+    state text NOT NULL,
+    attempt bigint NOT NULL,
     cluster_id text,
     namespace text,
     key_name text,

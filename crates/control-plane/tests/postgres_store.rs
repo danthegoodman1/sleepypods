@@ -1844,7 +1844,8 @@ async fn exercise_materialization_reconciliation_leases(
     let loaded_pending = store
         .load_materialization(LoadMaterializationRequest::new(pending_record.id.clone()))
         .await?
-        .expect("pending materialization loads by id");
+        .expect("pending materialization loads by id")
+        .record;
     assert_eq!(loaded_pending.state, MaterializationState::Pending);
     assert_eq!(loaded_pending.rendered_objects.len(), 1);
 
@@ -2034,7 +2035,8 @@ async fn exercise_materialization_reconciliation_leases(
     let expired_pending_loaded = store
         .load_materialization(LoadMaterializationRequest::new(expired_pending.id.clone()))
         .await?
-        .expect("expired pending remains inspectable");
+        .expect("expired pending remains inspectable")
+        .record;
     assert_eq!(expired_pending_loaded.state, MaterializationState::Pending);
     assert_eq!(
         expired_pending_loaded
@@ -2085,7 +2087,8 @@ async fn exercise_materialization_reconciliation_leases(
     let race_loaded = store
         .load_materialization(LoadMaterializationRequest::new(stale_race.id.clone()))
         .await?
-        .expect("newer same-id materialization remains inspectable");
+        .expect("newer same-id materialization remains inspectable")
+        .record;
     assert_eq!(race_loaded.state, MaterializationState::Ready);
     assert_eq!(race_loaded.instance_generation, race_running.generation);
     assert_eq!(
@@ -2199,7 +2202,8 @@ async fn exercise_materialization_reconciliation_leases(
     let loaded_deleted = store
         .load_materialization(LoadMaterializationRequest::new(deleting_id))
         .await?
-        .expect("deleted materialization remains inspectable by id");
+        .expect("deleted materialization remains inspectable by id")
+        .record;
     assert_eq!(loaded_deleted.state, MaterializationState::Deleted);
     assert!(loaded_deleted.exclusivity_keys.is_empty());
 
@@ -2259,7 +2263,8 @@ async fn exercise_materialization_reconciliation_leases(
     let expired_deleting_loaded = store
         .load_materialization(LoadMaterializationRequest::new(expired_deleting.id))
         .await?
-        .expect("expired deleting remains inspectable");
+        .expect("expired deleting remains inspectable")
+        .record;
     assert_eq!(
         expired_deleting_loaded.state,
         MaterializationState::Deleting
@@ -2284,7 +2289,7 @@ async fn exercise_materialization_reconciliation_leases(
         .await?;
     let force_target =
         MaterializationTarget::new("cluster-force-release", "apps").expect("valid target");
-    accept_projection(
+    let pending_force = accept_projection(
         store,
         &force_instance.instance,
         &force_target,
@@ -2292,8 +2297,22 @@ async fn exercise_materialization_reconciliation_leases(
         vec![RenderedExclusivityKey::new("disk", "force-disk")],
     )
     .await?;
+    let unparked = inspect_guard(store, &pending_force.id).await?;
+    assert!(store
+        .force_release_exclusivity_key(ForceReleaseExclusivityKeyRequest::new(
+            unparked,
+            force_target.clone(),
+            "disk",
+            "force-disk",
+            "operator-a",
+            "still pending",
+        ))
+        .await
+        .is_err());
+    park_cleanup(store, &pending_force).await?;
     let force_result = store
         .force_release_exclusivity_key(ForceReleaseExclusivityKeyRequest::new(
+            inspect_guard(store, &pending_force.id).await?,
             force_target,
             "disk",
             "force-disk",
@@ -2336,16 +2355,13 @@ fn complete_for_reconciled_pending(
     pending: &control_plane::MaterializationRecord,
     backend: &str,
 ) -> CompleteWakeRequest {
-    let mut complete = CompleteWakeRequest::new(
+    CompleteWakeRequest::new(
         pending.instance_id.clone(),
         pending.instance_generation,
         pending.target.clone(),
         BackendEndpoint::new(backend).expect("valid backend"),
         pending.backend_generation,
-    );
-    complete.rendered_objects = pending.rendered_objects.clone();
-    complete.exclusivity_keys = pending.exclusivity_keys.clone();
-    complete
+    )
 }
 
 async fn exercise_complete_wake(
@@ -4367,9 +4383,17 @@ async fn postgres_attempt_and_incarnation_fencing() -> TestResult {
 
         // A recreated instance reuses the deterministic materialization ID and
         // may reuse the attempt number. Its generation fences the old lease.
+        let live_guard = inspect_guard(store.as_ref(), &pending.id).await?;
+        assert!(store.force_delete_materialization(control_plane::ForceDeleteMaterializationRequest::new(
+            live_guard.clone(), "test-operator", "must reject a live lease"
+        )).await.is_err());
+        let lease = store.load_materialization(LoadMaterializationRequest::new(pending.id.clone())).await?.unwrap().record.reconciliation_lease.unwrap();
+        assert!(store.release_materialization_reconciliation_lease(ReleaseMaterializationReconciliationLeaseRequest::new(
+            pending.id.clone(), lease.owner, second_attempt, pending.instance_generation,
+        )).await?);
         store
             .force_delete_materialization(control_plane::ForceDeleteMaterializationRequest::new(
-                pending.id.clone(),
+                live_guard.clone(),
                 "test-operator",
                 "old driver fenced; cluster cleanup confirmed",
             ))
@@ -4423,7 +4447,7 @@ async fn postgres_attempt_and_incarnation_fencing() -> TestResult {
             store
                 .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
                 .await?
-                .unwrap()
+                .unwrap().record
                 .reconciliation_lease
                 .is_some(),
             "the old incarnation's stamp cannot release the new lease"
@@ -4470,3 +4494,44 @@ mod lifecycle_recovery;
 mod replay_policy;
 #[path = "postgres_store/round_trips.rs"]
 mod round_trips;
+
+async fn inspect_guard(
+    store: &(impl ControlPlaneStore + ?Sized),
+    id: &control_plane::MaterializationId,
+) -> Result<control_plane::materialization::MaterializationGuard, StoreError> {
+    Ok(store
+        .load_materialization(LoadMaterializationRequest::new(id.clone()))
+        .await?
+        .unwrap()
+        .guard)
+}
+
+async fn park_cleanup(
+    store: &(impl ControlPlaneStore + ?Sized),
+    row: &control_plane::MaterializationRecord,
+) -> Result<(), StoreError> {
+    let mut work = row.clone();
+    for state in [
+        MaterializationState::Pending,
+        MaterializationState::Deleting,
+    ] {
+        work.state = state;
+        let claimed = claim_row(store, &work, "parking-driver").await?;
+        assert!(
+            store
+                .record_materialization_failure(
+                    control_plane::runtime_work::RecordMaterializationFailure {
+                        materialization_id: claimed.id,
+                        expected_state: state,
+                        generation: claimed.instance_generation,
+                        owner: "parking-driver".into(),
+                        attempt: claimed.reconciliation_lease.unwrap().attempt,
+                        permanent: true,
+                        message: "ownership conflict".into(),
+                    }
+                )
+                .await?
+        );
+    }
+    Ok(())
+}

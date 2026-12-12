@@ -55,8 +55,6 @@ pub struct CompleteWakeRequest {
     pub target: MaterializationTarget,
     pub backend: BackendEndpoint,
     pub backend_generation: BackendGeneration,
-    pub rendered_objects: Vec<RenderedObjectRef>,
-    pub exclusivity_keys: Vec<RenderedExclusivityKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,14 +183,31 @@ pub struct DeleteMaterializationReconciliationRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ForceDeleteMaterializationRequest {
+pub struct MaterializationGuard {
     pub materialization_id: MaterializationId,
+    pub instance_generation: Generation,
+    pub projection_generation: Generation,
+    pub state: MaterializationState,
+    pub attempt: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterializationInspection {
+    pub record: MaterializationRecord,
+    pub guard: MaterializationGuard,
+    pub status: crate::runtime_work::MaterializationWorkStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForceDeleteMaterializationRequest {
+    pub expected: MaterializationGuard,
     pub operator: String,
     pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForceReleaseExclusivityKeyRequest {
+    pub expected: MaterializationGuard,
     pub target: MaterializationTarget,
     pub key_name: String,
     pub key_value: String,
@@ -280,8 +295,6 @@ impl CompleteWakeRequest {
             target,
             backend,
             backend_generation,
-            rendered_objects: Vec::new(),
-            exclusivity_keys: Vec::new(),
         }
     }
 }
@@ -499,12 +512,12 @@ impl DeleteMaterializationReconciliationRequest {
 
 impl ForceDeleteMaterializationRequest {
     pub fn new(
-        materialization_id: MaterializationId,
+        expected: MaterializationGuard,
         operator: impl Into<String>,
         reason: impl Into<String>,
     ) -> Self {
         Self {
-            materialization_id,
+            expected,
             operator: operator.into(),
             reason: reason.into(),
         }
@@ -513,6 +526,7 @@ impl ForceDeleteMaterializationRequest {
 
 impl ForceReleaseExclusivityKeyRequest {
     pub fn new(
+        expected: MaterializationGuard,
         target: MaterializationTarget,
         key_name: impl Into<String>,
         key_value: impl Into<String>,
@@ -520,6 +534,7 @@ impl ForceReleaseExclusivityKeyRequest {
         reason: impl Into<String>,
     ) -> Self {
         Self {
+            expected,
             target,
             key_name: key_name.into(),
             key_value: key_value.into(),

@@ -140,14 +140,13 @@ async fn cycle_until(
             })
             .await?;
         let claimed = claim(store, MaterializationState::Pending, target).await?;
-        let mut complete = CompleteWakeRequest::new(
+        let complete = CompleteWakeRequest::new(
             waking.id.clone(),
             waking.generation,
             target.clone(),
             BackendEndpoint::new("http://throughput.apps:80")?,
             claimed.backend_generation,
         );
-        complete.rendered_objects = claimed.rendered_objects.clone();
         let running = store
             .complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(
                 claimed.id.clone(),

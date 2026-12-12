@@ -2033,7 +2033,10 @@ pub(crate) mod tests {
             fn load_materialization(
                 &self,
                 _request: LoadMaterializationRequest,
-            ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>> {
+            ) -> StoreFuture<
+                '_,
+                StoreResult<Option<crate::materialization::MaterializationInspection>>,
+            > {
                 failing()
             }
             fn enqueue_materialization(

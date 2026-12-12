@@ -110,6 +110,10 @@ async fn replacement_checks(pg: &PostgresStore, lossy: &Lossy) -> TestResult {
             value: operation.into(),
         }];
         let initial = accept_projection(pg, &instance, &target, vec![], key.clone()).await?;
+        if operation == "force-release" {
+            park_cleanup(pg, &initial).await?;
+        }
+        let expected = inspect_guard(pg, &initial.id).await?;
         let replacement_refs = vec![RenderedObjectRef {
             api_version: "v1".into(),
             kind: "Service".into(),
@@ -144,7 +148,7 @@ async fn replacement_checks(pg: &PostgresStore, lossy: &Lossy) -> TestResult {
                     b"COMMIT",
                     lossy.store.force_delete_materialization(
                         ForceDeleteMaterializationRequest::new(
-                            initial.id.clone(),
+                            expected.clone(),
                             "operator",
                             "old process fenced",
                         ),
@@ -158,6 +162,7 @@ async fn replacement_checks(pg: &PostgresStore, lossy: &Lossy) -> TestResult {
                     b"COMMIT",
                     lossy.store.force_release_exclusivity_key(
                         ForceReleaseExclusivityKeyRequest::new(
+                            expected.clone(),
                             target.clone(),
                             "storage",
                             operation,
@@ -172,6 +177,28 @@ async fn replacement_checks(pg: &PostgresStore, lossy: &Lossy) -> TestResult {
             _ => unreachable!(),
         };
         assert_one_shot(result);
+        if operation == "force-release" {
+            assert!(pg
+                .force_release_exclusivity_key(ForceReleaseExclusivityKeyRequest::new(
+                    expected,
+                    target.clone(),
+                    "storage",
+                    operation,
+                    "operator",
+                    "stale retry"
+                ))
+                .await
+                .is_err());
+        } else {
+            assert!(pg
+                .force_delete_materialization(ForceDeleteMaterializationRequest::new(
+                    expected,
+                    "operator",
+                    "stale retry"
+                ))
+                .await
+                .is_err());
+        }
         let current = pg
             .load_active_materialization(LoadActiveMaterializationRequest::new(
                 replacement_owner,

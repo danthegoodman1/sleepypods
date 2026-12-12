@@ -175,5 +175,7 @@ objects were removed by hand. Before using it on a live cluster, inspect and
 remove the objects and their Pods, and verify that an external singleton
 resource cannot still be attached by the old workload: the force operation
 releases the keys without proving absence. Record that evidence in the
-required operator and reason fields. The same applies to
-`ForceReleaseExclusivityKey`.
+required operator and reason fields. Both force calls reject a live lease
+and require the guard returned by a current status inspection.
+`ForceReleaseExclusivityKey` applies only to parked cleanup without a driver.
+Follow the [recovery procedure](operator-guide.md) before either override.

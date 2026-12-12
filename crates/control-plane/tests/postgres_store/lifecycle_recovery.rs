@@ -323,11 +323,16 @@ async fn postgres_force_delete_leaves_a_wakeable_instance() -> TestResult {
     with_store(|store, raw| async move {
         let class = class(&store, "force-class").await?;
         let force = |id: control_plane::MaterializationId| {
-            store.force_delete_materialization(ForceDeleteMaterializationRequest::new(
-                id,
-                "operator",
-                "old driver fenced; cluster cleanup confirmed",
-            ))
+            let store = &store;
+            async move {
+                store
+                    .force_delete_materialization(ForceDeleteMaterializationRequest::new(
+                        inspect_guard(store, &id).await?,
+                        "operator",
+                        "old driver fenced; cluster cleanup confirmed",
+                    ))
+                    .await
+            }
         };
         // Whatever state the force delete leaves, it has a work row or can
         // accept a wake.
@@ -346,7 +351,18 @@ async fn postgres_force_delete_leaves_a_wakeable_instance() -> TestResult {
         let waking_target = target("force-waking");
         let pending = accepted(&store, &class, &waking_target, "force-waking").await?;
         let before = instance(&store, &pending.instance_id).await?;
+        let inspected = inspect_guard(&store, &pending.id).await?;
         force(pending.id.clone()).await?;
+        let audit = raw.query_one(
+            "SELECT materialization_id, instance_generation, projection_generation, state, attempt
+             FROM materialization_operator_audit_events WHERE operation = 'force_delete_materialization'",
+            &[],
+        ).await?;
+        assert_eq!(audit.get::<_, &str>("materialization_id"), inspected.materialization_id.as_str());
+        assert_eq!(audit.get::<_, i64>("instance_generation") as u64, inspected.instance_generation.get());
+        assert_eq!(audit.get::<_, i64>("projection_generation") as u64, inspected.projection_generation.get());
+        assert_eq!(audit.get::<_, &str>("state"), "pending");
+        assert_eq!(audit.get::<_, i64>("attempt"), 0);
         let settled = instance(&store, &pending.instance_id).await?;
         assert_eq!(settled.state, InstanceState::Failed);
         assert_eq!(settled.generation, before.generation.next());
@@ -686,7 +702,8 @@ async fn postgres_pod_address_is_recorded_and_cleared_with_the_backend() -> Test
         let deleted = store
             .load_materialization(LoadMaterializationRequest::new(claimed.id))
             .await?
-            .ok_or("the row is gone")?;
+            .ok_or("the row is gone")?
+            .record;
         assert_eq!(deleted.state, MaterializationState::Deleted);
         assert_eq!(deleted.backend, None);
         let stored: Option<String> = raw

@@ -529,7 +529,7 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
                 .await
                 .ok()
                 .flatten()
-                .map(|record| record.state);
+                .map(|inspection| inspection.record.state);
             status.failure_kind.as_deref() == Some(kind)
                 && (behavior != "permanent" || state == Some(MaterializationState::Deleted))
         })

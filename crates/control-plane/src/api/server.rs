@@ -368,27 +368,6 @@ where
     ) -> Result<Response<pb::ReconcileMaterializationResponse>, Status> {
         let request = request.into_inner();
         let materialization_id = self.materialization_id(request.instance_id)?;
-        let before = self
-            .store
-            .load_materialization(LoadMaterializationRequest::new(materialization_id.clone()))
-            .await
-            .map_err(store_error_to_status)?;
-
-        let Some(before) = before else {
-            return Ok(Response::new(pb::ReconcileMaterializationResponse {
-                found: false,
-                materialization_id: materialization_id.as_str().to_owned(),
-                state: String::new(),
-                attempted: false,
-                lease_owner: String::new(),
-                lease_expires_at_unix_millis: 0,
-                lease_attempt: 0,
-                observed_refs: Vec::new(),
-                projection_observations: Vec::new(),
-                ..Default::default()
-            }));
-        };
-
         let attempted = if request.status_only {
             false
         } else {
@@ -397,29 +376,35 @@ where
                 .await
                 .map_err(store_error_to_status)?
         };
-        let status = self
+        let Some(inspection) = self
             .store
-            .load_materialization_work_status(materialization_id.clone())
-            .await
-            .map_err(store_error_to_status)?;
-        let after = self
-            .store
-            .load_materialization(LoadMaterializationRequest::new(materialization_id))
+            .load_materialization(LoadMaterializationRequest::new(materialization_id.clone()))
             .await
             .map_err(store_error_to_status)?
-            .unwrap_or(before);
-        let projection_observations = self.projection_observations(&after).await;
-
+        else {
+            return Ok(Response::new(pb::ReconcileMaterializationResponse {
+                materialization_id: materialization_id.as_str().to_owned(),
+                ..Default::default()
+            }));
+        };
+        let observed = self.projection_observations(&inspection.record).await;
         let mut response =
-            reconcile_materialization_response(&after, attempted, projection_observations);
-        if let Some(status) = status {
-            response.next_attempt_at_unix_millis = status.next_attempt_at_unix_millis;
-            response.operation_deadline_unix_millis = status.operation_deadline_unix_millis;
-            response.failure_count = status.failure_count;
-            response.failure_kind = status.failure_kind.unwrap_or_default();
-            response.failure_message = status.failure_message;
-            response.wake_failure_message = status.wake_failure_message;
-        }
+            reconcile_materialization_response(&inspection.record, attempted, observed);
+        let guard = inspection.guard;
+        response.guard = Some(pb::MaterializationGuard {
+            materialization_id: guard.materialization_id.as_str().into(),
+            instance_generation: guard.instance_generation.get(),
+            projection_generation: guard.projection_generation.get(),
+            state: materialization_state_name(guard.state).into(),
+            attempt: guard.attempt,
+        });
+        let status = inspection.status;
+        response.next_attempt_at_unix_millis = status.next_attempt_at_unix_millis;
+        response.operation_deadline_unix_millis = status.operation_deadline_unix_millis;
+        response.failure_count = status.failure_count;
+        response.failure_kind = status.failure_kind.unwrap_or_default();
+        response.failure_message = status.failure_message;
+        response.wake_failure_message = status.wake_failure_message;
         Ok(Response::new(response))
     }
 
@@ -428,12 +413,15 @@ where
         request: Request<pb::ForceDeleteMaterializationRequest>,
     ) -> Result<Response<pb::ForceDeleteMaterializationResponse>, Status> {
         let request = request.into_inner();
-        let request = ForceDeleteMaterializationRequest::new(
-            self.materialization_id(request.instance_id)?,
-            request.operator,
-            request.reason,
-        );
-        let materialization_id = request.materialization_id.as_str().to_owned();
+        let expected = materialization_guard(request.expected)?;
+        if self.materialization_id(request.instance_id)? != expected.materialization_id {
+            return Err(Status::invalid_argument(
+                "inspection names another materialization",
+            ));
+        }
+        let request =
+            ForceDeleteMaterializationRequest::new(expected, request.operator, request.reason);
+        let materialization_id = request.expected.materialization_id.as_str().to_owned();
         let materialization = self
             .store
             .force_delete_materialization(request)
@@ -704,10 +692,31 @@ pub(super) fn http01_key_from_proto(
     domain_http01::Http01ChallengeKey::new(key.host, key.token).map_err(invalid_argument_status)
 }
 
+fn materialization_guard(
+    value: Option<pb::MaterializationGuard>,
+) -> Result<crate::materialization::MaterializationGuard, Status> {
+    let value = value.ok_or_else(|| Status::invalid_argument("expected inspection is required"))?;
+    let state = match value.state.as_str() {
+        "Pending" => MaterializationState::Pending,
+        "Ready" => MaterializationState::Ready,
+        "Deleting" => MaterializationState::Deleting,
+        _ => return Err(Status::invalid_argument("expected a live materialization")),
+    };
+    Ok(crate::materialization::MaterializationGuard {
+        materialization_id: MaterializationId::new(value.materialization_id)
+            .map_err(invalid_argument_status)?,
+        instance_generation: crate::ids::Generation::new(value.instance_generation),
+        projection_generation: crate::ids::Generation::new(value.projection_generation),
+        state,
+        attempt: value.attempt,
+    })
+}
+
 fn force_release_exclusivity_key_request_from_proto(
     request: pb::ForceReleaseExclusivityKeyRequest,
 ) -> Result<ForceReleaseExclusivityKeyRequest, Status> {
     Ok(ForceReleaseExclusivityKeyRequest::new(
+        materialization_guard(request.expected)?,
         MaterializationTarget::new(request.cluster_id, request.namespace)
             .map_err(invalid_argument_status)?,
         request.key_name,

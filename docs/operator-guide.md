@@ -704,7 +704,7 @@ persistent permission or discovery issue.
 
 `ForceDeleteMaterialization` removes a materialization's record, inventory and
 exclusivity keys in one audited transaction, without touching Kubernetes. It
-takes the `instance_id`, an operator name and an audit reason. Use it when the
+takes the `instance_id`, the inspection guard, an operator name and an audit reason. Use it when the
 cluster the materialization lived in is gone or its objects were removed by
 hand. The same transaction leaves the instance where its next wake can start:
 Waking becomes Failed, Running becomes Cold, and Draining becomes Cold with its
@@ -715,9 +715,16 @@ remove the objects and their Pods and verify that no external singleton
 resource can still be attached by the old workload: the operation releases the
 keys without proving absence. Record the evidence in the required audit reason.
 
-`ForceReleaseExclusivityKey` removes a rendered key from matching active
-materializations without deleting the materialization. It requires the exact
-target, key name, key value, operator, and reason. The response includes
+Both force calls require a current inspection. After stopping the old driver
+and settling outstanding requests, call `ReconcileMaterialization` with
+`status_only=true`. Pass its `guard` unchanged as `expected`. It names the
+materialization, instance revision, projection generation, state and attempt.
+An old client omitting this field is refused. A live lease or changed guard
+requires inspection again. After an ambiguous response, inspect before acting.
+
+`ForceReleaseExclusivityKey` removes one key only from the inspected cleanup
+parked on a permanent ownership conflict, with no lease. It requires the exact
+target, key name, key value, operator, reason and guard. The response includes
 best-effort projection observations for materializations that held the released
 key when the operation ran. This is a last-resort escape hatch; using it while
 external singleton resources still exist can allow two instances to attach the

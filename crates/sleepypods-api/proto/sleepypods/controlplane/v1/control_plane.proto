@@ -602,10 +602,21 @@ message ReconcileMaterializationResponse {
   string failure_message = 14;
   // Why the last wake ended in failure; kept while its cleanup retries.
   string wake_failure_message = 15;
+  // Pass this snapshot back unchanged for either force operation.
+  MaterializationGuard guard = 16;
+}
+
+message MaterializationGuard {
+  string materialization_id = 1;
+  uint64 instance_generation = 2;
+  uint64 projection_generation = 3;
+  string state = 4;
+  uint64 attempt = 5;
 }
 
 // Addresses the instance's materialization in this control plane's target.
 message ForceDeleteMaterializationRequest {
+  MaterializationGuard expected = 4;
   string instance_id = 1;
   string operator = 2;
   string reason = 3;
@@ -640,6 +651,7 @@ message ProjectionObservation {
 }
 
 message ForceReleaseExclusivityKeyRequest {
+  MaterializationGuard expected = 7;
   string cluster_id = 1;
   string namespace = 2;
   string key_name = 3;

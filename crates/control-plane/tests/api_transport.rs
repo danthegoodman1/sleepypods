@@ -1074,8 +1074,28 @@ async fn force_delete_materialization_returns_projection_observations_without_ku
     let service =
         StoreBackedOperatorApi::new(store, operator_materializer(client.clone()), target());
 
+    let missing = service
+        .force_delete_materialization(tonic::Request::new(ForceDeleteMaterializationRequest {
+            instance_id: instance_id.clone(),
+            operator: "operator-a".into(),
+            reason: "no inspection".into(),
+            expected: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), tonic::Code::InvalidArgument);
+
     let force_deleted = service
         .force_delete_materialization(tonic::Request::new(ForceDeleteMaterializationRequest {
+            expected: service
+                .reconcile_materialization(tonic::Request::new(ReconcileMaterializationRequest {
+                    instance_id: "instance-force-delete-observe".to_owned(),
+                    status_only: true,
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .guard,
             instance_id,
             operator: "operator-a".to_owned(),
             reason: "manual cleanup already inspected".to_owned(),
@@ -1114,6 +1134,15 @@ async fn force_release_exclusivity_key_returns_scoped_inspect_failed_projection_
 
     let force_release = service
         .force_release_exclusivity_key(tonic::Request::new(ForceReleaseExclusivityKeyRequest {
+            expected: service
+                .reconcile_materialization(tonic::Request::new(ReconcileMaterializationRequest {
+                    instance_id: "instance-force-release-inspect-fails".to_owned(),
+                    status_only: true,
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .guard,
             cluster_id: "cluster-a".to_owned(),
             namespace: "apps".to_owned(),
             key_name: "disk".to_owned(),
@@ -1392,6 +1421,15 @@ async fn store_backed_operator_methods_cover_workload_routes_and_http01() {
     store.seed_materialization(force_materialization);
     let force_deleted = service
         .force_delete_materialization(tonic::Request::new(ForceDeleteMaterializationRequest {
+            expected: service
+                .reconcile_materialization(tonic::Request::new(ReconcileMaterializationRequest {
+                    instance_id: "instance-force-delete".to_owned(),
+                    status_only: true,
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .guard,
             instance_id: force_instance_id.clone(),
             operator: "operator-a".to_owned(),
             reason: "inspected cleanup completed".to_owned(),
@@ -1419,6 +1457,15 @@ async fn store_backed_operator_methods_cover_workload_routes_and_http01() {
     store.seed_materialization(force_release_materialization);
     let force_release = service
         .force_release_exclusivity_key(tonic::Request::new(ForceReleaseExclusivityKeyRequest {
+            expected: service
+                .reconcile_materialization(tonic::Request::new(ReconcileMaterializationRequest {
+                    instance_id: "instance-force-release".to_owned(),
+                    status_only: true,
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .guard,
             cluster_id: "cluster-a".to_owned(),
             namespace: "apps".to_owned(),
             key_name: "disk".to_owned(),

@@ -89,10 +89,10 @@ Add a pause-and-forward mode to the [Postgres relay](../crates/control-plane/tes
 
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
-| Incomplete | Scope | 2A — Inspected identity | Missing coherent status, required API preconditions and [runbook](operator-runbook.md) examples. |
-| Incomplete | Work | 2B — Conditional recovery | Missing guarded writes, inventory ownership and audit correlation. |
-| Incomplete | Test | Replacement and retry races | Missing two-session [recovery](../crates/control-plane/tests/postgres_store/lifecycle_recovery.rs) and [replay](../crates/control-plane/tests/postgres_store/replay_policy.rs) cases. |
-| Incomplete | Gate | Reservation safety | Missing unchanged successor, exact audit assertions and [kind exclusivity](../scripts/test-kind-e2e-exclusivity.sh) results. |
+| Complete | Scope | 2A — Inspected identity | `load_materialization` returns one joined snapshot. Both RPCs require its `MaterializationGuard`, documented in the operator guide and runbook. |
+| Complete | Work | 2B — Conditional recovery | `lock_inspected` locks the instance and exact projection. `audit_recovery` records its guard. Wake completion no longer accepts inventory. |
+| Complete | Test | Replacement and retry races | `postgres_retry_boundaries_preserve_real_replacements` tests committed response loss followed by stale explicit retries. `postgres_force_delete_leaves_a_wakeable_instance` checks the audit columns. |
+| In Progress | Gate | Reservation safety | The Postgres conformance and recovery cases passed, including rejection of live claims and pending key release. Missing kind exclusivity results. |
 
 ## Phase 3 — Activate the workload returned by Kubernetes
 

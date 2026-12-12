@@ -338,7 +338,12 @@ Non-terminal materialization is stuck:
    finish cleanup.
 8. While `sleepypods_control_plane_store_available` is 0, no work is claimed;
    see the Postgres outage runbook below.
-9. Use `ForceDeleteMaterialization` only when the materialization's objects are
+9. Stop the old driver and settle outstanding mutations. Call
+   `ReconcileMaterialization` with `status_only=true` and pass its `guard` as
+   `expected` on either force call. Inspect again after a conflict or unknown
+   result. Only parked cleanup without a lease permits a standalone key release.
+   Verify detachment externally and record the evidence before either override.
+10. Use `ForceDeleteMaterialization` only when the materialization's objects are
    gone for good: inspect every ref and descendant, remove what remains, and
    verify no singleton resource can be attached by the old workload. Record
    this evidence in the audit reason. The operation leaves the instance where
