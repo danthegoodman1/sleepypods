@@ -32,11 +32,51 @@ For a quick compile-and-smoke run:
 cargo bench -p frontline --bench route_lookup -- --sample-size 10 --measurement-time 1 --warm-up-time 1
 ```
 
-The benchmark covers an HTTP host lookup, the last of 256 path rules on one
-host, an SNI host lookup, the full resolve through the production coordinator,
-its scaling across tasks, and cache writes. The cache answers by exact host, so
-a hit costs one host lookup and a scan of that host's rules, whatever else is
-cached.
+The benchmark covers HTTP and SNI cache hits, full lookups through the
+production coordinator, scaling across tasks and cache writes. The 256-rule
+fixture has 255 sibling paths and a fallback. It measures both a request for
+a child of one sibling and a request that reaches the fallback.
+
+Frontline looks up the exact host in one of 32 shards. For many paths of
+similar lengths, `HostRules` builds a map from each prefix to its best rank.
+The map shares the prefix text with the rules. A lookup probes only lengths
+present on the host that fall on a segment boundary in the request. The
+lowest matching rank wins, so an exact host still outranks a wildcard with
+a longer path. Small rule sets and sets with many distinct prefix lengths
+keep the ranked scan.
+
+The coordinator applies up to 64 waiting stream messages per publication.
+The first change to a shared shard copies it. Unchanged shards stay shared
+with readers of the previous snapshot. `replace_and_publish` holds that
+snapshot until the next one is ready, including its release in the timing.
+Updates spread across many shards save less copying than a single change.
+
+### Local routing measurements
+
+The same `route_lookup` harness ran against `3e4905e` and the updated cache
+in three alternating pairs on one CPU core. Each value is the median of
+three Criterion means with 20 samples per run, one second of warmup and
+one second of measurement. The full lookup includes the coordinator and
+Tokio's `block_on`. Network traffic and Pod startup are outside these timings.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| HTTP cache hit, four rules | 14.5 ns | 15.7 ns |
+| SNI cache hit | 12.9 ns | 13.9 ns |
+| HTTP cache hit, 256 rules, child path | 460 ns | 42.6 ns |
+| HTTP cache hit, 256 rules, fallback | 471 ns | 30.5 ns |
+| Full HTTP lookup, four rules | 151 ns | 148 ns |
+| Full HTTP lookup, 256 rules, fallback | 686 ns | 166 ns |
+| Replace and publish one host among 1,000 | 17.45 µs | 1.29 µs |
+| Replace and publish one host among 10,000 | 189.5 µs | 6.28 µs |
+
+Image builds ran concurrently. The 100,000-host case varied most, with
+round means of 3.45–7.01 ms before and 53.6–54.8 µs after. The index adds
+about 1 ns to simple cache hits in these runs. The four-rule full lookup
+times overlap across rounds. A separate run of all 23 routing benchmarks
+after the image builds stayed within the regression thresholds. At 100,000
+hosts a single replacement fell from 2.66 ms to 53.8 µs, while a simple
+cache hit rose from 14.0 ns to 16.0 ns.
 
 ## Criterion Benchmark Regression Gate
 
@@ -412,9 +452,9 @@ defaults to `5000` ms, and TCP stream p99 added latency defaults to `10000` ms.
 | WebSocket relay | `websocket/proxy_streams_duplex_binary_round_trip` | Two WebSocket peers exchange a binary message and close through the byte relay, without an external service. The peers frame; the relay copies bytes. |
 | TLS ClientHello/SNI parsing | `tls/parse_client_hello_sni_*` | Keep complete and fragmented ClientHello parsing bounded. |
 | Warm TLS termination | `tls_handshake/warm_sni_tls13_full` | Keep certificate delivery off the warm handshake path. |
-| Frontline route lookup | `route_lookup/http_host_many_unrelated`, `route_lookup/http_host_256_path_rules_last_match`, `route_lookup/sni_host_many_unrelated`, `route_lookup/full_resolve_*` | Keep a hot host lookup indexed with 4096 unrelated hosts cached, and bound the scan of the largest rule set a host may have. |
+| Frontline route lookup | `route_lookup/http_host_many_unrelated`, `route_lookup/http_host_256_path_rules_*`, `route_lookup/sni_host_many_unrelated`, `route_lookup/full_resolve_*` | Measure hot lookups with 4096 unrelated hosts cached and with the largest rule set a host may have. |
 | Frontline route lookup scaling | `route_lookup_scaling/hot_hit_tasks/{1,8,32}` | Each value times one hit by every task, so it stays near the single-task time while throughput rises with cores. |
-| Frontline route cache writes | `route_cache_scale/*` | Track expiry, eviction and the snapshot copy a cache change publishes, at 1000, 10000 and 100000 hosts. |
+| Frontline route cache writes | `route_cache_scale/*` | Track expiry, eviction and publication of a changed snapshot at 1000, 10000 and 100000 hosts. |
 | Admission/accounting | `admission/try_acquire_release`, `accounting/track_release` | Keep permit/guard operations allocation-free after setup. A permit is a semaphore operation, and a guard is a few atomic operations that wake a task only while one waits for the count. |
 
 ## Latency Budgets
@@ -449,11 +489,3 @@ budgets describe steady-state helper behavior.
 | HTTP upstream URI rewrite | `upstream request URI rewrite` | <= 2 allocations |
 | HTTP static hop-by-hop cleanup | `strip static hop-by-hop headers` | 0 allocations |
 | TLS ClientHello/SNI parse | `TLS ClientHello SNI parse` | <= 16 allocations for a complete SNI ClientHello |
-
-Local route lookup benchmarks are covered by
-`cargo bench -p frontline --bench route_lookup`. The harness covers the
-hot-cache hit through the production coordinator, its scaling across tasks, and
-the cost of cache writes; broader route throughput and tail-latency gates remain
-separate load-test work. Publishing a cache change copies the host index, about
-17 us at 1000 hosts and 3 ms at 100000, and the coordinator applies up to 64
-waiting stream messages per copy.
