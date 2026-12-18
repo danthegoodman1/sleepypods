@@ -28,7 +28,7 @@ use crate::{
         KubernetesClientResult,
     },
     projection::{LiveObjectIdentity, LiveObjectMetadata, ProjectionObjectInspection},
-    runtime_work::{MaterializationWorkStatus, RecordMaterializationFailure},
+    runtime_work::RecordMaterializationFailure,
     store::{LifecycleReads, StoreFuture},
     workload::{WorkloadClassVersion, WorkloadClassVersionRef, WorkloadValueSchema},
     WorkloadSleepPolicy,
@@ -343,23 +343,6 @@ impl LifecycleReads for FakeStore {
                         && record.state != MaterializationState::Deleted
                 })
                 .cloned())
-        })
-    }
-
-    fn load_materialization_work_status(
-        &self,
-        id: MaterializationId,
-    ) -> StoreFuture<'_, StoreResult<Option<MaterializationWorkStatus>>> {
-        Box::pin(async move {
-            let state = self.state();
-            state.reachable()?;
-            Ok(state.rows.get(id.as_str()).and_then(|row| {
-                row.deadline.map(|deadline| MaterializationWorkStatus {
-                    operation_deadline_unix_millis: 1,
-                    operation_remaining: Some(deadline.saturating_duration_since(Instant::now())),
-                    ..Default::default()
-                })
-            }))
         })
     }
 

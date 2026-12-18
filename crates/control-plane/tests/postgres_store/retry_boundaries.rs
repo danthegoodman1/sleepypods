@@ -414,9 +414,10 @@ async fn exact_fence_retries(
         "a repeated failure finds the lease it released and changes nothing"
     );
     assert_eq!(
-        pg.load_materialization_work_status(pending.id)
+        pg.load_materialization(LoadMaterializationRequest::new(pending.id))
             .await?
             .unwrap()
+            .status
             .failure_count,
         1
     );

@@ -148,28 +148,6 @@ pub(super) async fn changes(
     })
 }
 
-pub(super) async fn status(
-    store: &PostgresStore,
-    id: MaterializationId,
-) -> StoreResult<Option<MaterializationWorkStatus>> {
-    let client = store.client().await?;
-    let Some(row) = sql::query_opt(&client, "
-            SELECT next_attempt_at_unix_millis,
-                operation_deadline_unix_millis,
-                CASE WHEN operation_deadline_unix_millis > 0
-                    THEN GREATEST(0::bigint, operation_deadline_unix_millis - (extract(epoch from clock_timestamp()) * 1000)::bigint)
-                    ELSE NULL END AS operation_remaining_millis,
-                failure_count, failure_kind, failure_message, wake_failure_message
-            FROM materializations
-            WHERE materialization_id = $1
-            ",
-            &[&id.as_str()],).await?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(status_from_row(&row)))
-}
-
 pub(super) fn status_from_row(row: &tokio_postgres::Row) -> MaterializationWorkStatus {
     MaterializationWorkStatus {
         next_attempt_at_unix_millis: row.get("next_attempt_at_unix_millis"),

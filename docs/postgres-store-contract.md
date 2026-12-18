@@ -210,6 +210,20 @@ seconds per point:
 Numbering at commit lets concurrent writers overlap; prepared statements and
 folded guards shorten each writer's cycle.
 
+A separate before-and-after run compared `831204d` with `9499ea6` on
+PostgreSQL 17. Each value is the mean of two eight-second release runs,
+in transitions per second. The runs alternated in baseline, candidate,
+candidate, baseline order. This driver exercises the store directly.
+It excludes Kubernetes and the reconciler's instance and work-status reads.
+
+| Store | 1 writer, 0.5 ms | 8 writers, 0.5 ms | 1 writer, 2 ms | 8 writers, 2 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Batched claims | 124.5 | 341.5 | 61 | 333 |
+| Batched claims with wake and drain statements | 170 | 341.5 | 95.5 | 329 |
+
+Fewer round trips helped a single writer. With eight concurrent writers,
+throughput changed by at most 1.3% in these runs.
+
 ## Store roles and automatic retries
 
 `store.rs` defines one trait per consumer. `LifecycleReads` holds the instance,

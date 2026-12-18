@@ -30,7 +30,7 @@ use crate::{
         CreateRouteBindingRequest, DeleteRouteBindingRequest, GetRouteBindingRequest, HostRules,
         ResolveHostRulesRequest, RouteBindingRecord,
     },
-    runtime_work::{DurableRouteChanges, MaterializationWorkStatus, RecordMaterializationFailure},
+    runtime_work::{DurableRouteChanges, RecordMaterializationFailure},
     store::{
         CertificateStore, LifecycleReads, OperatorStore, ReconcilerStore, RouteStore, RuntimeStore,
         SleepStore, StoreError, StoreFuture, StoreResult, TlsWatchStore, WakeStore,
@@ -93,13 +93,6 @@ impl LifecycleReads for PostgresStore {
         self.repeated(move || {
             materialization_ops::load_active_materialization(self, request.clone())
         })
-    }
-
-    fn load_materialization_work_status(
-        &self,
-        id: MaterializationId,
-    ) -> StoreFuture<'_, StoreResult<Option<MaterializationWorkStatus>>> {
-        self.repeated(move || runtime_work::status(self, id.clone()))
     }
 }
 

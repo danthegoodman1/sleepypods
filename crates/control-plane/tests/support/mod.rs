@@ -482,22 +482,6 @@ impl LifecycleReads for TestStore {
                 .cloned())
         })
     }
-
-    fn load_materialization_work_status(
-        &self,
-        id: control_plane::ids::MaterializationId,
-    ) -> StoreFuture<'_, StoreResult<Option<control_plane::runtime_work::MaterializationWorkStatus>>>
-    {
-        Box::pin(async move {
-            Ok(self
-                .materializations
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|record| record.id == id)
-                .then(control_plane::runtime_work::MaterializationWorkStatus::default))
-        })
-    }
 }
 
 impl WakeStore for TestStore {

@@ -517,26 +517,22 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
         // The failed wake's cleanup runs at once, with no operator and no
         // rescheduling by the test.
         transport_support::reconcile_until(driver(isolated.clone()), || async {
-            let Ok(Some(status)) = store
-                .load_materialization_work_status(pending.id.clone())
+            let Ok(Some(inspection)) = store
+                .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
                 .await
             else {
                 return false;
             };
-            let state = store
-                .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
-                .await
-                .ok()
-                .flatten()
-                .map(|inspection| inspection.record.state);
-            status.failure_kind.as_deref() == Some(kind)
-                && (behavior != "permanent" || state == Some(MaterializationState::Deleted))
+            inspection.status.failure_kind.as_deref() == Some(kind)
+                && (behavior != "permanent"
+                    || inspection.record.state == MaterializationState::Deleted)
         })
         .await;
         let status = store
-            .load_materialization_work_status(pending.id.clone())
+            .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
             .await?
-            .unwrap();
+            .unwrap()
+            .status;
         let diagnostics = control_plane::api::StoreBackedOperatorApi::new(
             store.clone(),
             materializer.clone(),
@@ -1161,9 +1157,10 @@ async fn deletion_and_failure_use_one_lock_order(
     })
     .await??;
     let status = store
-        .load_materialization_work_status(pending.id.clone())
+        .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
         .await?
-        .unwrap();
+        .unwrap()
+        .status;
     if status.failure_count != 0 || status.failure_kind.is_some() {
         return Err("queued stale failure poisoned accepted deletion".into());
     }
@@ -1307,9 +1304,10 @@ async fn failure_deadline_lock_boundary(
         .await?
         .get(0);
     let initial_status = store
-        .load_materialization_work_status(pending.id.clone())
+        .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
         .await?
-        .unwrap();
+        .unwrap()
+        .status;
     assert_eq!(
         initial_status.operation_deadline_unix_millis,
         original_deadline
@@ -1372,9 +1370,10 @@ async fn failure_deadline_lock_boundary(
     })
     .await?;
     let expired_status = store
-        .load_materialization_work_status(pending.id.clone())
+        .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
         .await?
-        .unwrap();
+        .unwrap()
+        .status;
     assert_eq!(
         expired_status.operation_deadline_unix_millis,
         original_deadline
@@ -1387,9 +1386,10 @@ async fn failure_deadline_lock_boundary(
     transaction.rollback().await?;
     assert!(writers.join_next().await.unwrap()??);
     let status = store
-        .load_materialization_work_status(pending.id.clone())
+        .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
         .await?
-        .unwrap();
+        .unwrap()
+        .status;
     eprintln!("deadline lock boundary: queued_at={queued_at} original_deadline={original_deadline} released_at={released_at} persisted_kind={:?} persisted_message={:?}",status.failure_kind,status.failure_message);
     assert_eq!(status.failure_kind.as_deref(), Some("deadline"));
     connections.abort_all();

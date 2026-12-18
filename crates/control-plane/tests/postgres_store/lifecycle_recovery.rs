@@ -505,9 +505,9 @@ async fn postgres_cleanup_retries_until_it_succeeds_and_a_failed_wake_ends() -> 
             async move {
                 Ok::<_, Box<dyn Error + Send + Sync>>(
                     store
-                        .load_materialization_work_status(id)
+                        .load_materialization(LoadMaterializationRequest::new(id))
                         .await?
-                        .ok_or("work status is gone")?,
+                        .ok_or("work status is gone")?.status,
                 )
             }
         };

@@ -268,13 +268,6 @@ async fn policy_checks(
     .await?;
     check(
         relay,
-        "load_materialization_work_status",
-        Repeats,
-        store.load_materialization_work_status(materialization.clone()),
-    )
-    .await?;
-    check(
-        relay,
         "load_ready_materialization",
         Repeats,
         store.load_ready_materialization(LoadReadyMaterializationRequest::new(

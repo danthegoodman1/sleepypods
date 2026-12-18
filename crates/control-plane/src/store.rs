@@ -42,7 +42,7 @@ use crate::{
         CreateRouteBindingRequest, DeleteRouteBindingRequest, GetRouteBindingRequest, HostRules,
         ResolveHostRulesRequest, RouteBindingRecord,
     },
-    runtime_work::{DurableRouteChanges, MaterializationWorkStatus, RecordMaterializationFailure},
+    runtime_work::{DurableRouteChanges, RecordMaterializationFailure},
     workload::{
         CreateWorkloadClassVersionRequest, LoadWorkloadClassVersionRequest, WorkloadClassVersion,
     },
@@ -69,11 +69,6 @@ pub trait LifecycleReads: Send + Sync {
         &self,
         request: LoadActiveMaterializationRequest,
     ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>>;
-
-    fn load_materialization_work_status(
-        &self,
-        id: MaterializationId,
-    ) -> StoreFuture<'_, StoreResult<Option<MaterializationWorkStatus>>>;
 }
 
 /// What a proxy's wake request needs: the Ready backend of a running instance,
