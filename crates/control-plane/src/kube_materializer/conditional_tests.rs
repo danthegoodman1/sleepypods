@@ -104,6 +104,7 @@ fn rendered_workload(kind: WorkloadKind) -> KubernetesObject {
                 env: Vec::new(),
             },
             termination_grace_period_seconds: None,
+            start_before_service: false,
         },
         service: Some(ServiceTemplate {
             name: TemplateText::literal("svc"),

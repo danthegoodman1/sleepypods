@@ -422,6 +422,18 @@ in TCP mode forwards bytes and takes no app protocol.
 between SIGTERM and SIGKILL when the workload's Pod stops. It defaults to 30 and
 has a maximum of 300.
 
+Set `template.workload.start_before_service` to `true` on a new class version
+to let Kubernetes start the Deployment while the control plane creates its
+Services. It defaults to `false`. Only Deployments without persistent volumes
+or claims can opt in. Secrets still come first. The control plane waits for
+the Service and a ready endpoint before publishing the route.
+
+Use this only if the application can start without Service environment
+variables and can safely run even if Service creation fails. A permanent
+Service error fails the wake and triggers cleanup. Deploy the updated control
+plane to every replica before creating classes that opt in, so all replicas
+agree on the recorded object order.
+
 Create an instance, with its routes if it has any:
 
 ```text

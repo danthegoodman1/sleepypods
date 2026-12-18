@@ -176,7 +176,10 @@ received each claim. The other measurements came from
 
 The shorter queue brought forward the first object. Applying the remaining
 objects took longer and Pod startup still dominated the request. These
-runs showed no end-to-end speedup.
+runs used the default Service-first order and showed no end-to-end speedup.
+The stateless burst fixture now opts into
+[`start_before_service`](projection-safety.md#apply) and reports the
+cumulative request-to-scale interval for each wake.
 
 `store_throughput.rs` drives wake, completion, sleep and cleanup cycles
 through a relay that delays every round trip, counting four instance

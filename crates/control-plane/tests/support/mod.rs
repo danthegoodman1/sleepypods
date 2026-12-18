@@ -1301,6 +1301,7 @@ pub fn workload_class() -> control_plane::WorkloadClassVersion {
                     env: Vec::new(),
                 },
                 termination_grace_period_seconds: None,
+                start_before_service: false,
             },
             service: Some(control_plane::ServiceTemplate {
                 name: control_plane::TemplateText::literal("svc"),

@@ -307,6 +307,9 @@ message WorkloadTemplate {
   // Seconds Kubernetes waits between SIGTERM and SIGKILL when the pod stops.
   // Unset means 30; the maximum is 300.
   optional uint32 termination_grace_period_seconds = 5;
+  // Opt in only for a Deployment without persistent storage that can start
+  // before its Services exist. Routing still waits for a ready endpoint.
+  bool start_before_service = 6;
 }
 
 enum WorkloadKind {

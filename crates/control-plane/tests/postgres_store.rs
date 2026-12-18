@@ -3164,6 +3164,7 @@ fn workload_manifest_template() -> ManifestTemplate {
                 }],
             },
             termination_grace_period_seconds: None,
+            start_before_service: false,
         },
         sidecar: SidecarTemplate {
             name: "sleepypods-sidecar".to_owned(),

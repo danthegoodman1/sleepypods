@@ -69,6 +69,7 @@ fn class() -> WorkloadClassVersion {
                     env: Vec::new(),
                 },
                 termination_grace_period_seconds: None,
+                start_before_service: false,
             },
             service: Some(ServiceTemplate {
                 name: TemplateText::literal("svc"),
@@ -107,7 +108,13 @@ fn instance(id: &str, state: InstanceState, generation: u64) -> InstanceRecord {
 /// The manifest a projection of `instance` at `projection` renders, stamped
 /// with the materialization's ownership.
 fn stamped_manifest(row: &MaterializationRecord) -> RenderedManifest {
-    let class = class();
+    stamped_manifest_for(row, &class())
+}
+
+fn stamped_manifest_for(
+    row: &MaterializationRecord,
+    class: &WorkloadClassVersion,
+) -> RenderedManifest {
     let mut projected = instance(row.instance_id.as_str(), InstanceState::Running, 0);
     projected.generation = row.projection_generation;
     let manifest = render_manifests(RenderManifestRequest {
@@ -128,6 +135,15 @@ fn stamped_manifest(row: &MaterializationRecord) -> RenderedManifest {
 }
 
 fn row(id: &str, state: MaterializationState, stamp: u64) -> MaterializationRecord {
+    row_for(id, state, stamp, &class())
+}
+
+fn row_for(
+    id: &str,
+    state: MaterializationState,
+    stamp: u64,
+    class: &WorkloadClassVersion,
+) -> MaterializationRecord {
     let projection = match state {
         MaterializationState::Pending => stamp + 1,
         _ => stamp,
@@ -145,7 +161,7 @@ fn row(id: &str, state: MaterializationState, stamp: u64) -> MaterializationReco
         reconciliation_lease: None,
     };
     row.rendered_objects =
-        rendered_object_refs(&stamped_manifest(&row)).expect("rendered refs derive");
+        rendered_object_refs(&stamped_manifest_for(&row, class)).expect("rendered refs derive");
     row
 }
 
@@ -219,12 +235,24 @@ impl StoreState {
     }
 }
 
-#[derive(Clone, Default)]
-struct FakeStore(Arc<Mutex<StoreState>>);
+#[derive(Clone)]
+struct FakeStore {
+    state: Arc<Mutex<StoreState>>,
+    class: WorkloadClassVersion,
+}
+
+impl Default for FakeStore {
+    fn default() -> Self {
+        Self {
+            state: Arc::default(),
+            class: class(),
+        }
+    }
+}
 
 impl FakeStore {
     fn state(&self) -> std::sync::MutexGuard<'_, StoreState> {
-        self.0.lock().expect("store state")
+        self.state.lock().expect("store state")
     }
 
     /// A Waking instance with its Pending materialization, as `accept_wake`
@@ -234,7 +262,7 @@ impl FakeStore {
     }
 
     fn add_wake_at(&self, id: &str, generation: u64) -> MaterializationRecord {
-        let record = row(id, MaterializationState::Pending, generation);
+        let record = row_for(id, MaterializationState::Pending, generation, &self.class);
         let mut state = self.state();
         state.instances.insert(
             id.to_owned(),
@@ -249,7 +277,7 @@ impl FakeStore {
     /// A Draining instance with its Deleting materialization past its drain
     /// deadline, as `begin_sleep` commits them.
     fn add_sleep(&self, id: &str) -> MaterializationRecord {
-        let record = row(id, MaterializationState::Deleting, 7);
+        let record = row_for(id, MaterializationState::Deleting, 7, &self.class);
         let mut state = self.state();
         state
             .instances
@@ -350,7 +378,7 @@ impl LifecycleReads for FakeStore {
         &'a self,
         _request: LoadWorkloadClassVersionRequest,
     ) -> StoreFuture<'a, StoreResult<Option<WorkloadClassVersion>>> {
-        Box::pin(async { Ok(Some(class())) })
+        Box::pin(async { Ok(Some(self.class.clone())) })
     }
 }
 
@@ -1037,6 +1065,59 @@ async fn wake_creates_the_workload_idle_then_scales_it_up_and_completes() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn early_deployment_starts_during_service_creation_but_cannot_publish_a_route_yet() {
+    let (mut store, cluster) = (FakeStore::default(), FakeCluster::default());
+    store.class.template.workload.start_before_service = true;
+    let wake = store.add_wake("tenant");
+    cluster.fault(Op::Create, "Service", Fault::Slow(POD_START * 2));
+    let harness = start(&store, &cluster);
+
+    harness
+        .until(WAKE_BOUND, "the early Pod", |h| {
+            h.cluster.running(&workload_ref(&wake))
+        })
+        .await;
+    tokio::time::sleep(POD_START + Duration::from_millis(100)).await;
+    assert!(!cluster.present(&service_ref(&wake)));
+    assert_eq!(store.instance_state("tenant"), InstanceState::Waking);
+    assert!(store.state().rows[wake.id.as_str()]
+        .record
+        .backend
+        .is_none());
+
+    harness
+        .until(POD_START + WAKE_BOUND, "route publication", |h| {
+            h.store.instance_state("tenant") == InstanceState::Running
+        })
+        .await;
+    assert!(cluster.present(&service_ref(&wake)));
+    assert_eq!(cluster.mutations(), (2, 1, 0));
+    assert_eq!(harness.failures(), 0);
+    harness.stop().await.expect("clean shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_service_cleans_up_the_early_deployment_without_publishing_a_route() {
+    let (mut store, cluster) = (FakeStore::default(), FakeCluster::default());
+    store.class.template.workload.start_before_service = true;
+    let wake = store.add_wake("tenant");
+    cluster.fault(Op::Create, "Service", Fault::Refused);
+    let harness = start(&store, &cluster);
+
+    harness
+        .until(POD_STOP + WAKE_BOUND, "failed wake cleanup", |h| {
+            h.store.row_state(&wake) == MaterializationState::Deleted
+        })
+        .await;
+    assert_eq!(store.instance_state("tenant"), InstanceState::Failed);
+    assert!(store.state().running_at.is_empty());
+    assert_eq!(cluster.mutations(), (1, 1, 1));
+    assert!(!cluster.present(&workload_ref(&wake)));
+    assert_eq!(harness.failures(), 1);
+    harness.stop().await.expect("clean shutdown");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_normal_sleep_waits_for_the_pod_to_stop_and_records_no_failure() {
     let (store, cluster) = (FakeStore::default(), FakeCluster::default());
     let sleep = store.add_sleep("tenant");
@@ -1525,10 +1606,11 @@ async fn shutdown_lets_a_dispatched_mutation_finish_and_releases_the_lease() {
 
 #[tokio::test(start_paused = true)]
 async fn a_wake_recovers_from_a_fault_on_any_mutation() {
-    for (op, kind) in [
-        (Op::Create, "Service"),
-        (Op::Create, "Deployment"),
-        (Op::Patch, "Deployment"),
+    for (op, kind, start_before_service) in [
+        (Op::Create, "Service", false),
+        (Op::Create, "Service", true),
+        (Op::Create, "Deployment", false),
+        (Op::Patch, "Deployment", false),
     ] {
         for fault in [
             Fault::Lost,
@@ -1536,7 +1618,8 @@ async fn a_wake_recovers_from_a_fault_on_any_mutation() {
             Fault::StalledLost,
             Fault::StalledApplied,
         ] {
-            let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+            let (mut store, cluster) = (FakeStore::default(), FakeCluster::default());
+            store.class.template.workload.start_before_service = start_before_service;
             let wake = store.add_wake("tenant");
             cluster.fault(op, kind, fault);
             let harness = start(&store, &cluster);
@@ -1549,6 +1632,8 @@ async fn a_wake_recovers_from_a_fault_on_any_mutation() {
                 )
                 .await;
             assert!(cluster.running(&workload_ref(&wake)));
+            assert!(cluster.present(&service_ref(&wake)));
+            assert_eq!(cluster.mutations().0, 2, "each object is created once");
             assert_eq!(harness.failures(), 0, "{fault:?} on {op:?} {kind}");
             harness.stop().await.expect("clean shutdown");
         }

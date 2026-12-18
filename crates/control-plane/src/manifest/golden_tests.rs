@@ -191,6 +191,7 @@ fn stateless_template() -> ManifestTemplate {
                 ],
             },
             termination_grace_period_seconds: None,
+            start_before_service: false,
         },
         sidecar: SidecarTemplate {
             name: "sleepypods-sidecar".to_owned(),
@@ -234,6 +235,7 @@ fn stateful_template() -> ManifestTemplate {
                 env: Vec::new(),
             },
             termination_grace_period_seconds: Some(90),
+            start_before_service: false,
         },
         sidecar: SidecarTemplate {
             name: "sleepypods-sidecar".to_owned(),

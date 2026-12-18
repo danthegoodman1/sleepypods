@@ -304,7 +304,11 @@ pub(crate) fn render_manifests_with_options(
         }
     };
     objects.push(RenderedManifestObject {
-        apply_order: ApplyOrder::Workload,
+        apply_order: if request.template.workload.start_before_service {
+            ApplyOrder::EarlyDeployment
+        } else {
+            ApplyOrder::Workload
+        },
         object: workload,
     });
 
@@ -320,6 +324,21 @@ pub(crate) fn render_manifests_with_options(
         )?);
     }
 
+    // Check the rendered inventory so a raw PV or PVC also rules out early startup.
+    if request.template.workload.start_before_service
+        && (request.template.workload.kind != WorkloadKind::Deployment
+            || objects.iter().any(|object| {
+                matches!(
+                    object.apply_order,
+                    ApplyOrder::PersistentVolume | ApplyOrder::PersistentVolumeClaim
+                )
+            }))
+    {
+        return Err(ManifestRenderError::InvalidField {
+            field: "workload.start_before_service",
+            message: "requires a Deployment without persistent volumes or claims".to_owned(),
+        });
+    }
     objects.sort_by_key(|object| object.apply_order);
     validate_unique_rendered_refs(&objects)?;
     validate_retained_static_inventory(&objects)?;

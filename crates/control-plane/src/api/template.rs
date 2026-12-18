@@ -41,6 +41,7 @@ fn workload_template_from_proto(
         )
         .and_then(container_template_from_proto)?,
         termination_grace_period_seconds: template.termination_grace_period_seconds,
+        start_before_service: template.start_before_service,
     })
 }
 
@@ -378,6 +379,7 @@ fn workload_template_to_proto(template: domain_manifest::WorkloadTemplate) -> pb
         replicas: template.replicas,
         app_container: Some(container_template_to_proto(template.app_container)),
         termination_grace_period_seconds: template.termination_grace_period_seconds,
+        start_before_service: template.start_before_service,
     }
 }
 

@@ -2033,6 +2033,7 @@ fn workload_template(kind: WorkloadKind, _name: &str, image: &str) -> WorkloadTe
             }],
         }),
         termination_grace_period_seconds: None,
+        start_before_service: false,
     }
 }
 

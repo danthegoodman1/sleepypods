@@ -35,12 +35,21 @@ has finished, and neither changes an object a newer incarnation has written.
 
 ## Apply
 
-Each apply round inspects every rendered object, then walks them in order:
-PersistentVolumes, claims, Secrets, Services, workloads. A missing object is
-created; a present, owned object is patched on condition that it is unchanged.
+Each apply round inspects every rendered object. The default order is
+PersistentVolumes, claims, Secrets, Services, then the workload. The driver
+creates missing objects and patches owned objects only if unchanged.
 A present object with another owner's stamps, or a newer generation of this
 instance, is an ownership conflict and stops the wake. A same-instance object
 from an older generation is a leftover: the wake patches it in place.
+
+With `workload.start_before_service` enabled, a Deployment without persistent
+storage follows the Secrets and precedes all Services. This lets Pod startup
+overlap Service IP allocation. The driver still checks ownership of the
+entire inventory first, renews before each write and activates a new Deployment
+using the UID from its create response. The primary Service stays first among
+Services for readiness. A failed Service write can now leave a running Pod
+during retries or cleanup.
+The instance cannot become Running until apply and readiness both succeed.
 
 A mutation whose outcome is unknown (a 5xx, a broken connection, a request
 timeout) or whose precondition went stale (409) starts another round, up to

@@ -207,7 +207,10 @@ prints a `wake-burst:` line with the added latency and its phases: request to
 first object created, first object to workload scaled up, Pod start (split at
 Pod creation), Pod ready to ready endpoint, ready endpoint to `Running`, and
 `Running` to first byte. The state poll runs every 10 ms, so a wake whose first
-byte beats the poll counts `Running` at its first byte. Each burst then prints
+byte beats the poll counts `Running` at its first byte. The stateless test
+class enables `start_before_service`. The cumulative `request_to_scale` time
+includes both intervals through scale-up, measured for each request before
+computing percentiles. Each burst then prints
 the median, 95th percentile and worst of every phase, the spread of its send
 times and frontline's WakeInstance call outcomes. Each burst deletes its
 instances and waits for their objects to go before the next starts.

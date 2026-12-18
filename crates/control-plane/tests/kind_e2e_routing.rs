@@ -854,6 +854,7 @@ fn manifest_template(config: &E2eConfig) -> ManifestTemplate {
                 }],
             }),
             termination_grace_period_seconds: None,
+            start_before_service: false,
         }),
         sidecar: Some(SidecarTemplate {
             name: "sleepypods-sidecar".to_owned(),
