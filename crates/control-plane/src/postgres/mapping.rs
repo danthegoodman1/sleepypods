@@ -52,11 +52,15 @@ pub(crate) fn workload_class_version_from_row(row: &Row) -> StoreResult<Workload
 }
 
 pub(crate) fn instance_from_row(row: &Row) -> StoreResult<InstanceRecord> {
+    instance_from_row_with_state(row, row.get("state"))
+}
+
+/// A joined row may also contain the materialization's state.
+pub(super) fn instance_from_row_with_state(row: &Row, state: &str) -> StoreResult<InstanceRecord> {
     let instance_id: String = row.get("instance_id");
     let workload_class_id: String = row.get("workload_class_id");
     let workload_class_version: i64 = row.get("workload_class_version");
     let values: Value = row.get("values");
-    let state: String = row.get("state");
     let generation: i64 = row.get("generation");
 
     Ok(InstanceRecord {
@@ -66,7 +70,7 @@ pub(crate) fn instance_from_row(row: &Row) -> StoreResult<InstanceRecord> {
             version: generation_from_i64(workload_class_version)?,
         },
         values: values_from_json(values)?,
-        state: instance_state_from_db(&state)?,
+        state: instance_state_from_db(state)?,
         generation: generation_from_i64(generation)?,
     })
 }

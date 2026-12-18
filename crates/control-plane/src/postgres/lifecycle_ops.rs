@@ -23,9 +23,8 @@ use crate::{
 /// accepted wake returns the instance as the first acceptance left it.
 ///
 /// The request's incarnation names the path. One past the expected
-/// generation wakes a Cold or Failed instance in two statements: the
-/// conditional transition, and the projection insert, which needs every
-/// earlier projection cleaned up. Two past it wakes a Draining instance,
+/// generation wakes a Cold or Failed instance and records its projection
+/// in one statement. Two past it wakes a Draining instance,
 /// which revives the projection inside its drain grace or defers the wake
 /// until the drain finishes.
 pub(crate) async fn accept_wake(
@@ -70,54 +69,47 @@ async fn wake_settled(
 ) -> StoreResult<Option<InstanceRecord>> {
     let pending = &request.pending;
     let id = pending.instance_id.as_str();
-    let mut client = store.client().await?;
-    let tx = client.transaction().await.map_err(map_postgres_error)?;
-    let Some(row) = sql::query_opt(
-        &tx,
+    let client = store.client().await?;
+    // Only the winner of the instance generation check can insert a projection.
+    // Cleanup can only remove a blocker from this snapshot. If we still see it,
+    // refuse the wake and let the normal retry take a fresh snapshot.
+    let row = sql::query_opt(
+        &client,
         "
-        UPDATE instances
-        SET state = 'waking', generation = $3
-        WHERE instance_id = $1 AND generation = $2 AND state IN ('cold', 'failed')
-        RETURNING instance_id, workload_class_id, workload_class_version, values, state, generation
+        WITH waking AS (
+            UPDATE instances
+            SET state = 'waking', generation = $3
+            WHERE instance_id = $1 AND generation = $2 AND state IN ('cold', 'failed')
+                AND NOT EXISTS (
+                    SELECT 1 FROM materializations WHERE instance_id = $1 AND state <> 'deleted'
+                )
+            RETURNING instance_id, workload_class_id, workload_class_version, values, state, generation
+        ), projected AS (
+            INSERT INTO materializations (
+                materialization_id, instance_id, instance_generation, projection_generation,
+                cluster_id, namespace, state, rendered_objects, exclusivity_keys
+            )
+            SELECT $4, instance_id, generation, $5, $6, $7, 'pending', $8, $9 FROM waking
+            ON CONFLICT (instance_id, cluster_id, namespace) DO UPDATE SET
+                materialization_id = EXCLUDED.materialization_id,
+                instance_generation = EXCLUDED.instance_generation,
+                projection_generation = EXCLUDED.projection_generation,
+                state = EXCLUDED.state,
+                backend_uri = NULL,
+                backend_address = NULL,
+                rendered_objects = EXCLUDED.rendered_objects,
+                exclusivity_keys = EXCLUDED.exclusivity_keys,
+                reconcile_owner = NULL,
+                reconcile_lease_expires_at_unix_millis = NULL
+            RETURNING instance_id
+        )
+        SELECT waking.* FROM waking JOIN projected USING (instance_id)
         ",
         &[
             &id,
             &generation_to_i64(request.expected_generation)?,
             &generation_to_i64(pending.instance_generation)?,
-        ],
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    // A fresh statement under the instance lock sees every committed cleanup.
-    let inserted = sql::query_opt(
-        &tx,
-        "
-        INSERT INTO materializations (
-            materialization_id, instance_id, instance_generation, projection_generation,
-            cluster_id, namespace, state, rendered_objects, exclusivity_keys
-        )
-        SELECT $1, $2, $3, $4, $5, $6, 'pending',
-            $7, $8
-        WHERE NOT EXISTS (SELECT 1 FROM materializations WHERE instance_id = $2 AND state <> 'deleted')
-        ON CONFLICT (instance_id, cluster_id, namespace) DO UPDATE SET
-            materialization_id = EXCLUDED.materialization_id,
-            instance_generation = EXCLUDED.instance_generation,
-            projection_generation = EXCLUDED.projection_generation,
-            state = EXCLUDED.state,
-            backend_uri = NULL,
-            backend_address = NULL,
-            rendered_objects = EXCLUDED.rendered_objects,
-            exclusivity_keys = EXCLUDED.exclusivity_keys,
-            reconcile_owner = NULL,
-            reconcile_lease_expires_at_unix_millis = NULL
-        RETURNING materialization_id
-        ",
-        &[
             &materialization_id(&pending.instance_id, &pending.target)?.as_str(),
-            &id,
-            &generation_to_i64(pending.instance_generation)?,
             &generation_to_i64(pending.projection_generation)?,
             &pending.target.cluster_id(),
             &pending.target.namespace(),
@@ -126,13 +118,7 @@ async fn wake_settled(
         ],
     )
     .await?;
-    if inserted.is_none() {
-        return Err(StoreError::unavailable(
-            "previous materialization cleanup is still pending",
-        ));
-    }
-    tx.commit().await.map_err(map_postgres_error)?;
-    instance_from_row(&row).map(Some)
+    row.as_ref().map(instance_from_row).transpose()
 }
 
 /// Revives a Draining instance's projection inside its drain grace, or

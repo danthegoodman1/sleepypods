@@ -57,7 +57,9 @@ impl KubernetesMaterializerClient for MemberPods {
 }
 
 /// Round trips a proxy's wake of a Cold instance may take.
-const WAKE_BUDGET: u64 = 8;
+const WAKE_BUDGET: u64 = 2;
+/// Round trips to publish a claimed wake's verified backend.
+const COMPLETION_BUDGET: u64 = 1;
 /// Round trips a sidecar's accepted idle report may take.
 const IDLE_BUDGET: u64 = 10;
 /// Round trips the lease check around one Kubernetes mutation may take.
@@ -182,10 +184,24 @@ async fn postgres_lifecycle_operations_fit_their_round_trip_budgets() -> TestRes
             )
             .await;
             assert!(renewed?);
-            counts.push((pass, wake, idle, renew));
+            let (completion, completed) = round_trips(
+                &relay,
+                relayed.complete_wake_reconciliation(CompleteWakeReconciliationRequest::new(
+                    claimed.id.clone(),
+                    "driver",
+                    claimed.reconciliation_lease.as_ref().unwrap().attempt,
+                    complete_for_reconciled_pending(&claimed, "http://10.0.0.1:80"),
+                )),
+            )
+            .await;
+            let completed = completed?;
+            assert_eq!(completed.instance.state, InstanceState::Running);
+            assert_eq!(completed.materialization.state, MaterializationState::Ready);
+            counts.push((pass, wake, idle, renew, completion));
         }
-        eprintln!("round trips (wake acceptance, idle report, fencing one mutation): {counts:?}");
-        let (_, wake, idle, renew) = counts[1];
+        eprintln!("round trips (wake acceptance, idle report, fencing one mutation, completion): {counts:?}");
+        let (_, wake, idle, renew, completion) = counts[1];
+        assert!(completion <= COMPLETION_BUDGET, "wake completion took {completion} round trips");
         assert!(wake <= WAKE_BUDGET, "wake acceptance took {wake} round trips");
         assert!(idle <= IDLE_BUDGET, "an idle report took {idle} round trips");
         assert!(

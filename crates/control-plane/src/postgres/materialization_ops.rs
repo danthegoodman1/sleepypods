@@ -23,9 +23,9 @@ use super::{
     connection::PostgresStore,
     error::map_postgres_error,
     mapping::{
-        generation_to_i64, instance_from_row, materialization_from_row, materialization_id,
-        materialization_state_from_db, materialization_state_to_db,
-        rendered_exclusivity_keys_to_json, rendered_objects_to_json,
+        generation_to_i64, instance_from_row, instance_from_row_with_state,
+        materialization_from_row, materialization_id, materialization_state_from_db,
+        materialization_state_to_db, rendered_exclusivity_keys_to_json, rendered_objects_to_json,
     },
     sql,
 };
@@ -471,68 +471,43 @@ pub(crate) async fn complete_wake_reconciliation(
         .backend
         .address()
         .map(|address| address.to_string());
-    let mut client = store.client().await?;
-    let transaction = client.transaction().await.map_err(map_postgres_error)?;
-    let Some(row) = sql::query_opt(
-        &transaction,
+    let client = store.client().await?;
+    // Lock the instance first, then the projection. Read both clocks from the
+    // locked row: an UPDATE predicate alone can run before a lock wait. Only a
+    // successful Ready transition can advance the already locked instance.
+    let row = sql::query_opt(
+        &client,
         "
-        UPDATE instances
-        SET state = 'running', generation = $3
-        WHERE instance_id = $1 AND generation = $2 AND state = 'waking'
-        RETURNING instance_id, workload_class_id, workload_class_version, values, state, generation
-        ",
-        &[&lease.instance_id, &waking, &running],
-    )
-    .await?
-    else {
-        lease.refused(&transaction).await?;
-        return Err(refused_transition(
-            &transaction,
-            lease.instance_id,
-            complete.expected_waking_generation,
-            "only a waking instance becomes running",
+        WITH waking AS (
+            SELECT instance_id FROM instances
+            WHERE instance_id = $3 AND generation = $4 AND state = 'waking'
+            FOR UPDATE
+        ), locked AS (
+            SELECT m.materialization_id, m.reconcile_lease_expires_at_unix_millis,
+                m.operation_deadline_unix_millis
+            FROM materializations m JOIN waking USING (instance_id)
+            WHERE m.materialization_id = $1 AND m.state = $2
+                AND m.instance_generation = $4
+                AND m.cluster_id = $5 AND m.namespace = $6
+                AND m.reconcile_owner = $7 AND m.reconcile_attempt = $8
+            FOR UPDATE OF m
+        ), ready AS (
+            UPDATE materializations m
+            SET state = 'ready', instance_generation = $9,
+                backend_uri = $10, backend_address = $11,
+                reconcile_owner = NULL, reconcile_lease_expires_at_unix_millis = NULL
+            FROM locked
+            WHERE m.materialization_id = locked.materialization_id
+                AND locked.reconcile_lease_expires_at_unix_millis > (extract(epoch from clock_timestamp()) * 1000)::bigint
+                AND locked.operation_deadline_unix_millis > (extract(epoch from clock_timestamp()) * 1000)::bigint
+            RETURNING m.materialization_id, m.instance_id, m.instance_generation, m.projection_generation,
+                m.cluster_id, m.namespace, m.state, m.backend_uri, m.backend_address, m.rendered_objects,
+                m.exclusivity_keys, m.reconcile_owner, m.reconcile_lease_expires_at_unix_millis, m.reconcile_attempt
         )
-        .await);
-    };
-    let instance = instance_from_row(&row)?;
-    // The instance update above took the first lock. Wait for the second
-    // before evaluating either time guard. A WHERE condition on an UPDATE
-    // alone can be evaluated before a competing row lock is released.
-    let locked = sql::query_opt(
-        &transaction,
-        "SELECT materialization_id FROM materializations WHERE materialization_id = $1 FOR UPDATE",
-        &[&lease.materialization_id],
-    )
-    .await?;
-    if locked.is_none() {
-        return Err(StoreError::NotFound {
-            resource: "materialization",
-        });
-    }
-    let Some(row) = sql::query_opt(
-        &transaction,
-        "
-        UPDATE materializations
-        SET state = 'ready',
-            instance_generation = $9,
-            backend_uri = $10,
-            backend_address = $11,
-            reconcile_owner = NULL,
-            reconcile_lease_expires_at_unix_millis = NULL
-        WHERE materialization_id = $1
-            AND state = $2
-            AND instance_id = $3
-            AND instance_generation = $4
-            AND cluster_id = $5
-            AND namespace = $6
-            AND reconcile_owner = $7
-            AND reconcile_attempt = $8
-            AND reconcile_lease_expires_at_unix_millis > (extract(epoch from clock_timestamp()) * 1000)::bigint
-            AND operation_deadline_unix_millis > (extract(epoch from clock_timestamp()) * 1000)::bigint
-        RETURNING materialization_id, instance_id, instance_generation, projection_generation, cluster_id,
-            namespace, state, backend_uri, backend_address, rendered_objects,
-            exclusivity_keys, reconcile_owner,
-            reconcile_lease_expires_at_unix_millis, reconcile_attempt
+        UPDATE instances i SET state = 'running', generation = $9
+        FROM ready WHERE i.instance_id = ready.instance_id
+        RETURNING i.workload_class_id, i.workload_class_version, i.values, i.state AS instance_state,
+            i.generation, ready.*
         ",
         &[
             &lease.materialization_id,
@@ -548,16 +523,20 @@ pub(crate) async fn complete_wake_reconciliation(
             &backend_address,
         ],
     )
-    .await?
-    else {
-        lease.refused(&transaction).await?;
-        return Err(stale_inspection());
+    .await?;
+    let Some(row) = row else {
+        lease.refused(&client).await?;
+        return Err(refused_transition(
+            &client,
+            lease.instance_id,
+            complete.expected_waking_generation,
+            "only a waking instance becomes running",
+        )
+        .await);
     };
-    let materialization = materialization_from_row(&row)?;
-    transaction.commit().await.map_err(map_postgres_error)?;
     Ok(CompleteWakeResult {
-        instance,
-        materialization,
+        instance: instance_from_row_with_state(&row, row.get("instance_state"))?,
+        materialization: materialization_from_row(&row)?,
     })
 }
 

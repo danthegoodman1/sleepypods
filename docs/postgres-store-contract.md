@@ -133,10 +133,18 @@ session has served each operation.
 
 | Operation | Round trips | Budget |
 | --- | --- | --- |
-| Proxy wake of a Cold instance | 5 | 8 |
+| Proxy wake of a Cold instance | 2 | 2 |
+| Complete a claimed wake | 1 | 1 |
 | Accepted idle report | 6 | 10 |
 | Lease check around one Kubernetes mutation | 1 | 7 |
 | Claim 35 due wakes with 35 or more free slots | 1 | 1 |
+
+A Cold wake reads the instance and then accepts it in a single statement.
+Only the winning generation change supplies a row to the Pending insert.
+A reservation conflict rolls back both changes. Completion locks the Waking
+instance and then its claimed projection in one statement. It checks the
+lease and operation deadline against the database clock after both locks,
+and only the resulting Ready row can move the instance to Running.
 
 The reconciler claims up to 64 rows in one statement. It selects the oldest
 eligible rows for one state and target with `FOR UPDATE SKIP LOCKED`, assigns
