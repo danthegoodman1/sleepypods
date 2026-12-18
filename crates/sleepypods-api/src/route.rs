@@ -1,4 +1,4 @@
-use std::{error::Error, fmt, time::Duration};
+use std::{collections::HashMap, error::Error, fmt, sync::Arc, time::Duration};
 
 use crate::{
     ids::{Generation, InstanceId, RouteBindingId},
@@ -92,6 +92,66 @@ pub struct RouteRule {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostRules {
     rules: Vec<RouteRule>,
+    paths: Option<Arc<PathIndex>>,
+}
+
+/// Look up only prefix lengths present on this host. The lowest rank wins,
+/// including when an exact host beats a wildcard with a longer path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PathIndex {
+    by_prefix: HashMap<Arc<str>, usize>,
+    lengths: Box<[usize]>,
+    fallback: usize,
+}
+
+impl PathIndex {
+    fn new(rules: &[RouteRule]) -> Option<Arc<Self>> {
+        // Small sets cost less to scan. Nothing after the first catch-all
+        // can win, even when it has a longer path.
+        const MIN_PATHS: usize = 16;
+        if rules.len() < MIN_PATHS {
+            return None;
+        }
+        let prefixes = rules.iter().map_while(|rule| {
+            rule.identity
+                .path_prefix()
+                .filter(|path| path.as_str() != "/")
+        });
+        let mut lengths: Vec<_> = prefixes.clone().map(|path| path.as_str().len()).collect();
+        let fallback = lengths.len();
+        if fallback < MIN_PATHS {
+            return None;
+        }
+        lengths.sort_unstable();
+        lengths.dedup();
+        // Require at least eight rules per probe on average and never hash
+        // more than a single maximum-sized path, even for deeply nested URLs.
+        if lengths.len() > fallback / 8 || lengths.iter().sum::<usize>() > MAX_ROUTE_PATH_BYTES {
+            return None;
+        }
+        let mut by_prefix = HashMap::with_capacity(fallback);
+        for (rank, prefix) in prefixes.enumerate() {
+            by_prefix.entry(prefix.0.clone()).or_insert(rank);
+        }
+        Some(Arc::new(Self {
+            by_prefix,
+            lengths: lengths.into_boxed_slice(),
+            fallback,
+        }))
+    }
+
+    fn select(&self, path: &str) -> usize {
+        let mut best = self.fallback;
+        for &len in &self.lengths {
+            if len > path.len() {
+                break;
+            }
+            if let Some(&rank) = segment_prefix(path, len).and_then(|p| self.by_prefix.get(p)) {
+                best = best.min(rank);
+            }
+        }
+        best
+    }
 }
 
 impl HostRules {
@@ -106,12 +166,16 @@ impl HostRules {
                         .cmp(&right.entry.route_binding_id)
                 })
         });
-        Self { rules }
+        let paths = PathIndex::new(&rules);
+        Self { rules, paths }
     }
 
     /// The route for `path` on this host. SNI rules carry no path and match
     /// every request.
     pub fn select(&self, path: &str) -> Option<&RouteRule> {
+        if let Some(index) = &self.paths {
+            return self.rules.get(index.select(path));
+        }
         self.rules.iter().find(|rule| {
             rule.identity
                 .path_prefix()
@@ -168,7 +232,7 @@ pub enum RouteHostKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PathPrefix(String);
+pub struct PathPrefix(Arc<str>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CachePolicy {
@@ -283,6 +347,11 @@ impl RouteHost {
     }
 }
 
+fn segment_prefix(path: &str, len: usize) -> Option<&str> {
+    let (prefix, rest) = path.split_at_checked(len)?;
+    (rest.is_empty() || rest.starts_with('/') || prefix.ends_with('/')).then_some(prefix)
+}
+
 impl PathPrefix {
     /// A prefix starts with `/` and is at most [`MAX_ROUTE_PATH_BYTES`] long,
     /// the longest path a proxy routes.
@@ -297,7 +366,7 @@ impl PathPrefix {
         if value.contains('\0') {
             return Err(InvalidPathPrefix::Nul);
         }
-        Ok(Self(value))
+        Ok(Self(value.into()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -307,15 +376,8 @@ impl PathPrefix {
     /// Whether `path` falls under this prefix. A prefix matches itself and
     /// whole path segments below it; `/` matches every path.
     pub fn covers(&self, path: &str) -> bool {
-        let prefix = self.0.as_str();
-        if prefix == "/" || path == prefix {
-            return true;
-        }
-        if prefix.ends_with('/') {
-            return path.starts_with(prefix);
-        }
-        path.strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
+        let prefix = self.as_str();
+        prefix == "/" || segment_prefix(path, prefix.len()) == Some(prefix)
     }
 }
 
@@ -571,6 +633,74 @@ mod tests {
 
         assert_eq!(selected(&rules, "/web"), None);
         assert_eq!(selected(&HostRules::default(), "/"), None);
+    }
+
+    #[test]
+    fn indexed_selection_matches_the_ranked_scan() {
+        let host = exact("app.shop.example.com");
+        let suffix = wildcard("shop.example.com");
+        let mut bindings: Vec<_> = (0..220)
+            .map(|i| {
+                http(
+                    host.clone(),
+                    Some(&format!("/item-{i}")),
+                    &format!("item-{i}"),
+                )
+            })
+            .collect();
+        bindings.extend([
+            http(host.clone(), Some("/api"), "exact"),
+            http(host.clone(), Some("/api/"), "slash"),
+            http(host.clone(), Some("/café"), "unicode"),
+            http(suffix.clone(), Some("/api"), "duplicate"),
+            http(suffix.clone(), Some("/api/v1"), "longer"),
+            http(suffix.clone(), Some("/shop"), "shop"),
+            http(wildcard("example.com"), Some("/shop/cart"), "cart"),
+        ]);
+        let mut paths: Vec<_> = ["", "/", "/unknown", "/apiary", "/cafés", "/a🦀"]
+            .map(str::to_owned)
+            .into();
+        for rule in &bindings {
+            let prefix = rule.identity.path_prefix().unwrap().as_str();
+            paths.extend(["", "/", "//", "/users", "x"].map(|suffix| format!("{prefix}{suffix}")));
+        }
+        for fallback in [
+            None,
+            Some(http(suffix.clone(), None, "unset")),
+            Some(http(suffix, Some("/"), "root")),
+            Some(http(host, None, "exact-default")),
+        ] {
+            let mut rules = bindings.clone();
+            rules.extend(fallback);
+            let rules = HostRules::ranked(rules);
+            assert!(rules.paths.is_some());
+            for path in &paths {
+                // Independent reference for the original whole-segment scan.
+                let expected = rules.rules().iter().find(|rule| {
+                    rule.identity.path_prefix().is_none_or(|prefix| {
+                        let prefix = prefix.as_str();
+                        prefix == "/"
+                            || path == prefix
+                            || path
+                                .strip_prefix(prefix)
+                                .is_some_and(|rest| prefix.ends_with('/') || rest.starts_with('/'))
+                    })
+                });
+                assert_eq!(rules.select(path), expected, "{path:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_paths_with_distinct_lengths_keep_the_scan() {
+        let host = exact("app.example.com");
+        let rules = HostRules::ranked(
+            (1..=128)
+                .map(|i| http(host.clone(), Some(&"/a".repeat(i)), &format!("level-{i}")))
+                .collect(),
+        );
+        assert!(rules.paths.is_none());
+        assert_eq!(selected(&rules, &"/a".repeat(128)), Some("level-128"));
     }
 
     #[test]

@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 
 const UNRELATED_HOSTS: usize = 4096;
 const TARGET_HOST: &str = "target.example.test";
+const HEAVY_HOST: &str = "path-heavy.example.test";
 const TARGET_PATH: &str = "/api/v1/users";
 const TTL: Duration = Duration::from_secs(600);
 
@@ -100,6 +101,9 @@ fn rules_reply(id: u64, kind: RouteKind, host: &RouteHost) -> RouteStreamEvent {
 /// The rule set the benchmark control plane holds for a host: an exact root,
 /// two exact path prefixes, and a wildcard that also applies.
 fn host_rules(kind: RouteKind, host: &str) -> HostRules {
+    if kind == RouteKind::Http && host == HEAVY_HOST {
+        return path_heavy_rules(host);
+    }
     let exact = RouteHost::exact(host).expect("valid host");
     let wildcard = RouteHost::wildcard_suffix("example.test").expect("valid suffix");
     let rules = match kind {
@@ -225,24 +229,30 @@ fn cached_lookup(c: &mut Criterion) {
         })
     });
 
-    let heavy = snapshot(
-        RouteKind::Http,
+    let heavy = snapshot(RouteKind::Http, (HEAVY_HOST, path_heavy_rules(HEAVY_HOST)));
+    // Exercise both the lowest-ranked fallback and a specific path with
+    // many siblings that share most of its bytes.
+    for (name, path) in [
         (
-            "path-heavy.example.test",
-            path_heavy_rules("path-heavy.example.test"),
+            "route_lookup/http_host_256_path_rules_last_match",
+            TARGET_PATH,
         ),
-    );
-    // The root rule ranks last, so this request passes every other rule.
-    c.bench_function("route_lookup/http_host_256_path_rules_last_match", |b| {
-        b.iter(|| {
-            black_box(select(
-                &heavy,
-                RouteKind::Http,
-                black_box("path-heavy.example.test"),
-                black_box(TARGET_PATH),
-            ))
-        })
-    });
+        (
+            "route_lookup/http_host_256_path_rules_child",
+            "/unrelated-42/users",
+        ),
+    ] {
+        c.bench_function(name, |b| {
+            b.iter(|| {
+                black_box(select(
+                    &heavy,
+                    RouteKind::Http,
+                    black_box(HEAVY_HOST),
+                    black_box(path),
+                ))
+            })
+        });
+    }
 
     let sni = snapshot(
         RouteKind::Sni,
@@ -296,20 +306,25 @@ fn coordinator_hit(c: &mut Criterion) {
     let shared = runtime.block_on(warm_coordinator(
         BenchControlPlane { updates: false },
         None,
-        &hot,
+        &[TARGET_HOST.to_owned(), HEAVY_HOST.to_owned()],
     ));
-    c.bench_function("route_lookup/full_resolve_http_host_hot", |b| {
-        b.iter(|| {
-            runtime.block_on(async {
-                black_box(
-                    shared
-                        .route_http(black_box(TARGET_HOST), Some(black_box(TARGET_PATH)), now)
-                        .await
-                        .expect("hot route resolves"),
-                );
-            });
-        })
-    });
+    for (name, host) in [
+        ("route_lookup/full_resolve_http_host_hot", TARGET_HOST),
+        ("route_lookup/full_resolve_http_host_256_rules", HEAVY_HOST),
+    ] {
+        c.bench_function(name, |b| {
+            b.iter(|| {
+                runtime.block_on(async {
+                    black_box(
+                        shared
+                            .route_http(black_box(host), Some(black_box(TARGET_PATH)), now)
+                            .await
+                            .expect("hot route resolves"),
+                    );
+                });
+            })
+        });
+    }
 
     let observed = runtime.block_on(warm_coordinator(
         BenchControlPlane { updates: false },
@@ -460,7 +475,9 @@ fn table_maintenance_and_churn(c: &mut Criterion) {
                 ));
             });
         });
-        // Request tasks see a change once the table is published.
+        // As in the coordinator, the last snapshot stays live until the
+        // replacement is published. Include the cost of releasing it.
+        let mut published = table.publish();
         group.bench_with_input(
             BenchmarkId::new("replace_and_publish", hosts),
             &hosts,
@@ -472,7 +489,7 @@ fn table_maintenance_and_churn(c: &mut Criterion) {
                         now + TTL,
                         Some(next as u64),
                     );
-                    black_box(table.publish())
+                    published = black_box(table.publish());
                 });
             },
         );

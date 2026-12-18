@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use sleepypods_api::{HostRules, RouteKind};
 
@@ -48,6 +51,56 @@ fn a_published_snapshot_holds_what_was_installed_and_stays_as_it_was() {
     let second = table.publish().expect("the table changed");
     assert_eq!(second.len(), 2);
     assert_eq!(first.len(), 1, "a published snapshot never changes");
+}
+
+#[test]
+fn replacing_one_host_shares_untouched_shards_and_preserves_other_listeners() {
+    let now = Instant::now();
+    let mut table = RouteTable::new(1024);
+    for id in 1..=1024 {
+        install(&mut table, &format!("{id}.example.com"), id, now);
+    }
+    let host = "1.example.com";
+    let sni = HostKey::new(RouteKind::Sni, host);
+    table.install(
+        sni.clone(),
+        HostRules::default(),
+        now + Duration::from_secs(1),
+        None,
+    );
+    let before = table.publish().unwrap();
+
+    install(&mut table, host, 1025, now);
+    let after = table.publish().unwrap();
+    assert_eq!(
+        before
+            .shards
+            .iter()
+            .zip(&after.shards)
+            .filter(|(old, new)| !Arc::ptr_eq(old, new))
+            .count(),
+        1,
+    );
+    assert_eq!(
+        before.get(RouteKind::Http, host).unwrap().subscription(),
+        Some(1)
+    );
+    assert_eq!(
+        after.get(RouteKind::Http, host).unwrap().subscription(),
+        Some(1025)
+    );
+    assert!(after.get(RouteKind::Sni, host).unwrap().rules.is_empty());
+
+    table.remove(&sni);
+    let removed = table.publish().unwrap();
+    assert!(removed.get(RouteKind::Sni, host).is_none());
+    assert!(after.get(RouteKind::Sni, host).is_some());
+    assert_eq!(table.clear().entries.len(), 1024);
+    for id in 1..=1024 {
+        assert!(removed
+            .get(RouteKind::Http, &format!("{id}.example.com"))
+            .is_some());
+    }
 }
 
 #[test]

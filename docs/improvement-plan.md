@@ -342,6 +342,7 @@ Status ledger:
 | Complete | Gate | Path cardinality costs one lookup per host | `ten_thousand_paths_on_one_host_cost_one_lookup_and_one_subscription`; `a_request_gets_the_same_route_in_every_warm_up_order` (all 720 orders of six HTTP and SNI requests); `a_binding_committed_after_warm_up_takes_the_requests_it_ranks_first_for`. |
 | Complete | Test | Local match equals `resolve_route` | `local_matching_equals_postgres_for_random_binding_sets` (40 sets × 24 requests among 100k routes) and `local_matching_equals_the_control_planes_resolution_for_random_binding_sets` (150 sets × 24 requests). |
 | Complete | Test | `route_lookup` scaling | Release, 24 cores, one hit per task: 1 task 118 ns → 68 ns; 8 tasks 2.13 µs → 87 ns; 32 tasks 7.71 µs → 182 ns. |
+| Complete | Follow-up | Cache updates and path matching | [Paired measurements](proxy-hot-path-budgets.md#local-routing-measurements) show a one-host update at 1,000 hosts falling from 17.45 to 1.29 µs and a full 256-rule fallback lookup from 686 to 166 ns. `indexed_selection_matches_the_ranked_scan` checks precedence and segment boundaries. |
 | Complete | Doc | North-star cache section | Commit `de619d4`. |
 
 ## Phase 4: Event-Driven, Unthrottled Wake and Sleep
