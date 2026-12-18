@@ -284,15 +284,40 @@ async fn postgres_claim_next_takes_the_due_row_of_one_state() -> TestResult {
             .ok_or("the released row is claimable")?;
         assert_eq!(released.id, first.id);
 
+        // A batch respects free capacity even when two replicas race.
         let raced = target("claim-raced");
-        accepted(&store, &class, &raced, "claim-r1").await?;
-        accepted(&store, &class, &raced, "claim-r2").await?;
-        let (left, right) = tokio::join!(
-            claim(MaterializationState::Pending, raced.clone()),
-            claim(MaterializationState::Pending, raced.clone())
-        );
-        let (left, right) = (left?.unwrap(), right?.unwrap());
-        assert_ne!(left.id, right.id, "two claimers took one row");
+        let mut expected = std::collections::BTreeSet::new();
+        for index in 0..5 {
+            let row = accepted(&store, &class, &raced, &format!("claim-r{index}")).await?;
+            schedule_at(&raw, row.id.as_str(), 5 - index).await?;
+            expected.insert(row.id);
+        }
+        let batch = |owner: &str, limit| {
+            store.claim_due_materializations(ClaimMaterializationsRequest::new(
+                MaterializationState::Pending,
+                raced.clone(),
+                owner,
+                LEASE,
+                limit,
+            ))
+        };
+        assert!(batch("none", 0).await?.is_empty());
+        let (left, right) = tokio::join!(batch("left", 2), batch("right", 2));
+        for (owner, claims) in [("left", left?), ("right", right?)] {
+            assert_eq!(claims.len(), 2);
+            assert!(claims[0].instance_id > claims[1].instance_id);
+            for row in claims {
+                assert!(expected.remove(&row.id), "row claimed twice");
+                let lease = row.reconciliation_lease.unwrap();
+                assert_eq!(lease.owner, owner);
+                assert_eq!(lease.attempt, 1);
+            }
+        }
+        let last = batch("last", 2).await?;
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].instance_id.as_str(), "claim-r0");
+        assert!(expected.remove(&last[0].id));
+        assert!(expected.is_empty());
 
         // Wakes and cleanup claim independently: a cleanup backlog of any size
         // leaves a wake claimable.

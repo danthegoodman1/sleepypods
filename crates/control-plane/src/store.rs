@@ -28,7 +28,7 @@ use crate::{
         RequestInstanceDeletion,
     },
     materialization::{
-        AcceptWakeRequest, BeginSleepRequest, BeginSleepResult, ClaimNextMaterializationRequest,
+        AcceptWakeRequest, BeginSleepRequest, BeginSleepResult, ClaimMaterializationsRequest,
         CompleteWakeReconciliationRequest, CompleteWakeResult,
         DeleteMaterializationReconciliationRequest, FinalizeSleepReconciliationRequest,
         FinalizeSleepResult, ForceDeleteMaterializationRequest, ForceReleaseExclusivityKeyRequest,
@@ -101,10 +101,11 @@ pub trait SleepStore: LifecycleReads {
 /// What the reconciler drives lifecycle work through: claims, leases, and the
 /// fenced completions and failures of claimed work.
 pub trait ReconcilerStore: LifecycleReads {
-    fn claim_next_materialization_reconciliation(
+    /// Lease up to the requested number of eligible rows in schedule order.
+    fn claim_due_materializations(
         &self,
-        request: ClaimNextMaterializationRequest,
-    ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>>;
+        request: ClaimMaterializationsRequest,
+    ) -> StoreFuture<'_, StoreResult<Vec<MaterializationRecord>>>;
 
     fn renew_materialization_reconciliation_lease(
         &self,

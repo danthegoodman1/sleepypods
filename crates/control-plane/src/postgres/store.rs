@@ -16,7 +16,7 @@ use crate::{
         RequestInstanceDeletion,
     },
     materialization::{
-        AcceptWakeRequest, BeginSleepRequest, BeginSleepResult, ClaimNextMaterializationRequest,
+        AcceptWakeRequest, BeginSleepRequest, BeginSleepResult, ClaimMaterializationsRequest,
         CompleteWakeReconciliationRequest, CompleteWakeResult,
         DeleteMaterializationReconciliationRequest, FinalizeSleepReconciliationRequest,
         FinalizeSleepResult, ForceDeleteMaterializationRequest, ForceReleaseExclusivityKeyRequest,
@@ -134,13 +134,15 @@ impl SleepStore for PostgresStore {
 }
 
 impl ReconcilerStore for PostgresStore {
-    /// Runs once: a claim whose answer is lost leaves a lease nobody renews,
-    /// and a repeat would take a second row. The lost lease expires.
-    fn claim_next_materialization_reconciliation(
+    /// A lost answer leaves leases nobody renews. Let them expire. Repeating
+    /// the claim could take another batch of work.
+    fn claim_due_materializations(
         &self,
-        request: ClaimNextMaterializationRequest,
-    ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>> {
-        self.once(materialization_ops::claim_next_materialization_reconciliation(self, request))
+        request: ClaimMaterializationsRequest,
+    ) -> StoreFuture<'_, StoreResult<Vec<MaterializationRecord>>> {
+        self.once(materialization_ops::claim_due_materializations(
+            self, request,
+        ))
     }
 
     fn renew_materialization_reconciliation_lease(

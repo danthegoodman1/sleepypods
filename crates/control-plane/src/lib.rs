@@ -59,7 +59,7 @@ pub use manifest::{
     WorkloadTemplate,
 };
 pub use materialization::{
-    BackendEndpoint, BeginSleepRequest, BeginSleepResult, ClaimNextMaterializationRequest,
+    BackendEndpoint, BeginSleepRequest, BeginSleepResult, ClaimMaterializationsRequest,
     CompleteWakeReconciliationRequest, CompleteWakeRequest, CompleteWakeResult,
     DeleteMaterializationReconciliationRequest, FinalizeSleepReconciliationRequest,
     FinalizeSleepRequest, FinalizeSleepResult, ForceDeleteMaterializationRequest,

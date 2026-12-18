@@ -5,7 +5,7 @@ use deadpool_postgres::GenericClient;
 use crate::{
     ids::Generation,
     materialization::{
-        BeginSleepRequest, BeginSleepResult, ClaimNextMaterializationRequest,
+        BeginSleepRequest, BeginSleepResult, ClaimMaterializationsRequest,
         CompleteWakeReconciliationRequest, CompleteWakeResult,
         DeleteMaterializationReconciliationRequest, FinalizeSleepReconciliationRequest,
         FinalizeSleepResult, ForceDeleteMaterializationRequest, ForceReleaseExclusivityKeyRequest,
@@ -338,28 +338,26 @@ pub(crate) async fn load_materialization_operational_metrics(
     Ok(metrics)
 }
 
-/// Claims the due materialization in one state that has waited longest.
+/// Claims a bounded batch of the oldest due work in one state.
 /// `SKIP LOCKED` lets concurrent claimers take different rows without waiting.
 /// Eligibility and the new expiry read the database clock, so a lease lasts its
 /// requested TTL measured by the clock every other process compares against.
-pub(crate) async fn claim_next_materialization_reconciliation(
+pub(crate) async fn claim_due_materializations(
     store: &PostgresStore,
-    request: ClaimNextMaterializationRequest,
-) -> StoreResult<Option<MaterializationRecord>> {
+    request: ClaimMaterializationsRequest,
+) -> StoreResult<Vec<MaterializationRecord>> {
     validate_lease_owner(&request.owner)?;
+    let limit = i64::try_from(request.limit)
+        .map_err(|_| StoreError::invalid_argument("claim batch too large"))?;
     let lease_ttl_millis = lease_ttl_millis(request.lease_ttl)?;
     let client = store.client().await?;
     let owner = request.owner.as_str();
     let state = materialization_state_to_db(request.state);
     let cluster_id = request.target.cluster_id();
     let namespace = request.target.namespace();
-    let row = sql::query_opt(&client, "
-            UPDATE materializations
-            SET reconcile_owner = $1,
-                reconcile_lease_expires_at_unix_millis = (extract(epoch from clock_timestamp()) * 1000)::bigint + $2,
-                reconcile_attempt = reconcile_attempt + 1
-            WHERE materialization_id = (
-                SELECT materialization_id
+    let rows = sql::query(&client, "
+            WITH due AS (
+                SELECT materialization_id AS id
                 FROM materializations
                 WHERE state = $3
                     AND state IN ('pending', 'deleting')
@@ -373,17 +371,25 @@ pub(crate) async fn claim_next_materialization_reconciliation(
                         OR reconcile_lease_expires_at_unix_millis <= (extract(epoch from clock_timestamp()) * 1000)::bigint
                     )
                 ORDER BY next_attempt_at_unix_millis, materialization_id
-                LIMIT 1
+                LIMIT $6
                 FOR UPDATE SKIP LOCKED
+            ), claimed AS (
+                UPDATE materializations
+                SET reconcile_owner = $1,
+                    reconcile_lease_expires_at_unix_millis = (extract(epoch from clock_timestamp()) * 1000)::bigint + $2,
+                    reconcile_attempt = reconcile_attempt + 1
+                FROM due
+                WHERE materialization_id = due.id
+                RETURNING materialization_id, instance_id, instance_generation, projection_generation,
+                    cluster_id, namespace, state, backend_uri, backend_address, rendered_objects,
+                    exclusivity_keys, reconcile_owner, reconcile_lease_expires_at_unix_millis,
+                    reconcile_attempt, next_attempt_at_unix_millis
             )
-            RETURNING materialization_id, instance_id, instance_generation, projection_generation, cluster_id,
-                namespace, state, backend_uri, backend_address, rendered_objects,
-                exclusivity_keys, reconcile_owner,
-                reconcile_lease_expires_at_unix_millis, reconcile_attempt
+            SELECT * FROM claimed ORDER BY next_attempt_at_unix_millis, materialization_id
             ",
-            &[&owner, &lease_ttl_millis, &state, &cluster_id, &namespace],).await?;
+            &[&owner, &lease_ttl_millis, &state, &cluster_id, &namespace, &limit],).await?;
 
-    row.as_ref().map(materialization_from_row).transpose()
+    rows.iter().map(materialization_from_row).collect()
 }
 
 pub(crate) async fn renew_materialization_reconciliation_lease(

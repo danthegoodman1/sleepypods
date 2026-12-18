@@ -305,13 +305,14 @@ async fn policy_checks(
 
     check(
         relay,
-        "claim_next_materialization_reconciliation",
+        "claim_due_materializations",
         Once,
-        store.claim_next_materialization_reconciliation(ClaimNextMaterializationRequest::new(
+        store.claim_due_materializations(ClaimMaterializationsRequest::new(
             MaterializationState::Pending,
             target.clone(),
             "claim-owner",
             Duration::from_secs(30),
+            1,
         )),
     )
     .await?;

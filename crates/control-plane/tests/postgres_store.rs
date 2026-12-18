@@ -12,7 +12,7 @@ use control_plane::materialization::{
     LoadActiveMaterializationRequest, LoadMaterializationRequest, LoadReadyMaterializationRequest,
 };
 use control_plane::{
-    render_manifests, BackendEndpoint, BeginSleepRequest, ClaimNextMaterializationRequest,
+    render_manifests, BackendEndpoint, BeginSleepRequest, ClaimMaterializationsRequest,
     CompleteWakeReconciliationRequest, CompleteWakeRequest, ContainerPortTemplate,
     ContainerTemplate, ControlPlaneStore, CreateInstanceRequest, CreateRouteBindingRequest,
     CreateWorkloadClassVersionRequest, DeleteMaterializationReconciliationRequest,
@@ -47,13 +47,15 @@ async fn claim_next(
     lease_ttl: Duration,
 ) -> Result<Option<control_plane::MaterializationRecord>, StoreError> {
     store
-        .claim_next_materialization_reconciliation(ClaimNextMaterializationRequest::new(
+        .claim_due_materializations(ClaimMaterializationsRequest::new(
             state,
             target.clone(),
             owner,
             lease_ttl,
+            1,
         ))
         .await
+        .map(|mut rows| rows.pop())
 }
 
 /// A wake of the Cold or Failed `instance` into `target`, whose projection

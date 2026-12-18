@@ -129,13 +129,54 @@ before it that the write repeats. `begin_sleep` checks the Ready age in its
 write, so an idle report reads no work status first.
 
 `round_trips.rs` counts round trips at a relay in front of the database once a
-session has served each operation, and holds each to half its earlier count:
+session has served each operation.
 
 | Operation | Round trips | Budget |
 | --- | --- | --- |
 | Proxy wake of a Cold instance | 5 | 8 |
 | Accepted idle report | 6 | 10 |
 | Lease check around one Kubernetes mutation | 1 | 7 |
+| Claim 35 due wakes with 35 or more free slots | 1 | 1 |
+
+The reconciler claims up to 64 rows in one statement. It selects the oldest
+eligible rows for one state and target with `FOR UPDATE SKIP LOCKED`, assigns
+each a lease, increments its attempt and returns the records in schedule order.
+It starts the jobs as soon as the statement returns, even for a partial batch.
+
+On a local PostgreSQL 17 instance, claiming 35 already accepted wakes took
+the following median times in release builds. Each cell covers 39 warm
+samples across three paired runs on one pooled connection. The relay added
+the stated delay per round trip. The timer covered acquiring all 35 leases
+and decoding the returned records, excluding wake acceptance and Kubernetes.
+
+| Claim strategy | No added delay | 0.5 ms | 2 ms |
+| --- | ---: | ---: | ---: |
+| One statement per wake (`c5a476c`) | 85.83 ms | 105.29 ms | 159.88 ms |
+| One statement for the batch | 3.20 ms | 3.71 ms | 5.16 ms |
+
+Starting the reconciler with 35 wakes already queued exposed a trade-off.
+With 16 database connections, a 2 ms relay delay and an in-memory Kubernetes
+client, the first wake reached its first mutation in 27 ms, up from 21 ms.
+The last wake reached its first mutation in 42 ms, down from 235 ms. These
+are medians across 16 starts per build with a warm connection pool.
+
+In the deployed burst test, wakes become eligible as their transactions
+commit. On one kind node running Kubernetes 1.36.1, three bursts of 35
+wakes per build gave these medians across 105 requests per build. Both
+builds logged the time when wake acceptance returned and when the driver
+received each claim. The other measurements came from
+`scripts/test-kind-e2e-wake-burst.sh`.
+
+| Interval | One row per claim | Batched |
+| --- | ---: | ---: |
+| Acceptance to claim | 97.6 ms | 12.2 ms |
+| Request to first Kubernetes object | 216 ms | 111 ms |
+| First object to workload scale-up | 174 ms | 249 ms |
+| Request to first byte | 3,501 ms | 3,576 ms |
+
+The shorter queue brought forward the first object. Applying the remaining
+objects took longer and Pod startup still dominated the request. These
+runs showed no end-to-end speedup.
 
 `store_throughput.rs` drives wake, completion, sleep and cleanup cycles
 through a relay that delays every round trip, counting four instance

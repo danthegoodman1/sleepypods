@@ -789,13 +789,13 @@ same process. A scan every second, plus up to 200 ms of per-replica jitter,
 finds work another replica committed, retries that came due and drains whose
 deadline passed. Wakes and cleanups have separate limits per replica,
 `SLEEPYPODS_RECONCILER_WAKE_LIMIT` (default 256) and
-`SLEEPYPODS_RECONCILER_CLEANUP_LIMIT` (default 64), each from 1 to 4096; an
-invalid value fails startup. Each kind claims the oldest due row of its own
-state with `FOR UPDATE SKIP LOCKED`, so a wave of sleeps and a set of
-never-ready wakes cannot delay the other kind, and replicas take different
-rows. A wake holds its place while it waits for readiness. The controller run
-metric measures one claim scan; work and Kubernetes latency have separate
-metrics.
+`SLEEPYPODS_RECONCILER_CLEANUP_LIMIT` (default 64), each from 1 to 4096. An
+invalid value fails startup. The driver claims the oldest due rows in each
+state, up to 64 per statement and only as many as it has free slots for.
+`FOR UPDATE SKIP LOCKED` lets replicas take different rows. Each row has its
+own lease. A wake holds its place while it waits for readiness. The driver
+counts all jobs that have finished before refilling their slots. The controller
+run metric measures one scan. Work and Kubernetes latency have separate metrics.
 
 Transient failures persist a 2–32 second exponential backoff. A wake's durable
 operation deadline is ten minutes by default, configured by

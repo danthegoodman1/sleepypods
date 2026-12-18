@@ -22,7 +22,7 @@ use std::{
 use control_plane::OperatorStore;
 use control_plane::{
     materialization::AcceptWakeRequest, BackendEndpoint, BeginSleepRequest,
-    ClaimNextMaterializationRequest, CompleteWakeReconciliationRequest, CompleteWakeRequest,
+    ClaimMaterializationsRequest, CompleteWakeReconciliationRequest, CompleteWakeRequest,
     ControlPlaneStore, CreateInstanceRequest, CreateWorkloadClassVersionRequest,
     FinalizeSleepReconciliationRequest, FinalizeSleepRequest, InstanceId, InstanceRecord,
     MaterializationState, MaterializationTarget, PostgresStore, PostgresStoreConfig,
@@ -180,12 +180,14 @@ async fn claim(
     target: &MaterializationTarget,
 ) -> TestResult<control_plane::MaterializationRecord> {
     Ok(store
-        .claim_next_materialization_reconciliation(ClaimNextMaterializationRequest::new(
+        .claim_due_materializations(ClaimMaterializationsRequest::new(
             state,
             target.clone(),
             "throughput",
             LEASE,
+            1,
         ))
         .await?
+        .pop()
         .ok_or("no row is due")?)
 }

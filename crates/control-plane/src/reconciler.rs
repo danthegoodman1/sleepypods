@@ -28,7 +28,7 @@ use crate::{
     instance::{GetInstanceRequest, InstanceRecord, InstanceState},
     manifest::{render_manifests_with_options, RenderManifestRequest},
     materialization::{
-        BackendEndpoint, ClaimNextMaterializationRequest, CompleteWakeReconciliationRequest,
+        BackendEndpoint, ClaimMaterializationsRequest, CompleteWakeReconciliationRequest,
         CompleteWakeRequest, DeleteMaterializationReconciliationRequest,
         FinalizeSleepReconciliationRequest, FinalizeSleepRequest, MaterializationRecord,
         MaterializationState, ReleaseMaterializationReconciliationLeaseRequest,
@@ -46,6 +46,8 @@ pub const CLEANUP_LIMIT_ENV: &str = "SLEEPYPODS_RECONCILER_CLEANUP_LIMIT";
 
 /// Instances finalized per scan once their deletion's cleanup has finished.
 const DELETION_BATCH: usize = 32;
+/// Bound the rows leased by one statement, even with a large concurrency limit.
+const CLAIM_BATCH: usize = 64;
 /// The longest a failing store is left alone before the next scan.
 const STORE_BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// How long cancelled work has to reach its next step and stop.
@@ -319,15 +321,19 @@ where
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
-                finished = jobs.join_next_with_id(), if !jobs.is_empty() => {
-                    let id = match finished.expect("a job is running") {
-                        Ok((id, ())) => id,
-                        Err(error) => {
-                            self.record_failed_attempt(&error.to_string());
-                            error.id()
-                        }
-                    };
-                    active.remove(&id);
+                mut finished = jobs.join_next_with_id(), if !jobs.is_empty() => {
+                    // Refill all slots that opened together in the next scan.
+                    while let Some(result) = finished {
+                        let id = match result {
+                            Ok((id, ())) => id,
+                            Err(error) => {
+                                self.record_failed_attempt(&error.to_string());
+                                error.id()
+                            }
+                        };
+                        active.remove(&id);
+                        finished = jobs.try_join_next_with_id();
+                    }
                 }
                 // A signal says nothing about a failing store's recovery.
                 _ = tokio::time::sleep(backoff.unwrap_or_default()), if backoff.is_some() => {}
@@ -370,32 +376,38 @@ where
             (MaterializationState::Pending, self.config.wake_limit),
             (MaterializationState::Deleting, self.config.cleanup_limit),
         ] {
-            while active.values().filter(|held| **held == state).count() < limit.max(1) {
+            let held = active.values().filter(|held| **held == state).count();
+            let mut available = limit.max(1).saturating_sub(held);
+            while available > 0 {
+                let batch = available.min(CLAIM_BATCH);
                 let claim_started = tokio::time::Instant::now();
-                let Some(claimed) = self
+                let claims = self
                     .store
-                    .claim_next_materialization_reconciliation(
-                        ClaimNextMaterializationRequest::new(
-                            state,
-                            self.target.clone(),
-                            self.config.owner.clone(),
-                            self.config.lease_ttl,
-                        ),
-                    )
-                    .await?
-                else {
+                    .claim_due_materializations(ClaimMaterializationsRequest::new(
+                        state,
+                        self.target.clone(),
+                        self.config.owner.clone(),
+                        self.config.lease_ttl,
+                        batch,
+                    ))
+                    .await?;
+                let count = claims.len();
+                for claimed in claims {
+                    self.record_claim(state);
+                    let mut job = self.clone();
+                    // Cancellation belongs to this claimed job, never its siblings.
+                    job.cancellation = crate::runtime_work::Cancellation::new();
+                    let cancelled = cancelled.clone();
+                    let handle = jobs.spawn(async move {
+                        job.reconcile_claimed(claimed, claim_started, &cancelled)
+                            .await;
+                    });
+                    active.insert(handle.id(), state);
+                }
+                if count < batch {
                     break;
-                };
-                self.record_claim(state);
-                let mut job = self.clone();
-                // Cancellation belongs to this claimed job, never its siblings.
-                job.cancellation = crate::runtime_work::Cancellation::new();
-                let cancelled = cancelled.clone();
-                let handle = jobs.spawn(async move {
-                    job.reconcile_claimed(claimed, claim_started, &cancelled)
-                        .await;
-                });
-                active.insert(handle.id(), state);
+                }
+                available -= count;
             }
         }
         Ok(())

@@ -1,7 +1,5 @@
 //! Database round trips per lifecycle operation, counted at a relay in front
-//! of Postgres once the session has served each operation before. Each budget
-//! is half the count the store took before it prepared its statements and
-//! folded its guards into the writes: 16, 20 and 14.
+//! of Postgres once the session has served each operation before.
 use super::lifecycle_recovery::{accepted, class, running, target, with_store, LEASE};
 use super::*;
 use control_plane::{
@@ -75,25 +73,28 @@ async fn round_trips<T>(
     (relay.round_trips() - before, value)
 }
 
+/// A single session reuses the statements prepared during warmup.
+async fn relayed_store(
+    raw: &tokio_postgres::Client,
+    latency: Duration,
+) -> TestResult<(postgres_relay::Relay, PostgresStore)> {
+    let base = std::env::var("SLEEPYPODS_POSTGRES_URL")?;
+    let schema: String = raw
+        .query_one("SELECT current_schema()::text", &[])
+        .await?
+        .get(0);
+    let relay = postgres_relay::Relay::with_latency(&base, latency).await?;
+    let mut cfg =
+        PostgresStoreConfig::new(connection_url_with_search_path(&relay.url(&base)?, &schema))?;
+    cfg.max_connections = 1;
+    Ok((relay, PostgresStore::connect(&cfg).await?))
+}
+
 #[tokio::test]
 async fn postgres_lifecycle_operations_fit_their_round_trip_budgets() -> TestResult {
     with_store(|store, raw| async move {
-        let base = std::env::var("SLEEPYPODS_POSTGRES_URL")?;
-        let schema: String = raw
-            .query_one("SELECT current_schema()::text", &[])
-            .await?
-            .get(0);
-        let relay = postgres_relay::Relay::start(&base).await?;
-        let mut relayed = PostgresStoreConfig::new(connection_url_with_search_path(
-            &relay.url(&base)?,
-            &schema,
-        ))?;
-        // One session serves every operation, so its prepared statements are
-        // the ones each measurement reuses.
-        relayed.max_connections = 1;
-        let relayed: Arc<dyn ControlPlaneStore> = Arc::new(
-            PostgresStore::connect(&relayed).await?,
-        );
+        let (relay, relayed) = relayed_store(&raw, Duration::ZERO).await?;
+        let relayed: Arc<dyn ControlPlaneStore> = Arc::new(relayed);
         let class = class(&store, "round-trip-class").await?;
         // Each operation has a target of its own, so a claim finds only its row.
         let (wake_target, idle_target, renew_target) = (
@@ -197,18 +198,40 @@ async fn postgres_lifecycle_operations_fit_their_round_trip_budgets() -> TestRes
 }
 
 #[tokio::test]
+async fn postgres_claims_a_burst_in_one_round_trip() -> TestResult {
+    with_store(|store, raw| async move {
+        let (relay, relayed) = relayed_store(&raw, Duration::from_millis(2)).await?;
+        let class = class(&store, "burst-class").await?;
+        let target = target("burst");
+        let claim = || {
+            relayed.claim_due_materializations(ClaimMaterializationsRequest::new(
+                MaterializationState::Pending,
+                target.clone(),
+                "driver",
+                LEASE,
+                64,
+            ))
+        };
+        // Prepare the statement on the same connection as the measured claim.
+        assert!(claim().await?.is_empty());
+        for index in 0..35 {
+            accepted(&store, &class, &target, &format!("burst-{index}")).await?;
+        }
+        let start = std::time::Instant::now();
+        let (trips, rows) = round_trips(&relay, claim()).await;
+        eprintln!("35 due wakes, trips={trips}, elapsed={:?}", start.elapsed());
+        assert_eq!(rows?.len(), 35);
+        assert_eq!(trips, 1);
+        assert!(claim().await?.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn postgres_route_creation_round_trips_stay_bounded_as_bundles_grow() -> TestResult {
     with_store(|store, raw| async move {
-        let base = std::env::var("SLEEPYPODS_POSTGRES_URL")?;
-        let schema: String = raw
-            .query_one("SELECT current_schema()::text", &[])
-            .await?
-            .get(0);
-        let relay = postgres_relay::Relay::with_latency(&base, Duration::from_millis(1)).await?;
-        let mut cfg =
-            PostgresStoreConfig::new(connection_url_with_search_path(&relay.url(&base)?, &schema))?;
-        cfg.max_connections = 1;
-        let relayed = PostgresStore::connect(&cfg).await?;
+        let (relay, relayed) = relayed_store(&raw, Duration::from_millis(1)).await?;
         let class = class(&store, "route-bundle").await?;
         for (name, total) in [("warm", 1), ("single", 1), ("small", 16), ("large", 256)] {
             let routes = (0..total)

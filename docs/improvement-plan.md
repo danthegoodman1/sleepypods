@@ -362,7 +362,7 @@ Scope:
   (`crates/control-plane/src/kube_materializer.rs:222-292,487`;
   `crates/control-plane/src/materializer.rs:302-306`).
 - 4D: Wakes and cleanup have separate capacity and separate claim queries
-  (`claim_next` with `FOR UPDATE SKIP LOCKED` per state). A wake frees its
+  (`claim_due_materializations` with `FOR UPDATE SKIP LOCKED` per state). A wake frees its
   slot while it waits for readiness, or the wake limit rises to hundreds.
   Limits are configurable (`reconciler.rs:77-87,152-154`;
   `crates/control-plane/src/postgres/materialization_ops.rs:261-299`;

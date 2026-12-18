@@ -364,10 +364,10 @@ impl ReconcilerStore for FakeStore {
         })
     }
 
-    fn claim_next_materialization_reconciliation<'a>(
+    fn claim_due_materializations<'a>(
         &'a self,
-        request: ClaimNextMaterializationRequest,
-    ) -> StoreFuture<'a, StoreResult<Option<MaterializationRecord>>> {
+        request: ClaimMaterializationsRequest,
+    ) -> StoreFuture<'a, StoreResult<Vec<MaterializationRecord>>> {
         Box::pin(async move {
             let delay = self.state().claim_time;
             if let Some(t) = delay {
@@ -380,33 +380,35 @@ impl ReconcilerStore for FakeStore {
                 return Err(StoreError::unavailable("injected store outage"));
             }
             let now = Instant::now();
-            let Some(row) = state
+            let mut due: Vec<_> = state
                 .rows
                 .values_mut()
                 .filter(|row| {
                     row.record.state == request.state
+                        && row.record.target == request.target
                         && !row.parked
                         && row.next_attempt <= now
                         && row.lease_until.is_none_or(|until| until <= now)
                 })
-                .min_by_key(|row| (row.next_attempt, row.record.id.as_str().to_owned()))
-            else {
-                return Ok(None);
-            };
-            let attempt = row
-                .record
-                .reconciliation_lease
-                .as_ref()
-                .map_or(1, |lease| lease.attempt + 1);
-            row.lease_until = Some(now + request.lease_ttl);
-            row.record.reconciliation_lease = Some(MaterializationReconciliationLease {
-                owner: request.owner,
-                expires_at: std::time::SystemTime::now() + request.lease_ttl,
-                attempt,
-            });
-            let claimed = row.record.clone();
-            state.claims += 1;
-            Ok(Some(claimed))
+                .collect();
+            due.sort_by(|a, b| (a.next_attempt, &a.record.id).cmp(&(b.next_attempt, &b.record.id)));
+            let mut claims = Vec::new();
+            for row in due.into_iter().take(request.limit) {
+                let attempt = row
+                    .record
+                    .reconciliation_lease
+                    .as_ref()
+                    .map_or(1, |lease| lease.attempt + 1);
+                row.lease_until = Some(now + request.lease_ttl);
+                row.record.reconciliation_lease = Some(MaterializationReconciliationLease {
+                    owner: request.owner.clone(),
+                    expires_at: std::time::SystemTime::now() + request.lease_ttl,
+                    attempt,
+                });
+                claims.push(row.record.clone());
+            }
+            state.claims += claims.len();
+            Ok(claims)
         })
     }
 
@@ -1072,11 +1074,17 @@ async fn a_normal_sleep_waits_for_the_pod_to_stop_and_records_no_failure() {
 #[tokio::test(start_paused = true)]
 async fn a_hundred_cold_instances_reach_running_within_pod_start_plus_the_bound() {
     let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    store.state().claim_time = Some(Duration::from_millis(8));
     for index in 0..100 {
         store.add_wake(&format!("tenant-{index}"));
     }
     let harness = start(&store, &cluster);
 
+    harness
+        .until(Duration::from_millis(20), "two batches of wakes", |h| {
+            h.store.state().claims == 100
+        })
+        .await;
     harness
         .until(POD_START + WAKE_BOUND, "every wake", |h| {
             h.store.state().running_at.len() == 100
@@ -1087,6 +1095,36 @@ async fn a_hundred_cold_instances_reach_running_within_pod_start_plus_the_bound(
         slowest <= POD_START + WAKE_BOUND,
         "slowest wake took {slowest:?}"
     );
+    harness.stop().await.expect("clean shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_burst_fills_free_slots_and_refills_them_together() {
+    let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    store.state().claim_time = Some(Duration::from_millis(8));
+    store.add_wake("already-busy");
+    let harness = start_with(
+        &store,
+        &cluster,
+        MaterializationReconcilerConfig {
+            wake_limit: 35,
+            ..config()
+        },
+    );
+    harness
+        .until(WAKE_BOUND, "first claim", |h| h.store.state().claims == 1)
+        .await;
+    for index in 1..70 {
+        store.add_wake(&format!("queued-{index}"));
+    }
+    crate::runtime_work::signal_lifecycle_work();
+    tokio::time::sleep(POD_START / 2).await;
+    assert_eq!(store.state().claims, 35);
+    harness
+        .until(POD_START / 2 + Duration::from_millis(100), "refill", |h| {
+            h.store.state().claims == 70
+        })
+        .await;
     harness.stop().await.expect("clean shutdown");
 }
 
