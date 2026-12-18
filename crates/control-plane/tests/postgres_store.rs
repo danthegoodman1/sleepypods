@@ -55,7 +55,7 @@ async fn claim_next(
             1,
         ))
         .await
-        .map(|mut rows| rows.pop())
+        .map(|mut rows| rows.pop().map(|claim| claim.record))
 }
 
 /// A wake of the Cold or Failed `instance` into `target`, whose projection

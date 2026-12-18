@@ -149,7 +149,11 @@ and only the resulting Ready row can move the instance to Running.
 The reconciler claims up to 64 rows in one statement. It selects the oldest
 eligible rows for one state and target with `FOR UPDATE SKIP LOCKED`, assigns
 each a lease, increments its attempt and returns the records in schedule order.
-It starts the jobs as soon as the statement returns, even for a partial batch.
+For each Pending row the same statement supplies the remaining operation
+time and the matching Waking instance. A full batch of 35 wakes avoids 70
+individual reads. If the statement snapshot lacks the matching generation,
+the worker reads that instance again before deciding whether to clean up.
+Jobs start as soon as the statement returns, even for a partial batch.
 
 On a local PostgreSQL 17 instance, claiming 35 already accepted wakes took
 the following median times in release builds. Each cell covers 39 warm
@@ -357,11 +361,11 @@ state and grace rules. The operation deadline is persisted at
 phase entry using the connection's validated `SLEEPYPODS_OPERATION_TIMEOUT_MS`
 (default 600000); restarting or renewing a lease does not extend it.
 
-Status reads sample the remaining operation duration with the database clock.
-The worker deducts monotonic elapsed time from the start of that status request,
-including pool wait, retries and response delivery. It does not subtract a
-process wall clock from a database timestamp. This can cancel work conservatively
-early; local cancellation may remain a transient failure until database time
+Claims and status reads sample the remaining duration with the database clock.
+The worker deducts monotonic elapsed time since it requested the claim,
+including pool wait, response delivery and scheduling. This avoids comparing
+wall clocks on different hosts. The worker can stop conservatively early.
+Local cancellation may remain a transient failure until database time
 reaches the persisted deadline. Failure publication compares the deadline and
 lease against fresh database time after acquiring its row locks, so a lock wait
 cannot preserve an obsolete pre-deadline classification.

@@ -33,7 +33,7 @@ use crate::{
         DeleteMaterializationReconciliationRequest, FinalizeSleepReconciliationRequest,
         FinalizeSleepResult, ForceDeleteMaterializationRequest, ForceReleaseExclusivityKeyRequest,
         ForceReleaseExclusivityKeyResult, LoadActiveMaterializationRequest,
-        LoadMaterializationRequest, LoadReadyMaterializationRequest,
+        LoadMaterializationRequest, LoadReadyMaterializationRequest, MaterializationClaim,
         MaterializationOperationalMetrics, MaterializationRecord,
         ReleaseMaterializationReconciliationLeaseRequest,
         RenewMaterializationReconciliationLeaseRequest,
@@ -105,7 +105,7 @@ pub trait ReconcilerStore: LifecycleReads {
     fn claim_due_materializations(
         &self,
         request: ClaimMaterializationsRequest,
-    ) -> StoreFuture<'_, StoreResult<Vec<MaterializationRecord>>>;
+    ) -> StoreFuture<'_, StoreResult<Vec<MaterializationClaim>>>;
 
     fn renew_materialization_reconciliation_lease(
         &self,

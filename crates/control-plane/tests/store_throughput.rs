@@ -189,5 +189,6 @@ async fn claim(
         ))
         .await?
         .pop()
-        .ok_or("no row is due")?)
+        .ok_or("no row is due")?
+        .record)
 }

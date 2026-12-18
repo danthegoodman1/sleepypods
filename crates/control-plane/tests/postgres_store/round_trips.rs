@@ -236,7 +236,17 @@ async fn postgres_claims_a_burst_in_one_round_trip() -> TestResult {
         let start = std::time::Instant::now();
         let (trips, rows) = round_trips(&relay, claim()).await;
         eprintln!("35 due wakes, trips={trips}, elapsed={:?}", start.elapsed());
-        assert_eq!(rows?.len(), 35);
+        let claims = rows?;
+        assert_eq!(claims.len(), 35);
+        for claim in claims {
+            let instance = claim
+                .waking_instance
+                .ok_or("claim requires a follow-up read")?;
+            assert_eq!(instance.id, claim.record.instance_id);
+            assert_eq!(instance.generation, claim.record.instance_generation);
+            assert_eq!(instance.state, InstanceState::Waking);
+            assert!(!claim.operation_remaining.is_zero());
+        }
         assert_eq!(trips, 1);
         assert!(claim().await?.is_empty());
         Ok(())

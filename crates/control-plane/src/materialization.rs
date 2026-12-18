@@ -122,6 +122,16 @@ pub struct MaterializationHeldKeysOperationalMetrics {
 /// bounds. Anything longer outlives the process that would renew it.
 pub const MAX_RECONCILIATION_LEASE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// A leased row and the database snapshot used to start its work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterializationClaim {
+    pub record: MaterializationRecord,
+    /// Time left on the database clock at claim, before deducting the request.
+    pub operation_remaining: Duration,
+    /// Only a Waking instance at the claimed generation can skip a fresh read.
+    pub waking_instance: Option<InstanceRecord>,
+}
+
 /// Claims up to `limit` due materializations in one state for one target. The lease
 /// is requested as a lifetime, never as an instant: the store starts every
 /// lease from its own clock so one process's offset cannot lengthen or shorten

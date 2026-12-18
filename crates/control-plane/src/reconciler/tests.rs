@@ -395,7 +395,7 @@ impl ReconcilerStore for FakeStore {
     fn claim_due_materializations<'a>(
         &'a self,
         request: ClaimMaterializationsRequest,
-    ) -> StoreFuture<'a, StoreResult<Vec<MaterializationRecord>>> {
+    ) -> StoreFuture<'a, StoreResult<Vec<MaterializationClaim>>> {
         Box::pin(async move {
             let delay = self.state().claim_time;
             if let Some(t) = delay {
@@ -433,7 +433,15 @@ impl ReconcilerStore for FakeStore {
                     expires_at: std::time::SystemTime::now() + request.lease_ttl,
                     attempt,
                 });
-                claims.push(row.record.clone());
+                claims.push(MaterializationClaim {
+                    record: row.record.clone(),
+                    operation_remaining: row
+                        .deadline
+                        .map_or(Duration::from_secs(600), |deadline| {
+                            deadline.saturating_duration_since(now)
+                        }),
+                    waking_instance: None,
+                });
             }
             state.claims += claims.len();
             Ok(claims)
@@ -1968,35 +1976,28 @@ fn only_an_ownership_conflict_parks_cleanup() {
     assert!(!MaterializationReconcileError::Deadline.permanent(pending));
 }
 
-#[test]
-fn operation_budget_uses_database_duration_and_deducts_request_time() {
-    for absolute in [1, 1_000, i64::MAX] {
-        let status = MaterializationWorkStatus {
-            operation_deadline_unix_millis: absolute,
-            operation_remaining: Some(Duration::from_millis(200)),
-            ..Default::default()
-        };
-        assert_eq!(
-            operation_budget(Some(status.clone()), Duration::from_millis(50)).unwrap(),
-            Duration::from_millis(150)
-        );
-        assert_eq!(
-            operation_budget(Some(status), Duration::from_millis(250)).unwrap(),
-            Duration::ZERO
-        );
-    }
-    assert!(operation_budget(
-        Some(MaterializationWorkStatus {
-            operation_deadline_unix_millis: 1,
-            ..Default::default()
-        }),
-        Duration::ZERO
-    )
-    .is_err());
-    assert_eq!(
-        operation_budget(None, Duration::from_secs(1)).unwrap(),
-        Duration::from_secs(599)
-    );
+#[tokio::test(start_paused = true)]
+async fn a_slow_claim_deducts_its_request_time_before_any_mutation() {
+    let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    let wake = store.add_wake("tenant");
+    store.state().claim_time = Some(Duration::from_millis(100));
+    store
+        .state()
+        .rows
+        .get_mut(wake.id.as_str())
+        .unwrap()
+        .deadline = Some(Instant::now() + Duration::from_millis(150));
+    let harness = start(&store, &cluster);
+    // The database returned 50ms remaining. The conservative local budget
+    // has already elapsed, but only the store can fail the wake permanently.
+    harness
+        .until(Duration::from_millis(140), "the first failure", |h| {
+            h.failures() == 1
+        })
+        .await;
+    assert_eq!(cluster.mutations(), (0, 0, 0));
+    assert_eq!(store.instance_state("tenant"), InstanceState::Waking);
+    harness.stop().await.expect("clean shutdown");
 }
 
 #[tokio::test(start_paused = true)]

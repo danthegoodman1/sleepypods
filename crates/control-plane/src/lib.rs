@@ -64,7 +64,7 @@ pub use materialization::{
     DeleteMaterializationReconciliationRequest, FinalizeSleepReconciliationRequest,
     FinalizeSleepRequest, FinalizeSleepResult, ForceDeleteMaterializationRequest,
     ForceReleaseExclusivityKeyRequest, ForceReleaseExclusivityKeyResult,
-    LoadActiveMaterializationRequest, LoadMaterializationRequest,
+    LoadActiveMaterializationRequest, LoadMaterializationRequest, MaterializationClaim,
     MaterializationReconciliationLease, MaterializationRecord, MaterializationState,
     MaterializationTarget, RecordMaterializationRequest,
     ReleaseMaterializationReconciliationLeaseRequest, RenderedObjectRef,

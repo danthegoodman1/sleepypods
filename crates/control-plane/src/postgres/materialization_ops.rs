@@ -11,9 +11,10 @@ use crate::{
         FinalizeSleepResult, ForceDeleteMaterializationRequest, ForceReleaseExclusivityKeyRequest,
         ForceReleaseExclusivityKeyResult, LoadActiveMaterializationRequest,
         LoadMaterializationRequest, LoadReadyMaterializationRequest,
-        MaterializationBacklogOperationalMetrics, MaterializationHeldKeysOperationalMetrics,
-        MaterializationOperationalMetrics, MaterializationRecord, MaterializationState,
-        RecordMaterializationRequest, ReleaseMaterializationReconciliationLeaseRequest,
+        MaterializationBacklogOperationalMetrics, MaterializationClaim,
+        MaterializationHeldKeysOperationalMetrics, MaterializationOperationalMetrics,
+        MaterializationRecord, MaterializationState, RecordMaterializationRequest,
+        ReleaseMaterializationReconciliationLeaseRequest,
         RenewMaterializationReconciliationLeaseRequest,
     },
     store::{StoreError, StoreResult},
@@ -345,7 +346,7 @@ pub(crate) async fn load_materialization_operational_metrics(
 pub(crate) async fn claim_due_materializations(
     store: &PostgresStore,
     request: ClaimMaterializationsRequest,
-) -> StoreResult<Vec<MaterializationRecord>> {
+) -> StoreResult<Vec<MaterializationClaim>> {
     validate_lease_owner(&request.owner)?;
     let limit = i64::try_from(request.limit)
         .map_err(|_| StoreError::invalid_argument("claim batch too large"))?;
@@ -383,13 +384,37 @@ pub(crate) async fn claim_due_materializations(
                 RETURNING materialization_id, instance_id, instance_generation, projection_generation,
                     cluster_id, namespace, state, backend_uri, backend_address, rendered_objects,
                     exclusivity_keys, reconcile_owner, reconcile_lease_expires_at_unix_millis,
-                    reconcile_attempt, next_attempt_at_unix_millis
+                    reconcile_attempt, next_attempt_at_unix_millis,
+                    GREATEST(0::bigint, operation_deadline_unix_millis -
+                        (extract(epoch from clock_timestamp()) * 1000)::bigint) AS operation_remaining_millis
             )
-            SELECT * FROM claimed ORDER BY next_attempt_at_unix_millis, materialization_id
+            SELECT c.*, i.workload_class_id, i.workload_class_version, i.values,
+                i.generation, i.state AS instance_state
+            FROM claimed c
+            LEFT JOIN instances i ON c.state = 'pending' AND i.instance_id = c.instance_id
+                AND i.generation = c.instance_generation AND i.state = 'waking'
+            ORDER BY c.next_attempt_at_unix_millis, c.materialization_id
             ",
             &[&owner, &lease_ttl_millis, &state, &cluster_id, &namespace, &limit],).await?;
 
-    rows.iter().map(materialization_from_row).collect()
+    // A row locked by READ COMMITTED may be newer than the instance in the
+    // statement snapshot. A missing match asks the job to read it again.
+    rows.iter()
+        .map(|row| {
+            let waking_instance = row
+                .get::<_, Option<&str>>("instance_state")
+                // Defer a decode error to the single-instance read, so a bad
+                // instance cannot strand unrelated leases in this batch.
+                .and_then(|state| instance_from_row_with_state(row, state).ok());
+            Ok(MaterializationClaim {
+                record: materialization_from_row(row)?,
+                operation_remaining: Duration::from_millis(
+                    row.get::<_, i64>("operation_remaining_millis") as u64,
+                ),
+                waking_instance,
+            })
+        })
+        .collect()
 }
 
 pub(crate) async fn renew_materialization_reconciliation_lease(

@@ -30,8 +30,9 @@ use crate::{
     materialization::{
         BackendEndpoint, ClaimMaterializationsRequest, CompleteWakeReconciliationRequest,
         CompleteWakeRequest, DeleteMaterializationReconciliationRequest,
-        FinalizeSleepReconciliationRequest, FinalizeSleepRequest, MaterializationRecord,
-        MaterializationState, ReleaseMaterializationReconciliationLeaseRequest,
+        FinalizeSleepReconciliationRequest, FinalizeSleepRequest, MaterializationClaim,
+        MaterializationRecord, MaterializationState,
+        ReleaseMaterializationReconciliationLeaseRequest,
         RenewMaterializationReconciliationLeaseRequest,
     },
     materializer::{KubernetesMaterializer, KubernetesMaterializerClient, MaterializerError},
@@ -415,19 +416,20 @@ where
 
     async fn reconcile_claimed(
         &self,
-        claimed: MaterializationRecord,
+        claim: MaterializationClaim,
         claim_started: tokio::time::Instant,
         cancelled: &crate::runtime_work::Cancellation,
     ) {
+        let claimed = &claim.record;
         let lease = Arc::new(HeldLease::new(
             self.store.clone(),
-            &claimed,
+            claimed,
             &self.config,
             claim_started,
             self.observability.clone(),
         ));
         match self
-            .reconcile_with_heartbeat(&claimed, &lease, cancelled)
+            .reconcile_with_heartbeat(&claim, claim_started, &lease, cancelled)
             .await
         {
             Ok(()) => {
@@ -480,25 +482,32 @@ where
 
     async fn reconcile_with_heartbeat(
         &self,
-        claimed: &MaterializationRecord,
+        claim: &MaterializationClaim,
+        claim_started: tokio::time::Instant,
         lease: &Arc<HeldLease>,
         cancelled: &crate::runtime_work::Cancellation,
     ) -> Result<(), MaterializationReconcileError> {
         if cancelled.is_cancelled() {
             return Err(MaterializationReconcileError::Cancelled);
         }
-        // A wake ends at its operation deadline. Cleanup has one acceptable
-        // outcome and runs until it reaches it.
-        let budget = match claimed.state {
-            MaterializationState::Pending => Some(self.wake_budget(claimed, lease).await?),
-            _ => None,
-        };
-        let deadline = tokio::time::sleep(budget.unwrap_or_default());
+        // The database measured the remaining operation time during the
+        // claim. Charge pool wait, query and scheduling time conservatively.
+        // Cleanup keeps retrying until it succeeds, even past its deadline.
+        let claimed = &claim.record;
+        let waking = claimed.state == MaterializationState::Pending;
+        let remaining = claim
+            .operation_remaining
+            .saturating_sub(claim_started.elapsed());
+        if waking && remaining.is_zero() {
+            return Err(MaterializationReconcileError::Deadline);
+        }
+        let deadline = tokio::time::sleep(remaining);
         tokio::pin!(deadline);
         let work = async {
             match claimed.state {
                 MaterializationState::Pending => {
-                    self.reconcile_pending(claimed.clone(), lease).await
+                    self.reconcile_pending(claimed.clone(), claim.waking_instance.clone(), lease)
+                        .await
                 }
                 MaterializationState::Deleting => {
                     self.reconcile_deleting(claimed.clone(), lease).await
@@ -522,7 +531,7 @@ where
                 biased;
                 result = &mut work => return result,
                 _ = cancelled.cancelled() => MaterializationReconcileError::Cancelled,
-                _ = &mut deadline, if budget.is_some() => MaterializationReconcileError::Deadline,
+                _ = &mut deadline, if waking => MaterializationReconcileError::Deadline,
                 renewed = &mut renewal => match renewed {
                     Ok(()) => continue,
                     Err(lost) => lost,
@@ -534,26 +543,6 @@ where
             let _ = tokio::time::timeout(WORK_STOP_GRACE, &mut work).await;
             return Err(stopped);
         }
-    }
-
-    async fn wake_budget(
-        &self,
-        claimed: &MaterializationRecord,
-        lease: &HeldLease,
-    ) -> Result<Duration, MaterializationReconcileError> {
-        let requested = tokio::time::Instant::now();
-        let status = lease
-            .retry(|| {
-                self.store
-                    .load_materialization_work_status(claimed.id.clone())
-            })
-            .await
-            .map_err(MaterializationReconcileError::Store)?;
-        let remaining = operation_budget(status, requested.elapsed())?;
-        if remaining.is_zero() {
-            return Err(MaterializationReconcileError::Deadline);
-        }
-        Ok(remaining)
     }
 
     fn fenced_materializer(
@@ -570,12 +559,17 @@ where
     async fn reconcile_pending(
         &self,
         materialization: MaterializationRecord,
+        waking_instance: Option<InstanceRecord>,
         lease: &Arc<HeldLease>,
     ) -> Result<(), MaterializationReconcileError> {
-        let Some(instance) = self
-            .load_instance(materialization.instance_id.clone(), lease)
-            .await?
-        else {
+        let instance = match waking_instance {
+            Some(instance) => Some(instance),
+            None => {
+                self.load_instance(materialization.instance_id.clone(), lease)
+                    .await?
+            }
+        };
+        let Some(instance) = instance else {
             return self
                 .delete_refs_and_mark_deleted(materialization, lease)
                 .await;
@@ -599,7 +593,7 @@ where
             ));
         }
 
-        let mut projected_instance = instance.clone();
+        let mut projected_instance = instance;
         projected_instance.state = InstanceState::Running;
         projected_instance.generation = materialization.projection_generation;
         let manifest = self
@@ -997,26 +991,6 @@ fn stable_owner_hash(owner: &str) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
-}
-
-fn operation_budget(
-    status: Option<crate::runtime_work::MaterializationWorkStatus>,
-    request_elapsed: Duration,
-) -> Result<Duration, MaterializationReconcileError> {
-    let remaining = match status {
-        Some(status) if status.operation_deadline_unix_millis > 0 => {
-            status.operation_remaining.ok_or_else(|| {
-                MaterializationReconcileError::Store(StoreError::internal(
-                    "persisted operation deadline is missing its database-relative budget",
-                ))
-            })?
-        }
-        _ => Duration::from_secs(600),
-    };
-    // Request-start anchoring deducts pool wait, query/retry and response time.
-    // It can stop conservatively early; only PostgreSQL decides whether failure
-    // is terminal. Work never receives additional lifetime from an RPC delay.
-    Ok(remaining.saturating_sub(request_elapsed))
 }
 
 impl MaterializationReconcileError {

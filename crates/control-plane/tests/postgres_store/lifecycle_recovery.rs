@@ -305,8 +305,14 @@ async fn postgres_claim_next_takes_the_due_row_of_one_state() -> TestResult {
         let (left, right) = tokio::join!(batch("left", 2), batch("right", 2));
         for (owner, claims) in [("left", left?), ("right", right?)] {
             assert_eq!(claims.len(), 2);
-            assert!(claims[0].instance_id > claims[1].instance_id);
-            for row in claims {
+            assert!(claims[0].record.instance_id > claims[1].record.instance_id);
+            for claim in claims {
+                let row = claim.record;
+                let waking = claim.waking_instance.ok_or("missing waking instance")?;
+                assert_eq!(waking.id, row.instance_id);
+                assert_eq!(waking.state, InstanceState::Waking);
+                assert_eq!(waking.generation, row.instance_generation);
+                assert!(!claim.operation_remaining.is_zero());
                 assert!(expected.remove(&row.id), "row claimed twice");
                 let lease = row.reconciliation_lease.unwrap();
                 assert_eq!(lease.owner, owner);
@@ -315,8 +321,8 @@ async fn postgres_claim_next_takes_the_due_row_of_one_state() -> TestResult {
         }
         let last = batch("last", 2).await?;
         assert_eq!(last.len(), 1);
-        assert_eq!(last[0].instance_id.as_str(), "claim-r0");
-        assert!(expected.remove(&last[0].id));
+        assert_eq!(last[0].record.instance_id.as_str(), "claim-r0");
+        assert!(expected.remove(&last[0].record.id));
         assert!(expected.is_empty());
 
         // Wakes and cleanup claim independently: a cleanup backlog of any size
