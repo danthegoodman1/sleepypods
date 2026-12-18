@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, error::Error, fmt, time::Duration};
 
+use futures_util::{stream, StreamExt, TryStreamExt};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
 use crate::{
@@ -442,25 +443,39 @@ where
         &self,
         plan: &ProjectionPlan,
     ) -> Result<Vec<ProjectionObservation>, ProjectionError> {
-        let mut observations = Vec::with_capacity(plan.object_plans().len());
-        for object in plan.object_plans() {
-            let object_ref = object.object_ref().clone();
-            let inspection = self
-                .materializer
-                .client()
-                .inspect_object(object.object_ref())
-                .await
-                .map_err(|source| ProjectionError::Inspect {
-                    object_ref: Box::new(object_ref.clone()),
-                    observations: vec![ProjectionObservation::inspect_failed(
-                        object_ref,
-                        "inspect_failed",
-                    )],
-                    source,
-                })?;
-            observations.push(classify_object(object, inspection));
-        }
-        Ok(observations)
+        // A typical wake checks a Secret, a workload and a Service. Allow at
+        // most 32 plans to issue two extra GETs each. Other plans keep moving
+        // serially without queuing for a permit. Never parallelize mutations.
+        static PARALLEL_PLANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+        let permit = PARALLEL_PLANS.try_acquire();
+        let width = if permit.is_ok() { 3 } else { 1 };
+        // Buffered streams yield in plan order even when responses race.
+        let objects = plan.object_plans();
+        stream::iter(0..objects.len())
+            .map(|index| self.inspect_one(&objects[index]))
+            .buffered(width)
+            .try_collect()
+            .await
+    }
+
+    async fn inspect_one(
+        &self,
+        object: &ProjectionObjectPlan,
+    ) -> Result<ProjectionObservation, ProjectionError> {
+        let inspection = self
+            .materializer
+            .client()
+            .inspect_object(object.object_ref())
+            .await
+            .map_err(|source| ProjectionError::Inspect {
+                object_ref: Box::new(object.object_ref().clone()),
+                observations: vec![ProjectionObservation::inspect_failed(
+                    object.object_ref().clone(),
+                    "inspect_failed",
+                )],
+                source,
+            })?;
+        Ok(classify_object(object, inspection))
     }
 
     pub async fn inspect_with_readiness(
@@ -1505,6 +1520,35 @@ mod tests {
         assert_eq!(cluster.calls().len(), 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn inspection_overlaps_at_most_three_gets_and_returns_plan_order() {
+        let mut record = materialization_record();
+        let mut object = record.rendered_objects[0].clone();
+        record.rendered_objects = (0..7)
+            .map(|n| {
+                object.name = format!("object-{n}");
+                object.clone()
+            })
+            .collect();
+        let plan = ProjectionPlan::from_recorded_refs(&record);
+        let cluster = FakeCluster::default();
+        cluster.state().inspect_delay = Some(Duration::from_millis(10));
+        let materializer = KubernetesMaterializer::new(cluster);
+        let start = tokio::time::Instant::now();
+        let observed = ProjectionReconciler::new(&materializer)
+            .inspect(&plan)
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(30));
+        assert_eq!(
+            observed
+                .into_iter()
+                .map(|o| o.object_ref)
+                .collect::<Vec<_>>(),
+            record.rendered_objects
+        );
+    }
+
     #[tokio::test]
     async fn projection_inspect_with_readiness_appends_ready_observation() {
         let plan = plan();
@@ -1574,6 +1618,7 @@ mod tests {
         live: BTreeMap<RefKey, LiveObjectMetadata>,
         terminating: BTreeMap<RefKey, usize>,
         termination_inspections: usize,
+        inspect_delay: Option<Duration>,
         pod_checks: usize,
         calls: Vec<Call>,
         apply_failures: VecDeque<KubernetesClientError>,
@@ -1755,6 +1800,10 @@ mod tests {
         ) -> KubernetesClientFuture<'a, KubernetesClientResult<ProjectionObjectInspection>>
         {
             Box::pin(async move {
+                let delay = self.state().inspect_delay;
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
                 let key = ref_key(object);
                 let mut state = self.state();
                 match state.terminating.get_mut(&key) {

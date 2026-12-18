@@ -5,6 +5,7 @@ mod idle_membership;
 
 use std::{
     net::{IpAddr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
@@ -44,6 +45,7 @@ const WATCH_ROUND_PAUSE: Duration = Duration::from_millis(200);
 pub struct KubeMaterializerClient {
     client: Client,
     config: KubeMaterializerClientConfig,
+    last_extra_read: Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,12 +63,16 @@ impl KubeMaterializerClient {
         Self {
             client,
             config: KubeMaterializerClientConfig::default(),
+            last_extra_read: Arc::default(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn with_config(client: Client, config: KubeMaterializerClientConfig) -> Self {
-        Self { client, config }
+        Self {
+            config,
+            ..Self::new(client)
+        }
     }
 
     pub async fn try_default() -> Result<Self, KubernetesClientError> {
@@ -74,6 +80,36 @@ impl KubeMaterializerClient {
             .await
             .map(Self::new)
             .map_err(kube_error)
+    }
+
+    /// A stalled connection can hold up the final ownership check for
+    /// seconds. Race only a slow metadata GET against one more GET, within
+    /// the same inspection deadline. Errors on the extra read cannot turn
+    /// into an early failure or an apparent absence.
+    async fn read_metadata(
+        &self,
+        api: &Api<DynamicObject>,
+        name: &str,
+    ) -> Result<kube::api::PartialObjectMeta<DynamicObject>, KubeError> {
+        let first = api.get_metadata(name);
+        tokio::pin!(first);
+        if let Ok(result) = timeout(Duration::from_millis(500), &mut first).await {
+            return result;
+        }
+        // All jobs share one extra request at a time, at most once a second.
+        let Ok(mut last) = self.last_extra_read.try_lock() else {
+            return first.await;
+        };
+        if last.is_some_and(|start| start.elapsed() < Duration::from_secs(1)) {
+            drop(last);
+            return first.await;
+        }
+        *last = Some(tokio::time::Instant::now());
+        tokio::select! {
+            biased;
+            result = first => result,
+            Ok(metadata) = api.get_metadata(name) => Ok(metadata),
+        }
     }
 
     fn dynamic_api(
@@ -362,7 +398,7 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
                         .map(str::to_owned);
                     Ok((live.metadata, policy))
                 } else {
-                    let live = api.get_metadata(&object.name).await?;
+                    let live = self.read_metadata(&api, &object.name).await?;
                     Ok((live.metadata, None))
                 }
             };

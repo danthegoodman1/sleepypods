@@ -11,6 +11,7 @@ test-support = []
 [dependencies]
 bytes.workspace = true
 deadpool-postgres = "0.14.1"
+futures-util = { workspace = true, features = ["std"] }
 http-body.workspace = true
 k8s-openapi = { version = "0.28.0", features = ["v1_34"] }
 kube = { version = "4.0.0", default-features = false, features = ["client", "rustls-tls"] }

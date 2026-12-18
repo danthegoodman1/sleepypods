@@ -130,6 +130,69 @@ async fn ownership_reads_only_metadata_except_for_the_volume_reclaim_policy() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_stalled_metadata_read_can_be_overtaken_only_by_a_success() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for extra_succeeds in [true, false] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let service = service_fn(move |request: Request<kube::client::Body>| {
+            assert_eq!(request.method(), Method::GET);
+            let call = observed.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if call == 0 {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                } else if !extra_succeeds {
+                    return Ok::<_, Infallible>(not_found());
+                }
+                Ok(response(
+                    StatusCode::OK,
+                    json!({
+                        "apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
+                        "metadata":{"uid":"live","resourceVersion":call.to_string()}
+                    }),
+                ))
+            }
+        });
+        let client = KubeMaterializerClient::new(kube::Client::new(service, "apps"));
+        let start = tokio::time::Instant::now();
+        let crate::projection::ProjectionObjectInspection::Present(live) = client
+            .inspect_object(&plan().object_refs()[0])
+            .await
+            .unwrap()
+        else {
+            panic!("an extra GET cannot turn a live object into an absence")
+        };
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        if extra_succeeds {
+            assert_eq!(live.identity.resource_version, "1");
+            assert_eq!(start.elapsed(), Duration::from_millis(500));
+        } else {
+            assert_eq!(live.identity.resource_version, "0");
+            assert_eq!(start.elapsed(), Duration::from_secs(3));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_stalls_share_one_extra_get_and_keep_the_inspection_deadline() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let service = service_fn(move |_: Request<kube::client::Body>| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        std::future::pending::<Result<Response<Full<Bytes>>, Infallible>>()
+    });
+    let client = KubeMaterializerClient::new(kube::Client::new(service, "apps"));
+    let other = client.clone();
+    let object = &plan().object_refs()[0];
+    let start = tokio::time::Instant::now();
+    let (a, b) = tokio::join!(client.inspect_object(object), other.inspect_object(object));
+    assert!(a.is_err() && b.is_err());
+    assert_eq!(start.elapsed(), client.config.request_timeout);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
 /// A rendered Deployment or StatefulSet with one replica.
 fn rendered_workload(kind: WorkloadKind) -> KubernetesObject {
     let template = ManifestTemplate {
