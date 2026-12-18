@@ -87,6 +87,49 @@ async fn json_body(request: Request<kube::client::Body>) -> Value {
     serde_json::from_slice(&request.into_body().collect().await.unwrap().to_bytes()).unwrap()
 }
 
+#[tokio::test]
+async fn ownership_reads_only_metadata_except_for_the_volume_reclaim_policy() {
+    let service = service_fn(|request: Request<kube::client::Body>| async move {
+        let volume = request.uri().path().contains("/persistentvolumes/");
+        let metadata_only = request
+            .headers()
+            .get(http::header::ACCEPT)
+            .is_some_and(|value| value.to_str().unwrap().contains("PartialObjectMetadata"));
+        assert_eq!(metadata_only, !volume);
+        let mut body = json!({
+            "apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
+            "metadata":{"uid":"live","resourceVersion":"17","labels":{"app":"test"}}
+        });
+        if volume {
+            body["apiVersion"] = "v1".into();
+            body["kind"] = "PersistentVolume".into();
+            body["spec"] = json!({"persistentVolumeReclaimPolicy":"Retain"});
+        }
+        Ok::<_, Infallible>(response(StatusCode::OK, body))
+    });
+    let client = KubeMaterializerClient::new(kube::Client::new(service, "apps"));
+    for (kind, namespace, policy) in [
+        ("Secret", "apps", None),
+        ("PersistentVolume", "", Some("Retain")),
+    ] {
+        let object = crate::RenderedObjectRef {
+            api_version: "v1".into(),
+            kind: kind.into(),
+            namespace: namespace.into(),
+            name: "example".into(),
+        };
+        let crate::projection::ProjectionObjectInspection::Present(live) =
+            client.inspect_object(&object).await.unwrap()
+        else {
+            panic!("expected {kind} to be present")
+        };
+        assert_eq!(live.identity.uid, "live");
+        assert_eq!(live.identity.resource_version, "17");
+        assert_eq!(live.labels["app"], "test");
+        assert_eq!(live.persistent_volume_reclaim_policy.as_deref(), policy);
+    }
+}
+
 /// A rendered Deployment or StatefulSet with one replica.
 fn rendered_workload(kind: WorkloadKind) -> KubernetesObject {
     let template = ManifestTemplate {

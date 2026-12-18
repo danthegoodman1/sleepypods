@@ -350,31 +350,45 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
     ) -> KubernetesClientFuture<'a, KubernetesClientResult<ProjectionObjectInspection>> {
         Box::pin(async move {
             let api = self.dynamic_api(object)?;
-            match timeout(self.config.request_timeout, api.get(&object.name))
-                .await
-                .map_err(|_| KubernetesClientError::transient("Kubernetes inspection timed out"))?
-            {
-                Ok(live) => Ok(ProjectionObjectInspection::Present(LiveObjectMetadata {
-                    persistent_volume_reclaim_policy: live
+            // Only a PV needs a field outside metadata. In particular, avoid
+            // fetching Secret data to check ownership and resourceVersion.
+            let inspect = async {
+                if object.kind == "PersistentVolume" {
+                    let live = api.get(&object.name).await?;
+                    let policy = live
                         .data
                         .pointer("/spec/persistentVolumeReclaimPolicy")
                         .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned),
-                    identity: crate::projection::LiveObjectIdentity {
-                        uid: live.metadata.uid.ok_or_else(|| {
-                            KubernetesClientError::new("live Kubernetes object has no UID")
-                        })?,
-                        resource_version: live.metadata.resource_version.ok_or_else(|| {
-                            KubernetesClientError::new(
-                                "live Kubernetes object has no resourceVersion",
-                            )
-                        })?,
-                    },
-                    labels: live.metadata.labels.unwrap_or_default(),
-                    annotations: live.metadata.annotations.unwrap_or_default(),
-                    deleting: live.metadata.deletion_timestamp.is_some(),
-                    finalizers: live.metadata.finalizers.unwrap_or_default(),
-                })),
+                        .map(str::to_owned);
+                    Ok((live.metadata, policy))
+                } else {
+                    let live = api.get_metadata(&object.name).await?;
+                    Ok((live.metadata, None))
+                }
+            };
+            match timeout(self.config.request_timeout, inspect)
+                .await
+                .map_err(|_| KubernetesClientError::transient("Kubernetes inspection timed out"))?
+            {
+                Ok((metadata, persistent_volume_reclaim_policy)) => {
+                    Ok(ProjectionObjectInspection::Present(LiveObjectMetadata {
+                        persistent_volume_reclaim_policy,
+                        identity: crate::projection::LiveObjectIdentity {
+                            uid: metadata.uid.ok_or_else(|| {
+                                KubernetesClientError::new("live Kubernetes object has no UID")
+                            })?,
+                            resource_version: metadata.resource_version.ok_or_else(|| {
+                                KubernetesClientError::new(
+                                    "live Kubernetes object has no resourceVersion",
+                                )
+                            })?,
+                        },
+                        labels: metadata.labels.unwrap_or_default(),
+                        annotations: metadata.annotations.unwrap_or_default(),
+                        deleting: metadata.deletion_timestamp.is_some(),
+                        finalizers: metadata.finalizers.unwrap_or_default(),
+                    }))
+                }
                 Err(error) if is_not_found(&error) => Ok(ProjectionObjectInspection::Missing),
                 Err(error) => Err(kube_error(error)),
             }
