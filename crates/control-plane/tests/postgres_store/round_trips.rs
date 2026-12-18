@@ -61,7 +61,7 @@ const WAKE_BUDGET: u64 = 2;
 /// Round trips to publish a claimed wake's verified backend.
 const COMPLETION_BUDGET: u64 = 1;
 /// Round trips a sidecar's accepted idle report may take.
-const IDLE_BUDGET: u64 = 10;
+const IDLE_BUDGET: u64 = 3;
 /// Round trips the lease check around one Kubernetes mutation may take.
 const FENCING_BUDGET: u64 = 7;
 
