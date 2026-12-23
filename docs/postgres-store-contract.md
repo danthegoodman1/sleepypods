@@ -23,12 +23,15 @@ the rule set is empty. This is snapshot consistency, with no promise
 that a returned backend stays live after the query completes. The rule sets the
 control plane pushes to subscribed proxies carry every later change.
 
-Every write that can change a rule set records its changes in the route-change
-outbox as its transaction commits and calls `pg_notify` on a channel named for
-the store's schema. PostgreSQL delivers the notification at commit, so a
-rolled-back write wakes nobody. Each control-plane process holds one dedicated listening
-connection beside its pool and reads the outbox when notified; the outbox, read
-by revision, stays the record of what changed. `LISTEN` needs a session
+Every write that can change a rule set appends its changes to
+`route_changes_pending` in its own transaction, and the process that ran it
+wakes its dispatcher when the write returns. The dispatcher numbers the
+committed changes into the route-change outbox and calls `pg_notify` once per
+batch, on a channel named for the store's schema, which wakes every other
+replica. Each control-plane process holds one dedicated listening connection
+beside its pool and reads the outbox when notified; the outbox, read by
+revision, stays the record of what changed. Another replica's 250ms poll numbers
+the changes of a process that dies between its commit and its dispatch. `LISTEN` needs a session
 connection: behind a transaction-pooling proxy the listener hears nothing, and
 the 250ms outbox poll alone carries delivery.
 
@@ -207,8 +210,9 @@ seconds per point:
 | Revision numbered at commit | 68 | 332 | 27 | 214 |
 | Prepared statements and folded guards | 142 | 354 | 67 | 333 |
 
-Numbering at commit lets concurrent writers overlap; prepared statements and
-folded guards shorten each writer's cycle.
+Numbering at commit lets concurrent writers overlap up to their commits, which
+then flush one at a time. Prepared statements and folded guards shorten each
+writer's cycle.
 
 A separate before-and-after run compared `831204d` with `9499ea6` on
 PostgreSQL 17. Each value is the mean of two eight-second release runs,
@@ -223,6 +227,24 @@ It excludes Kubernetes and the reconciler's instance and work-status reads.
 
 Fewer round trips helped a single writer. With eight concurrent writers,
 throughput changed by at most 1.3% in these runs.
+
+Numbering changes in batches, outside the lifecycle transactions, lets
+throughput grow with the number of writers. The table gives medians of three
+alternating eight-second release runs per build, at 0.5 ms per round trip, on a
+disk that completes about 505 `fdatasync` calls per second. A local and a remote
+dispatcher read the history throughout. Push time runs from the start of a route
+creation to its delivery at the remote replica.
+
+| Store | 1 writer | 8 writers | 16 writers | 32 writers | 64 writers |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Transitions per second, numbered at commit | 114 | 322 | 320 | 319 | 312 |
+| Transitions per second, numbered in batches | 104 | 1,008 | 2,065 | 3,923 | 7,914 |
+| Median push time, numbered at commit | 12.5 ms | 25.7 ms | 54.7 ms | 135.2 ms | 184.6 ms |
+| Median push time, numbered in batches | 16.1 ms | 16.4 ms | 16.2 ms | 17.4 ms | 20.3 ms |
+
+An idle store pays about 4 ms more per push, for the numbering transaction's own
+flush. Each writer holds one connection, so `SLEEPYPODS_POSTGRES_MAX_CONNECTIONS`
+(default 16) bounds the concurrent writers of one replica.
 
 ## Store roles and automatic retries
 
@@ -351,18 +373,23 @@ and the documented liveness limitation.
 ## Runtime work and ordered notifications
 
 The store keeps durable next-attempt, failure and deadline diagnostics and a
-targeted route/lifecycle change history. Statement triggers collect bundled
-route creation, state transitions, completion, failure and deletion into one
-pending row per transaction. Lease-only changes produce no route events. A
-deferred constraint trigger runs once as the transaction commits: it takes the
-singleton revision row's lock, numbers the transaction's changes, writes them to
-the outbox and sends the notification. PostgreSQL makes a commit visible before
-it releases the commit's locks, so revisions become visible in commit order and
-a reader caught up to a cursor never misses a later revision. The lock is held
-only from the numbering to the end of the commit, so an open lifecycle
-transaction never stalls another writer; synchronous replication lengthens that
-window by the standby's acknowledgement. PostgreSQL sequences alone are
-insufficient because allocation is not commit order.
+targeted route/lifecycle change history. Statement triggers append bundled
+route creation, state transitions, completion, failure and deletion to
+`route_changes_pending`. Lease-only changes produce no route events.
+
+Lifecycle transactions take no shared lock, so PostgreSQL flushes concurrent
+commits as a group. A lock or a `NOTIFY` inside them would hold until the WAL
+flush finishes, or until the standby acknowledges under synchronous
+replication, and limit the whole store to one commit per flush.
+
+`number_route_changes` moves committed pending rows into the outbox in batches.
+It holds the singleton revision row's lock through its own commit, so revisions
+become visible in order and a reader caught up to a cursor never misses a later
+one. Within a batch, `change_id` sets the order: a write that waited for
+another's row lock draws its ID after that write commits, so dependent changes
+stay in order. Independent changes in one batch may be numbered in either order.
+A replica that finds the lock held reads what the outbox already has, and the
+holder's notification brings it back.
 
 All CP processes read independently; no single consumer deletes acknowledged
 records. Reads use one snapshot for revision, retained prefix and event page.

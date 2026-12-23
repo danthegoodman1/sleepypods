@@ -23,6 +23,119 @@ async fn postgres_runtime_ordered_notifications_and_retention() -> TestResult {
     result
 }
 
+/// Waits until no wake has arrived for 300 ms.
+async fn settle(signal: &tokio::sync::Notify) {
+    while tokio::time::timeout(Duration::from_millis(300), signal.notified())
+        .await
+        .is_ok()
+    {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_racing_readers_share_one_ordered_history() -> TestResult {
+    let Ok(base) = std::env::var("SLEEPYPODS_POSTGRES_URL") else {
+        return Ok(());
+    };
+    let schema = unique_schema_name();
+    let (admin, connection) = tokio_postgres::connect(&base, NoTls).await?;
+    let admin_task = tokio::spawn(connection);
+    admin
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await?;
+    let config = PostgresStoreConfig::new(connection_url_with_search_path(&base, &schema))?;
+    let result = racing_readers(&config).await;
+    admin
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await?;
+    admin_task.abort();
+    result
+}
+
+/// Every writer creates and deletes its own binding while three replicas race
+/// to number and read the changes in small pages.
+async fn racing_readers(config: &PostgresStoreConfig) -> TestResult {
+    const WRITERS: usize = 8;
+    const CYCLES: usize = 30;
+    const EVENTS: usize = WRITERS * CYCLES * 2;
+    let store = Arc::new(PostgresStore::connect(config).await?);
+    let class = workload_class("racing-readers", 1);
+    store
+        .create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone()))
+        .await?;
+    store
+        .create_instance(create_instance_request(
+            "racing",
+            class.reference.clone(),
+            vec![],
+        ))
+        .await?;
+    let start = store.load_route_change_revision().await?;
+
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let replica = PostgresStore::connect(config).await?;
+        readers.push(tokio::spawn(async move {
+            let (mut cursor, mut seen) = (start, Vec::new());
+            while seen.len() < EVENTS {
+                let batch = replica.load_route_changes(cursor, 7).await.unwrap();
+                assert!(!batch.reset, "a reader inside retention never resets");
+                assert_eq!(
+                    batch.cursor - cursor,
+                    batch.events.len() as u64,
+                    "revisions have no gaps"
+                );
+                cursor = batch.cursor;
+                seen.extend(batch.events);
+            }
+            seen
+        }));
+    }
+    let mut writers = tokio::task::JoinSet::new();
+    for writer in 0..WRITERS {
+        let store = store.clone();
+        writers.spawn(async move {
+            let id = format!("racing-{writer}");
+            for _ in 0..CYCLES {
+                store
+                    .create_route_binding(create_route_binding_request(
+                        &id,
+                        "racing",
+                        http_identity(&format!("{id}.example.test"), None),
+                    ))
+                    .await
+                    .unwrap();
+                assert!(store
+                    .delete_route_binding(DeleteRouteBindingRequest::new(
+                        RouteBindingId::new(id.clone()).unwrap(),
+                    ))
+                    .await
+                    .unwrap());
+            }
+        });
+    }
+    while let Some(writer) = writers.join_next().await {
+        writer?;
+    }
+    let mut histories = Vec::new();
+    for reader in readers {
+        histories.push(tokio::time::timeout(Duration::from_secs(20), reader).await??);
+    }
+    assert_eq!(histories[0].len(), EVENTS);
+    assert!(
+        histories.iter().all(|history| *history == histories[0]),
+        "every replica reads the same history"
+    );
+    for writer in 0..WRITERS {
+        let removed: Vec<bool> = histories[0]
+            .iter()
+            .filter(|event| event["route_binding_id"] == format!("racing-{writer}"))
+            .map(|event| event["removed"].as_bool().unwrap())
+            .collect();
+        assert_eq!(removed, [false, true].repeat(CYCLES), "writer {writer}");
+    }
+    Ok(())
+}
+
 async fn ordered_notifications(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResult {
     let class = workload_class("runtime-events", 1);
     pg.create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone()))
@@ -54,7 +167,7 @@ async fn ordered_notifications(pg: PostgresStore, config: &PostgresStoreConfig) 
     };
     // A transaction that has written and not committed holds nothing another
     // writer waits on. The later writer commits first and takes the earlier
-    // revision; the open transaction numbers its change when it commits.
+    // revision; the open transaction's change is numbered after it commits.
     let (mut first, connection) = tokio_postgres::connect(config.connection_url(), NoTls).await?;
     let first_task = tokio::spawn(connection);
     let tx = first.transaction().await?;
@@ -94,12 +207,26 @@ async fn ordered_notifications(pg: PostgresStore, config: &PostgresStoreConfig) 
         "rollback removes both state and intent"
     );
 
-    // The store pushes: a commit wakes the signal with no poll involved. The
-    // first wake is the listener reporting that its connection is ready.
-    let changed = store.route_change_signal();
+    // Delivery needs no poll: a store's own write wakes its dispatcher, and
+    // numbering that write wakes every other replica's. The first wake is the
+    // listener reporting that its connection is ready.
+    let replica = PostgresStore::connect(config).await?;
+    let (changed, remote) = (store.route_change_signal(), replica.route_change_signal());
+    for signal in [&changed, &remote] {
+        tokio::time::timeout(Duration::from_secs(5), signal.notified()).await?;
+        settle(signal).await;
+    }
+    store
+        .create_route_binding(create_route_binding_request(
+            "order-push",
+            "order-b",
+            http_identity("order-push.example.test", None),
+        ))
+        .await?;
     tokio::time::timeout(Duration::from_secs(5), changed.notified()).await?;
-    first.execute("UPDATE instances SET state = 'waking', generation = generation + 1 WHERE instance_id = 'order-b'", &[]).await?;
-    tokio::time::timeout(Duration::from_secs(5), changed.notified()).await?;
+    store.load_route_changes(committed.cursor, 1024).await?;
+    tokio::time::timeout(Duration::from_secs(5), remote.notified()).await?;
+    settle(&changed).await;
     let tx = first.transaction().await?;
     tx.execute("UPDATE instances SET state = 'failed', generation = generation + 1 WHERE instance_id = 'order-b'", &[]).await?;
     tx.rollback().await?;

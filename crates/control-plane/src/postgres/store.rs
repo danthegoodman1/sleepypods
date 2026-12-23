@@ -69,6 +69,18 @@ impl PostgresStore {
     ) -> StoreFuture<'a, StoreResult<T>> {
         Box::pin(operation)
     }
+
+    /// Wakes this process's route dispatcher when a write that can change
+    /// routes ends.
+    fn publishing<'a, T: Send + 'a>(
+        &'a self,
+        operation: StoreFuture<'a, StoreResult<T>>,
+    ) -> StoreFuture<'a, StoreResult<T>> {
+        Box::pin(async move {
+            let _publish = runtime_work::PublishOnDrop(&self.route_changes);
+            operation.await
+        })
+    }
 }
 
 impl LifecycleReads for PostgresStore {
@@ -111,7 +123,7 @@ impl WakeStore for PostgresStore {
         &self,
         request: AcceptWakeRequest,
     ) -> StoreFuture<'_, StoreResult<InstanceRecord>> {
-        self.repeated(move || lifecycle_ops::accept_wake(self, request.clone()))
+        self.publishing(self.repeated(move || lifecycle_ops::accept_wake(self, request.clone())))
     }
 }
 
@@ -122,7 +134,9 @@ impl SleepStore for PostgresStore {
         &self,
         request: BeginSleepRequest,
     ) -> StoreFuture<'_, StoreResult<BeginSleepResult>> {
-        self.repeated(move || materialization_ops::begin_sleep(self, request.clone()))
+        self.publishing(
+            self.repeated(move || materialization_ops::begin_sleep(self, request.clone())),
+        )
     }
 }
 
@@ -160,38 +174,40 @@ impl ReconcilerStore for PostgresStore {
         &self,
         request: CompleteWakeReconciliationRequest,
     ) -> StoreFuture<'_, StoreResult<CompleteWakeResult>> {
-        self.repeated(move || {
+        self.publishing(self.repeated(move || {
             materialization_ops::complete_wake_reconciliation(self, request.clone())
-        })
+        }))
     }
 
     fn finalize_sleep_reconciliation(
         &self,
         request: FinalizeSleepReconciliationRequest,
     ) -> StoreFuture<'_, StoreResult<FinalizeSleepResult>> {
-        self.repeated(move || {
+        self.publishing(self.repeated(move || {
             materialization_ops::finalize_sleep_reconciliation(self, request.clone())
-        })
+        }))
     }
 
     fn delete_materialization_reconciliation(
         &self,
         request: DeleteMaterializationReconciliationRequest,
     ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>> {
-        self.repeated(move || {
+        self.publishing(self.repeated(move || {
             materialization_ops::delete_materialization_reconciliation(self, request.clone())
-        })
+        }))
     }
 
     fn record_materialization_failure(
         &self,
         request: RecordMaterializationFailure,
     ) -> StoreFuture<'_, StoreResult<bool>> {
-        self.repeated(move || runtime_work::record_failure(self, request.clone()))
+        self.publishing(self.repeated(move || runtime_work::record_failure(self, request.clone())))
     }
 
     fn finalize_instance_deletions(&self, limit: usize) -> StoreFuture<'_, StoreResult<usize>> {
-        self.repeated(move || lifecycle_ops::finalize_instance_deletions(self, limit))
+        self.publishing(
+            self.repeated(move || lifecycle_ops::finalize_instance_deletions(self, limit)),
+        )
     }
 }
 
@@ -209,14 +225,16 @@ impl OperatorStore for PostgresStore {
         &self,
         request: CreateInstanceRequest,
     ) -> StoreFuture<'_, StoreResult<CreateInstanceResult>> {
-        self.once(instance_ops::create_instance(self, request))
+        self.publishing(self.once(instance_ops::create_instance(self, request)))
     }
 
     fn request_instance_deletion(
         &self,
         request: RequestInstanceDeletion,
     ) -> StoreFuture<'_, StoreResult<bool>> {
-        self.repeated(move || lifecycle_ops::request_instance_deletion(self, request.clone()))
+        self.publishing(
+            self.repeated(move || lifecycle_ops::request_instance_deletion(self, request.clone())),
+        )
     }
 
     /// Runs once: after a lost answer and a delete, a repeat would create the
@@ -225,7 +243,7 @@ impl OperatorStore for PostgresStore {
         &self,
         request: CreateRouteBindingRequest,
     ) -> StoreFuture<'_, StoreResult<RouteBindingRecord>> {
-        self.once(route_ops::create_route_binding(self, request))
+        self.publishing(self.once(route_ops::create_route_binding(self, request)))
     }
 
     fn get_route_binding(
@@ -241,7 +259,7 @@ impl OperatorStore for PostgresStore {
         &self,
         request: DeleteRouteBindingRequest,
     ) -> StoreFuture<'_, StoreResult<bool>> {
-        self.once(route_ops::delete_route_binding(self, request))
+        self.publishing(self.once(route_ops::delete_route_binding(self, request)))
     }
 
     fn load_materialization(
@@ -264,9 +282,9 @@ impl OperatorStore for PostgresStore {
         &self,
         request: ForceDeleteMaterializationRequest,
     ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>> {
-        self.once(materialization_ops::force_delete_materialization(
+        self.publishing(self.once(materialization_ops::force_delete_materialization(
             self, request,
-        ))
+        )))
     }
 
     /// Runs once: another owner may take the released key before a repeat.

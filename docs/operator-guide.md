@@ -826,15 +826,15 @@ its 60-second lease lasts; the next claim resumes the rest. Store sessions set
 keepalives (10 seconds idle, 5 seconds between probes, 3 probes), so a frozen
 or vanished session releases its row locks.
 
-Every semantic route/lifecycle write records change intent in its transaction,
-and the same trigger sends a PostgreSQL notification that is delivered at
-commit. Each control-plane process holds one dedicated listening connection and
+Every semantic route/lifecycle write records change intent in its transaction.
+The process that ran it then numbers the committed changes and notifies the
+other replicas. Each control-plane process holds one dedicated listening connection and
 reads the change history when notified, in batches of 1024; a 250ms poll covers
 a missed notification or a listening connection that is reconnecting. The
 dispatcher loads its cursor before any listener serves, so a subscription can
-never predate it. Each transaction numbers its changes as it commits, under one
-shared row lock held only while the commit completes, so changes become
-visible in commit order and an open transaction never stalls another writer.
+never predate it. Committed changes are numbered in batches under one row lock that lifecycle
+writers never take, so changes become visible in order and concurrent writers
+commit together.
 History retains at most 100000 records and maintenance removes an expired
 ten-minute prefix.
 
