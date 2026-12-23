@@ -6,6 +6,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    hash::{BuildHasher, RandomState},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -13,6 +14,7 @@ use std::{
     time::Instant,
 };
 
+use hashbrown::HashTable;
 use sleepypods_api::{HostRules, RouteKind};
 
 use crate::subscription::SubscriptionId;
@@ -72,24 +74,54 @@ impl HostKey {
     }
 }
 
-/// What request tasks read. Immutable once published.
+type Shard = HashTable<(HostKey, Arc<HostEntry>)>;
+
+/// Readers share the unchanged shards with the writer. The first write to a
+/// shard after publication copies just that shard, even for a batch of replies.
 #[derive(Clone, Debug, Default)]
 pub struct RouteSnapshot {
-    http: HashMap<Arc<str>, Arc<HostEntry>>,
-    sni: HashMap<Arc<str>, Arc<HostEntry>>,
+    hasher: RandomState,
+    shards: [Arc<Shard>; 32],
 }
 
 impl RouteSnapshot {
+    fn locate(&self, host: &str) -> (usize, u64) {
+        let hash = self.hasher.hash_one(host);
+        // Reuse the hash for the table, leaving its low bucket bits and
+        // high fingerprint bits independent of shard selection.
+        (((hash >> 32) as usize) % self.shards.len(), hash)
+    }
+
     pub fn get(&self, kind: RouteKind, host: &str) -> Option<&Arc<HostEntry>> {
-        match kind {
-            RouteKind::Http => self.http.get(host),
-            RouteKind::Sni => self.sni.get(host),
-        }
+        let (index, hash) = self.locate(host);
+        self.shards[index]
+            .find(hash, |(key, _)| key.kind == kind && &*key.host == host)
+            .map(|(_, entry)| entry)
+    }
+
+    fn insert(&mut self, key: HostKey, entry: Arc<HostEntry>) {
+        let (index, hash) = self.locate(&key.host);
+        Arc::make_mut(&mut self.shards[index])
+            .entry(
+                hash,
+                |(other, _)| *other == key,
+                |(other, _)| self.hasher.hash_one(&other.host),
+            )
+            .insert((key, entry));
+    }
+
+    fn remove(&mut self, key: &HostKey) -> Option<Arc<HostEntry>> {
+        let (index, hash) = self.locate(&key.host);
+        let occupied = Arc::make_mut(&mut self.shards[index])
+            .find_entry(hash, |(other, _)| other == key)
+            .ok()?;
+        let ((_, entry), _) = occupied.remove();
+        Some(entry)
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.http.len() + self.sni.len()
+        self.shards.iter().map(|shard| shard.len()).sum()
     }
 
     #[cfg(test)]
@@ -221,7 +253,7 @@ impl RouteTable {
             self.negative_order.insert(order, key.clone());
         }
         self.expiry.insert((expires_at, version), key.clone());
-        self.hosts_mut(key.kind).insert(key.host, entry);
+        self.snapshot.insert(key, entry);
         self.changed = true;
         while self.positive_order.len() > self.capacity {
             let oldest = self.oldest(true).expect("a rule set over capacity");
@@ -309,7 +341,7 @@ impl RouteTable {
                 order: entry.order,
                 used: AtomicBool::new(false),
             });
-            self.hosts_mut(key.kind).insert(key.host.clone(), carried);
+            self.snapshot.insert(key.clone(), carried);
             kept.push(key);
         }
         self.changed = true;
@@ -326,12 +358,12 @@ impl RouteTable {
 
     pub fn clear(&mut self) -> Displaced {
         let mut displaced = Displaced::default();
-        displaced
-            .entries
-            .extend(self.snapshot.http.drain().map(|(_, entry)| entry));
-        displaced
-            .entries
-            .extend(self.snapshot.sni.drain().map(|(_, entry)| entry));
+        for shard in &self.snapshot.shards {
+            displaced
+                .entries
+                .extend(shard.iter().map(|(_, entry)| entry.clone()));
+        }
+        self.snapshot = RouteSnapshot::default();
         self.by_subscription.clear();
         self.positive_order.clear();
         self.negative_order.clear();
@@ -350,7 +382,7 @@ impl RouteTable {
     }
 
     fn detach(&mut self, key: &HostKey) -> Option<Arc<HostEntry>> {
-        let entry = self.hosts_mut(key.kind).remove(&*key.host)?;
+        let entry = self.snapshot.remove(key)?;
         if let Some(id) = entry.subscription {
             self.by_subscription.remove(&id);
         }
@@ -362,13 +394,6 @@ impl RouteTable {
         self.expiry.remove(&(entry.expires_at, entry.version));
         self.changed = true;
         Some(entry)
-    }
-
-    fn hosts_mut(&mut self, kind: RouteKind) -> &mut HashMap<Arc<str>, Arc<HostEntry>> {
-        match kind {
-            RouteKind::Http => &mut self.snapshot.http,
-            RouteKind::Sni => &mut self.snapshot.sni,
-        }
     }
 }
 
