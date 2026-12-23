@@ -322,7 +322,7 @@ pub(crate) async fn load_materialization_operational_metrics(
 pub(crate) async fn claim_due_materializations(
     store: &PostgresStore,
     request: ClaimMaterializationsRequest,
-) -> StoreResult<Vec<MaterializationClaim>> {
+) -> StoreResult<Vec<StoreResult<MaterializationClaim>>> {
     validate_lease_owner(&request.owner)?;
     let limit = i64::try_from(request.limit)
         .map_err(|_| StoreError::invalid_argument("claim batch too large"))?;
@@ -373,24 +373,28 @@ pub(crate) async fn claim_due_materializations(
             ",
             &[&owner, &lease_ttl_millis, &state, &cluster_id, &namespace, &limit],).await?;
 
+    // The leases are already committed, so each row decodes on its own.
     // A row locked by READ COMMITTED may be newer than the instance in the
     // statement snapshot. A missing match asks the job to read it again.
-    rows.iter()
+    Ok(rows
+        .iter()
         .map(|row| {
             let waking_instance = row
                 .get::<_, Option<&str>>("instance_state")
-                // Defer a decode error to the single-instance read, so a bad
-                // instance cannot strand unrelated leases in this batch.
+                // Defer a decode error to the single-instance read.
                 .and_then(|state| instance_from_row_with_state(row, state).ok());
             Ok(MaterializationClaim {
-                record: materialization_from_row(row)?,
+                record: materialization_from_row(row).map_err(|error| {
+                    let id: &str = row.get("materialization_id");
+                    StoreError::internal(format!("claimed materialization {id:?}: {error}"))
+                })?,
                 operation_remaining: Duration::from_millis(
                     row.get::<_, i64>("operation_remaining_millis") as u64,
                 ),
                 waking_instance,
             })
         })
-        .collect()
+        .collect())
 }
 
 pub(crate) async fn renew_materialization_reconciliation_lease(

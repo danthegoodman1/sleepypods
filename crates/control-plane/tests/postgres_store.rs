@@ -54,8 +54,10 @@ async fn claim_next(
             lease_ttl,
             1,
         ))
-        .await
-        .map(|mut rows| rows.pop().map(|claim| claim.record))
+        .await?
+        .pop()
+        .map(|claim| claim.map(|claim| claim.record))
+        .transpose()
 }
 
 /// A wake of the Cold or Failed `instance` into `target`, whose projection
@@ -3728,7 +3730,7 @@ async fn postgres_migrations_apply_atomically_once_and_fail_closed() -> TestResu
         let store = PostgresStore::connect(&config).await?;
         store.run_migrations().await?;
         raw.execute(
-            "UPDATE control_plane_schema_migrations SET name = 'baseline-managed-backends' WHERE version = 1",
+            "UPDATE control_plane_schema_migrations SET name = 'baseline-bounded-keys' WHERE version = 1",
             &[],
         )
         .await?;

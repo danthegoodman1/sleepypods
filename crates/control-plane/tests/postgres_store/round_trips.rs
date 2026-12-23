@@ -239,6 +239,7 @@ async fn postgres_claims_a_burst_in_one_round_trip() -> TestResult {
         let claims = rows?;
         assert_eq!(claims.len(), 35);
         for claim in claims {
+            let claim = claim?;
             let instance = claim
                 .waking_instance
                 .ok_or("claim requires a follow-up read")?;

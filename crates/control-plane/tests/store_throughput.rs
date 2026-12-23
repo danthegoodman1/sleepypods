@@ -152,9 +152,26 @@ async fn measure(base: &str, schema: &str, duration: Duration) -> TestResult {
         let count = transitions.load(Ordering::SeqCst);
         let writes = probe.await??;
         sleep(Duration::from_millis(700)).await;
+        // Both replicas owe every probe, so a slow one gets time to finish.
+        let delivered = tokio::time::timeout(Duration::from_secs(10), async {
+            while [&local_lag, &remote_lag]
+                .iter()
+                .any(|lag| lag.lock().unwrap().len() < writes.len())
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         for dispatcher in dispatchers {
             dispatcher.abort();
+            let stopped = dispatcher
+                .await
+                .expect_err("a dispatcher runs until aborted");
+            if !stopped.is_cancelled() {
+                return Err(stopped.into());
+            }
         }
+        delivered.map_err(|_| "a dispatcher missed a probe")?;
         eprintln!(
             "{writers} writers, {} ms per round trip: {count} transitions in {elapsed:.1} s, {:.0} per second",
             latency.as_secs_f64() * 1000.0,
@@ -333,6 +350,6 @@ async fn claim(
         ))
         .await?
         .pop()
-        .ok_or("no row is due")?
+        .ok_or("no row is due")??
         .record)
 }

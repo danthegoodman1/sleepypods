@@ -300,7 +300,9 @@ CREATE TABLE route_change_outbox (
 -- so change_id orders dependent changes.
 CREATE TABLE route_changes_pending (
     change_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    payloads jsonb NOT NULL
+    payloads jsonb NOT NULL,
+    -- Sizes a numbering batch without reading the payloads.
+    changes integer NOT NULL GENERATED ALWAYS AS (jsonb_array_length(payloads)) STORED
 );
 CREATE FUNCTION record_route_changes() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
@@ -327,18 +329,23 @@ BEGIN
     INSERT INTO route_changes_pending (payloads) VALUES (payloads);
     RETURN NULL;
 END $$;
--- Moves every committed pending change into the outbox under the next
+-- Moves the oldest committed pending changes into the outbox under the next
 -- revisions, for a reader about to read `page` changes after `reader_cursor`.
 -- A reader with a full page waiting reads that first. The revision row's lock
 -- admits one caller; the others return at once, and the notification that
 -- follows the holder's commit brings them back for anything it left.
+-- A call stops at the first pending row that reaches `batch` changes, so a
+-- backlog of any size drains across short transactions. Rows left behind imply
+-- at least `batch` numbered changes; that exceeds any page, so the caller's
+-- full page brings it back for the rest.
 -- The planner has no statistics for the pending rows and overestimates their
 -- cost enough to compile the query, which takes longer than running it.
 CREATE FUNCTION number_route_changes(reader_cursor bigint, page bigint) RETURNS void
 LANGUAGE plpgsql SET jit = off AS $$
 DECLARE
+    batch CONSTANT bigint := 10000;
     last_revision bigint;
-    changes bigint;
+    numbered bigint;
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM route_changes_pending)
         OR EXISTS (SELECT 1 FROM route_change_revision WHERE revision - reader_cursor >= page) THEN
@@ -347,14 +354,22 @@ BEGIN
     SELECT revision INTO last_revision FROM route_change_revision WHERE singleton
         FOR UPDATE SKIP LOCKED;
     IF NOT FOUND THEN RETURN; END IF;
-    WITH taken AS (DELETE FROM route_changes_pending RETURNING change_id, payloads)
+    WITH oldest AS (
+        SELECT change_id, changes FROM route_changes_pending ORDER BY change_id LIMIT batch
+    ), sized AS (
+        SELECT change_id, sum(changes) OVER (ORDER BY change_id) - changes AS preceding FROM oldest
+    ), taken AS (
+        DELETE FROM route_changes_pending
+        WHERE change_id <= (SELECT max(change_id) FROM sized WHERE preceding < batch)
+        RETURNING change_id, payloads
+    )
     INSERT INTO route_change_outbox (revision, payload)
         SELECT last_revision + row_number() OVER (ORDER BY change_id, ordinality), value
         FROM taken, jsonb_array_elements(taken.payloads) WITH ORDINALITY;
-    GET DIAGNOSTICS changes = ROW_COUNT;
-    IF changes = 0 THEN RETURN; END IF;
-    UPDATE route_change_revision SET revision = last_revision + changes WHERE singleton;
-    DELETE FROM route_change_outbox WHERE revision <= last_revision + changes - 100000;
+    GET DIAGNOSTICS numbered = ROW_COUNT;
+    IF numbered = 0 THEN RETURN; END IF;
+    UPDATE route_change_revision SET revision = last_revision + numbered WHERE singleton;
+    DELETE FROM route_change_outbox WHERE revision <= last_revision + numbered - 100000;
     -- Wakes every other replica's dispatcher. PostgreSQL holds a database-wide
     -- lock from a NOTIFY to the end of its commit, so this belongs here, once
     -- per batch, and stays out of the writers' transactions. The channel is

@@ -305,6 +305,7 @@ async fn postgres_claim_next_takes_the_due_row_of_one_state() -> TestResult {
         let (left, right) = tokio::join!(batch("left", 2), batch("right", 2));
         for (owner, claims) in [("left", left?), ("right", right?)] {
             assert_eq!(claims.len(), 2);
+            let claims = claims.into_iter().collect::<Result<Vec<_>, _>>()?;
             assert!(claims[0].record.instance_id > claims[1].record.instance_id);
             for claim in claims {
                 let row = claim.record;
@@ -319,11 +320,43 @@ async fn postgres_claim_next_takes_the_due_row_of_one_state() -> TestResult {
                 assert_eq!(lease.attempt, 1);
             }
         }
-        let last = batch("last", 2).await?;
+        let mut last = batch("last", 2).await?;
         assert_eq!(last.len(), 1);
-        assert_eq!(last[0].record.instance_id.as_str(), "claim-r0");
-        assert!(expected.remove(&last[0].record.id));
+        let last = last.remove(0)?.record;
+        assert_eq!(last.instance_id.as_str(), "claim-r0");
+        assert!(expected.remove(&last.id));
         assert!(expected.is_empty());
+
+        // An unreadable row fails in its own place and names itself.
+        let mixed = target("claim-mixed");
+        for index in 0..4 {
+            let row = accepted(&store, &class, &mixed, &format!("claim-m{index}")).await?;
+            schedule_at(&raw, row.id.as_str(), index).await?;
+        }
+        raw.execute(
+            "UPDATE materializations SET backend_uri = 'http://mixed.apps:80', backend_address = 'unreadable' WHERE instance_id = 'claim-m1'",
+            &[],
+        )
+        .await?;
+        let claims = store
+            .claim_due_materializations(ClaimMaterializationsRequest::new(
+                MaterializationState::Pending,
+                mixed,
+                "mixed",
+                LEASE,
+                8,
+            ))
+            .await?;
+        let outcomes: Vec<_> = claims
+            .iter()
+            .map(|claim| match claim {
+                Ok(claim) => claim.record.instance_id.to_string(),
+                Err(error) => error.to_string(),
+            })
+            .collect();
+        assert_eq!(outcomes.len(), 4);
+        assert_eq!([&outcomes[0], &outcomes[2], &outcomes[3]], ["claim-m0", "claim-m2", "claim-m3"]);
+        assert!(outcomes[1].contains("claim-m1"), "{}", outcomes[1]);
 
         // Wakes and cleanup claim independently: a cleanup backlog of any size
         // leaves a wake claimable.

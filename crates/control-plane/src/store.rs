@@ -96,11 +96,12 @@ pub trait SleepStore: LifecycleReads {
 /// What the reconciler drives lifecycle work through: claims, leases, and the
 /// fenced completions and failures of claimed work.
 pub trait ReconcilerStore: LifecycleReads {
-    /// Lease up to the requested number of eligible rows in schedule order.
+    /// Lease up to the requested number of eligible rows in schedule order. A
+    /// leased row the store cannot decode is an error in its own place.
     fn claim_due_materializations(
         &self,
         request: ClaimMaterializationsRequest,
-    ) -> StoreFuture<'_, StoreResult<Vec<MaterializationClaim>>>;
+    ) -> StoreFuture<'_, StoreResult<Vec<StoreResult<MaterializationClaim>>>>;
 
     fn renew_materialization_reconciliation_lease(
         &self,

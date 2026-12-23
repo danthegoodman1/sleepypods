@@ -136,6 +136,52 @@ async fn racing_readers(config: &PostgresStoreConfig) -> TestResult {
     Ok(())
 }
 
+/// A backlog drains in bounded transactions, in order and without gaps. One
+/// statement's changes stay together however many there are.
+#[tokio::test]
+async fn postgres_a_backlog_is_numbered_in_bounded_batches() -> TestResult {
+    super::lifecycle_recovery::with_store(|store, raw| async move {
+        const BATCH: i64 = 10_000;
+        let start = store.load_route_change_revision().await?;
+        // 12,000 statements of one change, one of 15,000, then 3,000 of one.
+        raw.batch_execute(
+            "INSERT INTO route_changes_pending (payloads)
+                SELECT jsonb_build_array(jsonb_build_object('n', n)) FROM generate_series(1, 12000) n ORDER BY n;
+             INSERT INTO route_changes_pending (payloads)
+                SELECT jsonb_agg(jsonb_build_object('n', n) ORDER BY n) FROM generate_series(12001, 27000) n;
+             INSERT INTO route_changes_pending (payloads)
+                SELECT jsonb_build_array(jsonb_build_object('n', n)) FROM generate_series(27001, 30000) n ORDER BY n;",
+        )
+        .await?;
+        let mut cursor = start;
+        let mut seen = Vec::new();
+        let mut batches = Vec::new();
+        loop {
+            let batch = store.load_route_changes(cursor, 1024).await?;
+            assert!(!batch.reset);
+            assert_eq!(batch.cursor - cursor, batch.events.len() as u64);
+            cursor = batch.cursor;
+            seen.extend(batch.events.iter().map(|event| event["n"].as_i64().unwrap()));
+            let numbered = raw
+                .query_one("SELECT revision FROM route_change_revision", &[])
+                .await?
+                .get::<_, i64>(0)
+                - start as i64;
+            if batches.last() != Some(&numbered) {
+                batches.push(numbered);
+            }
+            // The dispatcher stops here, so nothing may be left behind.
+            if batch.events.len() < 1024 {
+                break;
+            }
+        }
+        assert!(seen.into_iter().eq(1..=30_000), "order survives batching");
+        assert_eq!(batches, [BATCH, 27_000, 30_000]);
+        Ok(())
+    })
+    .await
+}
+
 async fn ordered_notifications(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResult {
     let class = workload_class("runtime-events", 1);
     pg.create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone()))
@@ -285,6 +331,7 @@ async fn ordered_notifications(pg: PostgresStore, config: &PostgresStoreConfig) 
     for state in ["failed", "cold", "waking"] {
         first.execute("UPDATE instances SET state = $1, generation = generation + 1 WHERE instance_id = 'order-b'", &[&state]).await?;
     }
+    assert_eq!(store.load_route_change_revision().await?, before + 3);
     first
         .execute(
             "UPDATE route_change_outbox SET created_at_unix_millis = 0 WHERE revision <> $1",

@@ -46,14 +46,14 @@ The lifecycle driver remains responsible for proving cleanup before it commits
 Deleted or clears refs/keys. Reservation constraints do not establish Kubernetes
 absence on their own.
 
-The `baseline-bounded-keys` schema indexes the SHA-256 digest of each
+The schema indexes the SHA-256 digest of each
 canonical route identity and four consecutive SHA-256 digests for the
 cluster, namespace, key name and value of each logical reservation.
 Their index sizes are independent of text compression. The original fields
 remain authoritative for repeated creates, conflict attribution and release.
 A digest collision between distinct values refuses the second write without
-identifying it as a repeat or reporting an unrelated owner. The migration
-check rejects previous baselines. See the [input limits](operator-guide.md).
+identifying it as a repeat or reporting an unrelated owner. See the
+[input limits](operator-guide.md).
 
 ## Clock ownership
 
@@ -160,6 +160,9 @@ time and the matching Waking instance. A full batch of 35 wakes avoids 70
 individual reads. If the statement snapshot lacks the matching generation,
 the worker reads that instance again before deciding whether to clean up.
 Jobs start as soon as the statement returns, even for a partial batch.
+A leased row the store cannot decode is reported as a failed attempt under its
+own ID, and the rest of the batch starts. It comes due again when its lease
+expires.
 
 On a local PostgreSQL 17 instance, claiming 35 already accepted wakes took
 the following median times in release builds. Each cell covers 39 warm
@@ -390,6 +393,12 @@ another's row lock draws its ID after that write commits, so dependent changes
 stay in order. Independent changes in one batch may be numbered in either order.
 A replica that finds the lock held reads what the outbox already has, and the
 holder's notification brings it back.
+
+One transaction numbers the oldest pending rows up to the first that brings it
+to 10,000 changes, so a backlog of any size drains in steps far shorter than
+the statement timeout. A row holds one statement's changes and is numbered
+whole. The dispatcher continues until it reads a partial page, which means that
+no backlog remains.
 
 All CP processes read independently; no single consumer deletes acknowledged
 records. Reads use one snapshot for revision, retained prefix and event page.

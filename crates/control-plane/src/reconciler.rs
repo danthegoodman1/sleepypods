@@ -392,8 +392,17 @@ where
                         batch,
                     ))
                     .await?;
-                let count = claims.len();
+                let leased = claims.len();
                 for claimed in claims {
+                    let claimed = match claimed {
+                        Ok(claimed) => claimed,
+                        // The row comes due again when its lease expires.
+                        Err(error) => {
+                            self.record_failed_attempt(&error.to_string());
+                            continue;
+                        }
+                    };
+                    available -= 1;
                     self.record_claim(state);
                     let mut job = self.clone();
                     // Cancellation belongs to this claimed job, never its siblings.
@@ -405,10 +414,9 @@ where
                     });
                     active.insert(handle.id(), state);
                 }
-                if count < batch {
+                if leased < batch {
                     break;
                 }
-                available -= count;
             }
         }
         Ok(())

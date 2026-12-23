@@ -197,6 +197,8 @@ struct Row {
     deadline: Option<Instant>,
     failure_count: u32,
     parked: bool,
+    /// Claims lease the row but cannot decode it.
+    unreadable: bool,
 }
 
 #[derive(Default)]
@@ -322,6 +324,7 @@ fn new_row(record: &MaterializationRecord) -> Row {
         deadline: None,
         failure_count: 0,
         parked: false,
+        unreadable: false,
     }
 }
 
@@ -378,7 +381,7 @@ impl ReconcilerStore for FakeStore {
     fn claim_due_materializations<'a>(
         &'a self,
         request: ClaimMaterializationsRequest,
-    ) -> StoreFuture<'a, StoreResult<Vec<MaterializationClaim>>> {
+    ) -> StoreFuture<'a, StoreResult<Vec<StoreResult<MaterializationClaim>>>> {
         Box::pin(async move {
             let delay = self.state().claim_time;
             if let Some(t) = delay {
@@ -416,7 +419,11 @@ impl ReconcilerStore for FakeStore {
                     expires_at: std::time::SystemTime::now() + request.lease_ttl,
                     attempt,
                 });
-                claims.push(MaterializationClaim {
+                if row.unreadable {
+                    claims.push(Err(StoreError::internal("injected unreadable row")));
+                    continue;
+                }
+                claims.push(Ok(MaterializationClaim {
                     record: row.record.clone(),
                     operation_remaining: row
                         .deadline
@@ -424,7 +431,7 @@ impl ReconcilerStore for FakeStore {
                             deadline.saturating_duration_since(now)
                         }),
                     waking_instance: None,
-                });
+                }));
             }
             state.claims += claims.len();
             Ok(claims)
@@ -1221,6 +1228,42 @@ async fn never_ready_instances_leave_a_healthy_wake_within_the_bound() {
         .await;
     assert!(store.state().running_at["healthy"] - asked <= POD_START + WAKE_BOUND);
     assert_eq!(store.instance_state("stuck-0"), InstanceState::Waking);
+    harness.stop().await.expect("clean shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_row_leaves_the_rest_of_its_batch_running() {
+    let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    let ids: Vec<_> = (0..5).map(|index| format!("tenant-{index}")).collect();
+    for id in &ids {
+        let record = store.add_wake(id);
+        let mut state = store.state();
+        let row = state.rows.get_mut(record.id.as_str()).expect("added row");
+        row.unreadable = id == "tenant-2";
+    }
+    let harness = start(&store, &cluster);
+
+    harness
+        .until(POD_START + WAKE_BOUND, "the readable wakes", |h| {
+            ids.iter()
+                .filter(|id| h.store.instance_state(id) == InstanceState::Running)
+                .count()
+                == 4
+        })
+        .await;
+    assert_eq!(store.instance_state("tenant-2"), InstanceState::Waking);
+    assert_eq!(
+        harness
+            .metric(RUNTIME_MATERIALIZATION_FAILURES_TOTAL.name())
+            .len(),
+        1,
+        "the unreadable row is reported once per lease"
+    );
+    assert_eq!(
+        harness.metric(RECONCILER_CLAIMS_TOTAL.name()).len(),
+        4,
+        "only started work counts as claimed"
+    );
     harness.stop().await.expect("clean shutdown");
 }
 

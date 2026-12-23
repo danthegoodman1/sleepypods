@@ -609,7 +609,7 @@ impl ReconcilerStore for TestStore {
     fn claim_due_materializations<'a>(
         &'a self,
         request: ClaimMaterializationsRequest,
-    ) -> StoreFuture<'a, StoreResult<Vec<MaterializationClaim>>> {
+    ) -> StoreFuture<'a, StoreResult<Vec<StoreResult<MaterializationClaim>>>> {
         Box::pin(async move {
             let mut records = self.materializations.lock().unwrap();
             // A store compares stored expiry against its own clock.
@@ -642,11 +642,11 @@ impl ReconcilerStore for TestStore {
                     expires_at: now + request.lease_ttl,
                     attempt,
                 });
-                claims.push(MaterializationClaim {
+                claims.push(Ok(MaterializationClaim {
                     record: record.clone(),
                     operation_remaining: Duration::from_secs(600),
                     waking_instance: None,
-                });
+                }));
             }
             Ok(claims)
         })
@@ -1334,7 +1334,7 @@ pub async fn lifecycle_conformance(store: &dyn ControlPlaneStore) -> StoreResult
             ))
             .await?
             .pop()
-            .expect("a row is due")
+            .expect("a row is due")?
             .record)
     }
     let class = workload_class();

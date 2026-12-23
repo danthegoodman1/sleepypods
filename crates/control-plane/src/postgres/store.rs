@@ -146,7 +146,7 @@ impl ReconcilerStore for PostgresStore {
     fn claim_due_materializations(
         &self,
         request: ClaimMaterializationsRequest,
-    ) -> StoreFuture<'_, StoreResult<Vec<MaterializationClaim>>> {
+    ) -> StoreFuture<'_, StoreResult<Vec<StoreResult<MaterializationClaim>>>> {
         self.once(materialization_ops::claim_due_materializations(
             self, request,
         ))

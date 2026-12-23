@@ -828,13 +828,13 @@ or vanished session releases its row locks.
 
 Every semantic route/lifecycle write records change intent in its transaction.
 The process that ran it then numbers the committed changes and notifies the
-other replicas. Each control-plane process holds one dedicated listening connection and
-reads the change history when notified, in batches of 1024; a 250ms poll covers
-a missed notification or a listening connection that is reconnecting. The
-dispatcher loads its cursor before any listener serves, so a subscription can
-never predate it. Committed changes are numbered in batches under one row lock that lifecycle
-writers never take, so changes become visible in order and concurrent writers
-commit together.
+other replicas. Each control-plane process holds one dedicated listening
+connection and reads the change history when notified, in batches of 1024; a
+250ms poll covers a missed notification or a listening connection that is
+reconnecting. The dispatcher loads its cursor before any listener serves, so a
+subscription can never predate it. Committed changes are numbered in batches of
+about 10000 under one row lock that lifecycle writers never take, so changes
+become visible in order and concurrent writers commit together.
 History retains at most 100000 records and maintenance removes an expired
 ten-minute prefix.
 
