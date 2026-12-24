@@ -31,13 +31,19 @@ pub(crate) struct RouteBindingRow {
     pub identity: RouteIdentity,
 }
 
+/// A JSONB column. PostgreSQL stores numbers `serde_json` refuses, such as
+/// `1e400`, so reading one can fail.
+fn json_column(row: &Row, column: &str) -> StoreResult<Value> {
+    row.try_get(column).map_err(invalid_stored_data)
+}
+
 pub(crate) fn workload_class_version_from_row(row: &Row) -> StoreResult<WorkloadClassVersion> {
     let class_id: String = row.get("class_id");
     let version: i64 = row.get("version");
-    let template: Value = row.get("manifest_template");
-    let value_schema: Value = row.get("value_schema");
-    let sleep_policy: Value = row.get("sleep_policy");
-    let exclusivity_keys: Value = row.get("exclusivity_keys");
+    let template = json_column(row, "manifest_template")?;
+    let value_schema = json_column(row, "value_schema")?;
+    let sleep_policy = json_column(row, "sleep_policy")?;
+    let exclusivity_keys = json_column(row, "exclusivity_keys")?;
 
     Ok(WorkloadClassVersion {
         reference: WorkloadClassVersionRef {
@@ -60,7 +66,7 @@ pub(super) fn instance_from_row_with_state(row: &Row, state: &str) -> StoreResul
     let instance_id: String = row.get("instance_id");
     let workload_class_id: String = row.get("workload_class_id");
     let workload_class_version: i64 = row.get("workload_class_version");
-    let values: Value = row.get("values");
+    let values = json_column(row, "values")?;
     let generation: i64 = row.get("generation");
 
     Ok(InstanceRecord {
@@ -132,8 +138,8 @@ pub(crate) fn materialization_from_row(row: &Row) -> StoreResult<Materialization
     let state: String = row.get("state");
     let backend_uri: Option<String> = row.get("backend_uri");
     let backend_address: Option<String> = row.get("backend_address");
-    let rendered_objects: Value = row.get("rendered_objects");
-    let exclusivity_keys: Value = row.get("exclusivity_keys");
+    let rendered_objects = json_column(row, "rendered_objects")?;
+    let exclusivity_keys = json_column(row, "exclusivity_keys")?;
     let reconcile_owner: Option<String> = row.get("reconcile_owner");
     let reconcile_lease_expires_at_unix_millis: Option<i64> =
         row.get("reconcile_lease_expires_at_unix_millis");

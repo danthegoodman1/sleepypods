@@ -420,6 +420,7 @@ impl ReconcilerStore for FakeStore {
                     attempt,
                 });
                 if row.unreadable {
+                    row.next_attempt = now + request.lease_ttl;
                     claims.push(Err(StoreError::internal("injected unreadable row")));
                     continue;
                 }
@@ -1264,6 +1265,94 @@ async fn an_unreadable_row_leaves_the_rest_of_its_batch_running() {
         4,
         "only started work counts as claimed"
     );
+    harness.stop().await.expect("clean shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreadable_rows_count_toward_the_scan_limit() {
+    let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    // One lease term covers fewer claims than there are unreadable rows, so
+    // the earliest leases expire before the backlog ends.
+    store.state().claim_time = Some(Duration::from_secs(1));
+    let config = MaterializationReconcilerConfig {
+        wake_limit: 1,
+        ..config()
+    };
+    add_unreadable_backlog(&store, &config);
+    cluster.materialize(&store.add_sleep("idle"));
+    let harness = start_with(&store, &cluster, config);
+
+    harness
+        .until(POD_STOP + WAKE_BOUND, "the sleep", |h| {
+            h.store.state().cold_at.contains_key("idle")
+        })
+        .await;
+    tokio::time::timeout(WAKE_BOUND, harness.stop())
+        .await
+        .expect("shutdown waits for one scan at most")
+        .expect("clean shutdown");
+}
+
+/// One more unreadable wake than a lease has seconds, then a readable one.
+fn add_unreadable_backlog(store: &FakeStore, config: &MaterializationReconcilerConfig) -> u32 {
+    let rows = config.lease_ttl.as_secs() as u32 + 1;
+    for index in 0..rows {
+        let record = store.add_wake(&format!("unreadable-{index}"));
+        let mut state = store.state();
+        let row = state.rows.get_mut(record.id.as_str()).expect("added row");
+        row.unreadable = true;
+    }
+    // Rows of one time claim in ID order.
+    store.add_wake("waiting");
+    rows
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_scan_spent_on_unreadable_rows_repeats_at_once() {
+    let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    let config = MaterializationReconcilerConfig {
+        wake_limit: 1,
+        ..config()
+    };
+    let interval = config.interval;
+    let rows = add_unreadable_backlog(&store, &config) as usize;
+    store.state().pending_deletions = rows * DELETION_BATCH;
+    let harness = start_with(&store, &cluster, config);
+
+    harness
+        .until(POD_START + WAKE_BOUND, "the waiting wake", |h| {
+            h.store.instance_state("waiting") == InstanceState::Running
+        })
+        .await;
+    let elapsed = harness.started.elapsed();
+    let finalized = rows - store.state().pending_deletions / DELETION_BATCH;
+    assert!(
+        finalized <= 1 + (elapsed.as_millis() / interval.as_millis()) as usize,
+        "{finalized} deletion passes in {elapsed:?}"
+    );
+    harness.stop().await.expect("clean shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreadable_rows_let_waiting_work_pass() {
+    let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    // The oldest leases expire before scans of one row reach the last wake.
+    let claim_time = Duration::from_secs(1);
+    store.state().claim_time = Some(claim_time);
+    let config = MaterializationReconcilerConfig {
+        wake_limit: 1,
+        ..config()
+    };
+    let rows = add_unreadable_backlog(&store, &config);
+    let harness = start_with(&store, &cluster, config);
+
+    // Each scan claims wakes and cleanups once.
+    let one_pass = 2 * claim_time * rows;
+    harness
+        .until(one_pass + POD_START + WAKE_BOUND, "the waiting wake", |h| {
+            h.store.instance_state("waiting") == InstanceState::Running
+        })
+        .await;
     harness.stop().await.expect("clean shutdown");
 }
 

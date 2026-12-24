@@ -97,7 +97,8 @@ pub trait SleepStore: LifecycleReads {
 /// fenced completions and failures of claimed work.
 pub trait ReconcilerStore: LifecycleReads {
     /// Lease up to the requested number of eligible rows in schedule order. A
-    /// leased row the store cannot decode is an error in its own place.
+    /// leased row the store cannot decode is an error in its own place. It comes
+    /// due again when its lease expires, behind the work already waiting.
     fn claim_due_materializations(
         &self,
         request: ClaimMaterializationsRequest,

@@ -327,15 +327,18 @@ async fn postgres_claim_next_takes_the_due_row_of_one_state() -> TestResult {
         assert!(expected.remove(&last.id));
         assert!(expected.is_empty());
 
-        // An unreadable row fails in its own place and names itself.
+        // An unreadable row fails in its own place and names itself. JSONB
+        // holds numbers, such as 1e400, that the store cannot read.
         let mixed = target("claim-mixed");
-        for index in 0..4 {
+        for index in 0..6 {
             let row = accepted(&store, &class, &mixed, &format!("claim-m{index}")).await?;
             schedule_at(&raw, row.id.as_str(), index).await?;
         }
-        raw.execute(
-            "UPDATE materializations SET backend_uri = 'http://mixed.apps:80', backend_address = 'unreadable' WHERE instance_id = 'claim-m1'",
-            &[],
+        raw.batch_execute(
+            r#"UPDATE materializations SET backend_uri = 'http://mixed.apps:80', backend_address = 'unreadable' WHERE instance_id = 'claim-m1';
+            UPDATE materializations SET exclusivity_keys = '[{"name":"k","value":"v","x":1e400}]' WHERE instance_id = 'claim-m2';
+            UPDATE materializations SET rendered_objects = '[{"api_version":"v1","kind":"Service","namespace":"apps","name":"n","x":1e400}]' WHERE instance_id = 'claim-m3';
+            UPDATE instances SET values = '{"x":1e400}' WHERE instance_id = 'claim-m4';"#,
         )
         .await?;
         let claims = store
@@ -347,16 +350,51 @@ async fn postgres_claim_next_takes_the_due_row_of_one_state() -> TestResult {
                 8,
             ))
             .await?;
-        let outcomes: Vec<_> = claims
-            .iter()
-            .map(|claim| match claim {
-                Ok(claim) => claim.record.instance_id.to_string(),
-                Err(error) => error.to_string(),
-            })
-            .collect();
-        assert_eq!(outcomes.len(), 4);
-        assert_eq!([&outcomes[0], &outcomes[2], &outcomes[3]], ["claim-m0", "claim-m2", "claim-m3"]);
-        assert!(outcomes[1].contains("claim-m1"), "{}", outcomes[1]);
+        assert_eq!(claims.len(), 6);
+        for (index, claimed) in claims.into_iter().enumerate() {
+            let id = format!("claim-m{index}");
+            match claimed {
+                Ok(claim) => {
+                    assert!([0, 4, 5].contains(&index), "{id} is unreadable");
+                    assert_eq!(claim.record.instance_id.as_str(), id);
+                    // The job reads an unreadable instance again and fails there.
+                    assert_eq!(claim.waking_instance.is_some(), index != 4);
+                }
+                Err(error) => {
+                    assert!([1, 2, 3].contains(&index), "{id}: {error}");
+                    assert!(error.to_string().contains(&id), "{error}");
+                }
+            }
+        }
+        let unreadable = InstanceId::new("claim-m4")?;
+        assert!(store.get_instance(GetInstanceRequest::new(unreadable)).await.is_err());
+
+        // It then comes due behind the work that was already waiting.
+        let behind = target("claim-behind");
+        for index in 0..2 {
+            let row = accepted(&store, &class, &behind, &format!("claim-b{index}")).await?;
+            schedule_at(&raw, row.id.as_str(), index).await?;
+        }
+        raw.execute(
+            "UPDATE materializations SET backend_uri = 'http://behind.apps:80', backend_address = 'unreadable' WHERE instance_id = 'claim-b0'",
+            &[],
+        )
+        .await?;
+        let next = |ttl| {
+            store.claim_due_materializations(ClaimMaterializationsRequest::new(
+                MaterializationState::Pending,
+                behind.clone(),
+                "behind",
+                ttl,
+                1,
+            ))
+        };
+        let brief = Duration::from_millis(500);
+        assert!(next(brief).await?.remove(0).is_err());
+        tokio::time::sleep(brief * 2).await;
+        let waiting = next(LEASE).await?.remove(0)?.record;
+        assert_eq!(waiting.instance_id.as_str(), "claim-b1");
+        assert!(next(LEASE).await?.remove(0).is_err());
 
         // Wakes and cleanup claim independently: a cleanup backlog of any size
         // leaves a wake claimable.

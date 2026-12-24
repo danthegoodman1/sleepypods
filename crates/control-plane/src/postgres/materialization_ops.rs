@@ -376,7 +376,7 @@ pub(crate) async fn claim_due_materializations(
     // The leases are already committed, so each row decodes on its own.
     // A row locked by READ COMMITTED may be newer than the instance in the
     // statement snapshot. A missing match asks the job to read it again.
-    Ok(rows
+    let claims: Vec<StoreResult<MaterializationClaim>> = rows
         .iter()
         .map(|row| {
             let waking_instance = row
@@ -394,7 +394,46 @@ pub(crate) async fn claim_due_materializations(
                 waking_instance,
             })
         })
-        .collect())
+        .collect();
+    let (unreadable, generations, attempts): (Vec<&str>, Vec<i64>, Vec<i64>) = rows
+        .iter()
+        .zip(&claims)
+        .filter(|(_, claim)| claim.is_err())
+        .map(|(row, _)| {
+            (
+                row.get::<_, &str>("materialization_id"),
+                row.get::<_, i64>("instance_generation"),
+                row.get::<_, i64>("reconcile_attempt"),
+            )
+        })
+        .collect();
+    if !unreadable.is_empty() {
+        // An unreadable row that kept its place would come ahead of waiting
+        // work again after every lease. The claims stand if this fails or finds
+        // a row locked; that row then moves back at a later claim.
+        let _ = sql::execute(
+            &client,
+            "
+            WITH unreadable AS (
+                SELECT m.materialization_id AS id
+                FROM materializations m
+                JOIN unnest($1::text[], $2::bigint[], $3::bigint[]) AS claimed (id, generation, attempt)
+                    ON m.materialization_id = claimed.id
+                    AND m.instance_generation = claimed.generation
+                    AND m.reconcile_attempt = claimed.attempt
+                WHERE m.reconcile_owner = $4 AND m.state = $5
+                FOR UPDATE OF m SKIP LOCKED
+            )
+            UPDATE materializations
+            SET next_attempt_at_unix_millis = reconcile_lease_expires_at_unix_millis
+            FROM unreadable
+            WHERE materialization_id = unreadable.id
+            ",
+            &[&unreadable, &generations, &attempts, &owner, &state],
+        )
+        .await;
+    }
+    Ok(claims)
 }
 
 pub(crate) async fn renew_materialization_reconciliation_lease(

@@ -160,7 +160,6 @@ pub(super) async fn changes(
     // read sees what the first statement numbered.
     let (numbered, row) =
         futures_util::future::join(number_changes(&client, cursor, limit), read).await;
-    numbered?;
     let row = row?;
     let current: i64 = row.get("revision");
     let oldest: Option<i64> = row.get("oldest");
@@ -168,6 +167,11 @@ pub(super) async fn changes(
         cursor > current || (cursor < current && oldest.is_none_or(|oldest| cursor < oldest - 1));
     let values: serde_json::Value = row.get("events");
     let values = values.as_array().expect("jsonb_agg array");
+    // A full page or a reset stands on changes numbered before this call. Past
+    // those, the reader depends on the numbering.
+    if !reset && (values.len() as i64) < limit {
+        numbered?;
+    }
     let last = values
         .last()
         .and_then(|value| value["revision"].as_u64())

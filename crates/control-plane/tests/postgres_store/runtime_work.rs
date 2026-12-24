@@ -182,6 +182,98 @@ async fn postgres_a_backlog_is_numbered_in_bounded_batches() -> TestResult {
     .await
 }
 
+#[tokio::test]
+async fn postgres_numbering_outruns_a_reader_that_writers_outpace() -> TestResult {
+    super::lifecycle_recovery::with_store(|store, raw| async move {
+        const BATCH: i64 = 10_000;
+        const WRITTEN_PER_READ: i64 = 5_000;
+        let mut cursor = store.load_route_change_revision().await?;
+        for read in 1.. {
+            raw.execute(
+                "INSERT INTO route_changes_pending (payloads)
+                 SELECT jsonb_build_array(jsonb_build_object('n', n)) FROM generate_series(1, $1::bigint) n",
+                &[&WRITTEN_PER_READ],
+            )
+            .await?;
+            let batch = store.load_route_changes(cursor, 1024).await?;
+            let pending: i64 = raw
+                .query_one("SELECT count(*) FROM route_changes_pending", &[])
+                .await?
+                .get(0);
+            assert!(pending <= BATCH + WRITTEN_PER_READ, "{pending} rows pending");
+            cursor = batch.cursor;
+            if batch.reset {
+                break;
+            }
+            assert!(read < 40, "the reader fell behind without a reset");
+        }
+        // The reader resumes at the head, within one batch of the last write.
+        let resumed = store.load_route_changes(cursor, 1024).await?;
+        assert!(!resumed.reset);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn postgres_a_backlog_within_retention_drains_without_a_reset() -> TestResult {
+    super::lifecycle_recovery::with_store(|store, raw| async move {
+        const RETAINED: usize = 100_000;
+        let mut cursors = [store.load_route_change_revision().await?; 3];
+        raw.execute(
+            "INSERT INTO route_changes_pending (payloads)
+             SELECT jsonb_build_array(jsonb_build_object('n', n)) FROM generate_series(1, $1::bigint) n",
+            &[&(RETAINED as i64)],
+        )
+        .await?;
+        // Each replica's read may number a batch.
+        let mut read = [0; 3];
+        for _ in 0..RETAINED.div_ceil(1024) {
+            for (cursor, read) in cursors.iter_mut().zip(&mut read) {
+                let batch = store.load_route_changes(*cursor, 1024).await?;
+                assert!(!batch.reset, "reset after {read} changes");
+                *cursor = batch.cursor;
+                *read += batch.events.len();
+            }
+        }
+        assert_eq!(read, [RETAINED; 3]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn postgres_a_numbered_page_survives_a_failed_numbering() -> TestResult {
+    super::lifecycle_recovery::with_store(|store, raw| async move {
+        let start = store.load_route_change_revision().await?;
+        raw.batch_execute(
+            "INSERT INTO route_changes_pending (payloads)
+                SELECT jsonb_build_array(jsonb_build_object('n', n)) FROM generate_series(1, 2048) n ORDER BY n",
+        )
+        .await?;
+        let first = store.load_route_changes(start, 1024).await?;
+        // A backlog that runs ahead of the reader, headed by a change the
+        // outbox refuses.
+        raw.batch_execute(
+            "ALTER TABLE route_change_outbox ADD CONSTRAINT refused CHECK (payload->>'n' <> '0');
+             INSERT INTO route_changes_pending (payloads)
+                SELECT jsonb_build_array(jsonb_build_object('n', n)) FROM generate_series(0, 10000) n ORDER BY n",
+        )
+        .await?;
+        let second = store.load_route_changes(first.cursor, 1024).await?;
+        assert_eq!(second.events.len(), 1024);
+        assert_eq!(second.events[0]["n"], 1025);
+        assert!(store.load_route_changes(second.cursor, 1024).await.is_err());
+
+        raw.batch_execute("ALTER TABLE route_change_outbox DROP CONSTRAINT refused")
+            .await?;
+        let third = store.load_route_changes(second.cursor, 1024).await?;
+        assert_eq!(third.events[0]["n"], 0);
+        Ok(())
+    })
+    .await
+}
+
 async fn ordered_notifications(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResult {
     let class = workload_class("runtime-events", 1);
     pg.create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone()))

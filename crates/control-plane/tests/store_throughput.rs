@@ -14,6 +14,7 @@ mod postgres_relay;
 mod support;
 
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -109,8 +110,8 @@ async fn measure(base: &str, schema: &str, duration: Duration) -> TestResult {
             .await?,
         );
         let probes = Probes::default();
-        let local_lag = Arc::new(Mutex::new(Vec::new()));
-        let remote_lag = Arc::new(Mutex::new(Vec::new()));
+        let local_lag = Deliveries::default();
+        let remote_lag = Deliveries::default();
         let events = Arc::new(AtomicU64::new(0));
         let dispatchers = [
             tokio::spawn(dispatch(
@@ -185,9 +186,9 @@ async fn measure(base: &str, schema: &str, duration: Duration) -> TestResult {
             writes.len(),
             percentiles(&writes),
             local.len(),
-            percentiles(&local),
+            percentiles(local.values()),
             remote.len(),
-            percentiles(&remote),
+            percentiles(remote.values()),
             events as f64 / count as f64,
         );
     }
@@ -195,10 +196,13 @@ async fn measure(base: &str, schema: &str, duration: Duration) -> TestResult {
 }
 
 /// When each probe route's create started.
-type Probes = Arc<Mutex<std::collections::HashMap<String, Instant>>>;
+type Probes = Arc<Mutex<HashMap<String, Instant>>>;
 
-fn percentiles(values: &[Duration]) -> String {
-    let mut sorted = values.to_vec();
+/// How long each probe took to reach one dispatcher for the first time.
+type Deliveries = Arc<Mutex<HashMap<String, Duration>>>;
+
+fn percentiles<'a>(values: impl IntoIterator<Item = &'a Duration>) -> String {
+    let mut sorted: Vec<_> = values.into_iter().copied().collect();
     sorted.sort();
     if sorted.is_empty() {
         return "none".into();
@@ -247,7 +251,7 @@ async fn probe(
 async fn dispatch(
     store: Arc<dyn ControlPlaneStore>,
     probes: Probes,
-    lag: Arc<Mutex<Vec<Duration>>>,
+    lag: Deliveries,
     events: Arc<AtomicU64>,
 ) {
     let mut cursor = store.load_route_change_revision().await.unwrap();
@@ -263,7 +267,10 @@ async fn dispatch(
             for event in &batch.events {
                 if let Some(id) = event["route_binding_id"].as_str() {
                     if let Some(started) = probes.lock().unwrap().get(id) {
-                        lag.lock().unwrap().push(started.elapsed());
+                        lag.lock()
+                            .unwrap()
+                            .entry(id.to_owned())
+                            .or_insert_with(|| started.elapsed());
                     }
                 }
             }

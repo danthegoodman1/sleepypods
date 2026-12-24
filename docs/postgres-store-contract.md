@@ -161,8 +161,8 @@ individual reads. If the statement snapshot lacks the matching generation,
 the worker reads that instance again before deciding whether to clean up.
 Jobs start as soon as the statement returns, even for a partial batch.
 A leased row the store cannot decode is reported as a failed attempt under its
-own ID, and the rest of the batch starts. It comes due again when its lease
-expires.
+own ID, and the rest of the batch starts. It counts toward the scan's limit and
+comes due again when its lease expires, behind the work already waiting.
 
 On a local PostgreSQL 17 instance, claiming 35 already accepted wakes took
 the following median times in release builds. Each cell covers 39 warm
@@ -399,6 +399,12 @@ to 10,000 changes, so a backlog of any size drains in steps far shorter than
 the statement timeout. A row holds one statement's changes and is numbered
 whole. The dispatcher continues until it reads a partial page, which means that
 no backlog remains.
+
+A dispatcher with a full page waiting reads it before it numbers more. Once
+pending rows span 10,000 IDs, every read also numbers a batch. A backlog within
+retention still drains without a reset. A dispatcher that writers outpace falls
+behind retention and resets, and the pending rows stay few. If that numbering
+fails, the dispatcher still receives the full page.
 
 All CP processes read independently; no single consumer deletes acknowledged
 records. Reads use one snapshot for revision, retained prefix and event page.

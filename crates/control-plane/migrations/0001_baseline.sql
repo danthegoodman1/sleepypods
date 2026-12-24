@@ -331,9 +331,12 @@ BEGIN
 END $$;
 -- Moves the oldest committed pending changes into the outbox under the next
 -- revisions, for a reader about to read `page` changes after `reader_cursor`.
--- A reader with a full page waiting reads that first. The revision row's lock
--- admits one caller; the others return at once, and the notification that
--- follows the holder's commit brings them back for anything it left.
+-- A reader with a full page waiting reads that first, until the pending rows
+-- span `batch` IDs. Numbering then runs ahead of the reader, so one that
+-- writers outpace falls behind retention and resets while the pending rows
+-- drain. The revision row's lock admits one caller; the others return at once,
+-- and the notification that follows the holder's commit brings them back for
+-- anything it left.
 -- A call stops at the first pending row that reaches `batch` changes, so a
 -- backlog of any size drains across short transactions. Rows left behind imply
 -- at least `batch` numbered changes; that exceeds any page, so the caller's
@@ -347,8 +350,9 @@ DECLARE
     last_revision bigint;
     numbered bigint;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM route_changes_pending)
-        OR EXISTS (SELECT 1 FROM route_change_revision WHERE revision - reader_cursor >= page) THEN
+    IF NOT EXISTS (SELECT 1 FROM route_changes_pending) THEN RETURN; END IF;
+    IF EXISTS (SELECT 1 FROM route_change_revision WHERE revision - reader_cursor >= page)
+        AND (SELECT max(change_id) - min(change_id) FROM route_changes_pending) < batch THEN
         RETURN;
     END IF;
     SELECT revision INTO last_revision FROM route_change_revision WHERE singleton

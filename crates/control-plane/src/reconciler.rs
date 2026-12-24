@@ -302,11 +302,12 @@ where
                 next_scan = now + interval;
             }
             let scan_started = Instant::now();
-            match self
+            let scan = self
                 .start_due_work(&mut jobs, &mut active, &cancelled, periodic)
-                .await
-            {
-                Ok(()) => {
+                .await;
+            let open_slots = matches!(scan, Ok(true));
+            match scan {
+                Ok(_) => {
                     store_failures = 0;
                     self.record_store_available(true);
                     self.record_reconciler_run(Outcome::Success, scan_started.elapsed());
@@ -336,6 +337,8 @@ where
                         finished = jobs.try_join_next_with_id();
                     }
                 }
+                // Unreadable rows used up the scan and left slots to fill.
+                _ = std::future::ready(()), if open_slots => {}
                 // A signal says nothing about a failing store's recovery.
                 _ = tokio::time::sleep(backoff.unwrap_or_default()), if backoff.is_some() => {}
                 _ = work.changed(), if backoff.is_none() => {}
@@ -359,15 +362,18 @@ where
     }
 
     /// Claims due wakes and due cleanups, each up to its own limit, and starts
-    /// a job for every claim. The periodic scan also finalizes instance
-    /// deletions whose cleanup has finished.
+    /// a job for every claim it can read. An unreadable row counts toward the
+    /// limit, so one scan ends however many such rows are due. Returns whether
+    /// such rows used up a limit and left slots open for due work. The periodic
+    /// scan also finalizes instance deletions whose cleanup has finished.
     async fn start_due_work(
         &self,
         jobs: &mut JoinSet<()>,
         active: &mut HashMap<tokio::task::Id, MaterializationState>,
         cancelled: &crate::runtime_work::Cancellation,
         periodic: bool,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
+        let mut open_slots = false;
         if periodic {
             self.store
                 .finalize_instance_deletions(DELETION_BATCH)
@@ -379,6 +385,7 @@ where
         ] {
             let held = active.values().filter(|held| **held == state).count();
             let mut available = limit.max(1).saturating_sub(held);
+            let mut unreadable = false;
             while available > 0 {
                 let batch = available.min(CLAIM_BATCH);
                 let claim_started = tokio::time::Instant::now();
@@ -393,16 +400,17 @@ where
                     ))
                     .await?;
                 let leased = claims.len();
+                available -= leased;
                 for claimed in claims {
                     let claimed = match claimed {
                         Ok(claimed) => claimed,
-                        // The row comes due again when its lease expires.
+                        // The store moves the row behind the work already due.
                         Err(error) => {
                             self.record_failed_attempt(&error.to_string());
+                            unreadable = true;
                             continue;
                         }
                     };
-                    available -= 1;
                     self.record_claim(state);
                     let mut job = self.clone();
                     // Cancellation belongs to this claimed job, never its siblings.
@@ -418,8 +426,9 @@ where
                     break;
                 }
             }
+            open_slots |= unreadable && available == 0;
         }
-        Ok(())
+        Ok(open_slots)
     }
 
     async fn reconcile_claimed(
