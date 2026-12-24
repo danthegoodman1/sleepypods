@@ -639,6 +639,7 @@ mod tests {
                         env: vec![],
                     },
                     termination_grace_period_seconds: None,
+                    start_before_service: false,
                 },
                 sidecar: crate::manifest::SidecarTemplate {
                     name: "sleepypods-sidecar".to_owned(),

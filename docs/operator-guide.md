@@ -422,6 +422,18 @@ in TCP mode forwards bytes and takes no app protocol.
 between SIGTERM and SIGKILL when the workload's Pod stops. It defaults to 30 and
 has a maximum of 300.
 
+Set `template.workload.start_before_service` to `true` on a new class version
+to let Kubernetes start the Deployment while the control plane creates its
+Services. It defaults to `false`. Only Deployments without persistent volumes
+or claims can opt in. Secrets still come first. The control plane waits for
+the Service and a ready endpoint before publishing the route.
+
+Use this only if the application can start without Service environment
+variables and can safely run even if Service creation fails. A permanent
+Service error fails the wake and triggers cleanup. Deploy the updated control
+plane to every replica before creating classes that opt in, so all replicas
+agree on the recorded object order.
+
 Create an instance, with its routes if it has any:
 
 ```text
@@ -789,13 +801,13 @@ same process. A scan every second, plus up to 200 ms of per-replica jitter,
 finds work another replica committed, retries that came due and drains whose
 deadline passed. Wakes and cleanups have separate limits per replica,
 `SLEEPYPODS_RECONCILER_WAKE_LIMIT` (default 256) and
-`SLEEPYPODS_RECONCILER_CLEANUP_LIMIT` (default 64), each from 1 to 4096; an
-invalid value fails startup. Each kind claims the oldest due row of its own
-state with `FOR UPDATE SKIP LOCKED`, so a wave of sleeps and a set of
-never-ready wakes cannot delay the other kind, and replicas take different
-rows. A wake holds its place while it waits for readiness. The controller run
-metric measures one claim scan; work and Kubernetes latency have separate
-metrics.
+`SLEEPYPODS_RECONCILER_CLEANUP_LIMIT` (default 64), each from 1 to 4096. An
+invalid value fails startup. The driver claims the oldest due rows in each
+state, up to 64 per statement and only as many as it has free slots for.
+`FOR UPDATE SKIP LOCKED` lets replicas take different rows. Each row has its
+own lease. A wake holds its place while it waits for readiness. The driver
+counts all jobs that have finished before refilling their slots. The controller
+run metric measures one scan. Work and Kubernetes latency have separate metrics.
 
 Transient failures persist a 2–32 second exponential backoff. A wake's durable
 operation deadline is ten minutes by default, configured by
@@ -814,15 +826,15 @@ its 60-second lease lasts; the next claim resumes the rest. Store sessions set
 keepalives (10 seconds idle, 5 seconds between probes, 3 probes), so a frozen
 or vanished session releases its row locks.
 
-Every semantic route/lifecycle write records change intent in its transaction,
-and the same trigger sends a PostgreSQL notification that is delivered at
-commit. Each control-plane process holds one dedicated listening connection and
-reads the change history when notified, in batches of 1024; a 250ms poll covers
-a missed notification or a listening connection that is reconnecting. The
-dispatcher loads its cursor before any listener serves, so a subscription can
-never predate it. Each transaction numbers its changes as it commits, under one
-shared row lock held only while the commit completes, so changes become
-visible in commit order and an open transaction never stalls another writer.
+Every semantic route/lifecycle write records change intent in its transaction.
+The process that ran it then numbers the committed changes and notifies the
+other replicas. Each control-plane process holds one dedicated listening
+connection and reads the change history when notified, in batches of 1024; a
+250ms poll covers a missed notification or a listening connection that is
+reconnecting. The dispatcher loads its cursor before any listener serves, so a
+subscription can never predate it. Committed changes are numbered in batches of
+about 10000 under one row lock that lifecycle writers never take, so changes
+become visible in order and concurrent writers commit together.
 History retains at most 100000 records and maintenance removes an expired
 ten-minute prefix.
 

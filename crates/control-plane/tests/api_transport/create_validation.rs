@@ -68,6 +68,7 @@ fn web_class(class_id: &str) -> CreateWorkloadClassVersionRequest {
                     env: vec![],
                 }),
                 termination_grace_period_seconds: None,
+                start_before_service: false,
             }),
             sidecar: Some(SidecarTemplate {
                 name: "sleepypods-sidecar".to_owned(),
@@ -177,7 +178,7 @@ async fn class_and_instance_that_render_are_accepted() {
 }
 
 #[tokio::test]
-async fn class_round_trips_app_protocol_and_termination_grace_period() {
+async fn class_round_trips_app_protocol_and_workload_options() {
     let (_, api) = service();
     let mut class = web_class("grpc");
     template(&mut class)
@@ -185,11 +186,9 @@ async fn class_round_trips_app_protocol_and_termination_grace_period() {
         .as_mut()
         .expect("sidecar")
         .app_protocol = control_plane::api::pb::AppProtocol::H2c as i32;
-    template(&mut class)
-        .workload
-        .as_mut()
-        .expect("workload")
-        .termination_grace_period_seconds = Some(45);
+    let workload = template(&mut class).workload.as_mut().expect("workload");
+    workload.termination_grace_period_seconds = Some(45);
+    workload.start_before_service = true;
     let created = api
         .create_workload_class_version(tonic::Request::new(class.clone()))
         .await
@@ -213,6 +212,27 @@ async fn class_round_trips_app_protocol_and_termination_grace_period() {
     sidecar.mode = Some("tcp".to_owned());
     sidecar.app_protocol = control_plane::api::pb::AppProtocol::H2c as i32;
     assert_rejected(create_class(&api, class).await, "sidecar.app_protocol");
+}
+
+#[tokio::test]
+async fn starting_before_services_requires_a_stateless_deployment() {
+    let (_, api) = service();
+    let mut class = web_class("early");
+    let workload = template(&mut class).workload.as_mut().expect("workload");
+    workload.start_before_service = true;
+    workload.kind = WorkloadKind::StatefulSet as i32;
+    assert_rejected(
+        create_class(&api, class.clone()).await,
+        "workload.start_before_service",
+    );
+
+    let manifest = template(&mut class);
+    manifest.workload.as_mut().expect("workload").kind = WorkloadKind::Deployment as i32;
+    manifest.volumes = vec![host_path_volume(literal_text("/var/lib/tenants/web"))];
+    assert_rejected(
+        create_class(&api, class).await,
+        "workload.start_before_service",
+    );
 }
 
 #[tokio::test]

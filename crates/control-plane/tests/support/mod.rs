@@ -482,22 +482,6 @@ impl LifecycleReads for TestStore {
                 .cloned())
         })
     }
-
-    fn load_materialization_work_status(
-        &self,
-        id: control_plane::ids::MaterializationId,
-    ) -> StoreFuture<'_, StoreResult<Option<control_plane::runtime_work::MaterializationWorkStatus>>>
-    {
-        Box::pin(async move {
-            Ok(self
-                .materializations
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|record| record.id == id)
-                .then(control_plane::runtime_work::MaterializationWorkStatus::default))
-        })
-    }
 }
 
 impl WakeStore for TestStore {
@@ -622,40 +606,49 @@ impl ReconcilerStore for TestStore {
         })
     }
 
-    fn claim_next_materialization_reconciliation<'a>(
+    fn claim_due_materializations<'a>(
         &'a self,
-        request: ClaimNextMaterializationRequest,
-    ) -> StoreFuture<'a, StoreResult<Option<MaterializationRecord>>> {
+        request: ClaimMaterializationsRequest,
+    ) -> StoreFuture<'a, StoreResult<Vec<StoreResult<MaterializationClaim>>>> {
         Box::pin(async move {
             let mut records = self.materializations.lock().unwrap();
             // A store compares stored expiry against its own clock.
             let now = SystemTime::now();
             let failed = self.failed_attempts.lock().unwrap();
-            let Some(record) = records.iter_mut().find(|record| {
-                record.state == request.state
-                    && record.target == request.target
-                    && !failed.contains(&record.id)
-                    && record
-                        .reconciliation_lease
-                        .as_ref()
-                        .is_none_or(|lease| lease.expires_at <= now)
-            }) else {
-                return Ok(None);
-            };
-            self.reconciliation_claim_owners
-                .lock()
-                .unwrap()
-                .push(request.owner.clone());
-            let attempt = record
-                .reconciliation_lease
-                .as_ref()
-                .map_or(1, |lease| lease.attempt + 1);
-            record.reconciliation_lease = Some(MaterializationReconciliationLease {
-                owner: request.owner,
-                expires_at: now + request.lease_ttl,
-                attempt,
-            });
-            Ok(Some(record.clone()))
+            let mut claims = Vec::new();
+            for record in records
+                .iter_mut()
+                .filter(|record| {
+                    record.state == request.state
+                        && record.target == request.target
+                        && !failed.contains(&record.id)
+                        && record
+                            .reconciliation_lease
+                            .as_ref()
+                            .is_none_or(|lease| lease.expires_at <= now)
+                })
+                .take(request.limit)
+            {
+                self.reconciliation_claim_owners
+                    .lock()
+                    .unwrap()
+                    .push(request.owner.clone());
+                let attempt = record
+                    .reconciliation_lease
+                    .as_ref()
+                    .map_or(1, |lease| lease.attempt + 1);
+                record.reconciliation_lease = Some(MaterializationReconciliationLease {
+                    owner: request.owner.clone(),
+                    expires_at: now + request.lease_ttl,
+                    attempt,
+                });
+                claims.push(Ok(MaterializationClaim {
+                    record: record.clone(),
+                    operation_remaining: Duration::from_secs(600),
+                    waking_instance: None,
+                }));
+            }
+            Ok(claims)
         })
     }
 
@@ -1296,6 +1289,7 @@ pub fn workload_class() -> control_plane::WorkloadClassVersion {
                     env: Vec::new(),
                 },
                 termination_grace_period_seconds: None,
+                start_before_service: false,
             },
             service: Some(control_plane::ServiceTemplate {
                 name: control_plane::TemplateText::literal("svc"),
@@ -1331,14 +1325,17 @@ pub async fn lifecycle_conformance(store: &dyn ControlPlaneStore) -> StoreResult
         target: &MaterializationTarget,
     ) -> StoreResult<MaterializationRecord> {
         Ok(store
-            .claim_next_materialization_reconciliation(ClaimNextMaterializationRequest::new(
+            .claim_due_materializations(ClaimMaterializationsRequest::new(
                 state,
                 target.clone(),
                 "conformance",
                 Duration::from_secs(60),
+                1,
             ))
             .await?
-            .expect("a row is due"))
+            .pop()
+            .expect("a row is due")?
+            .record)
     }
     let class = workload_class();
     store

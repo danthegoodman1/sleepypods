@@ -204,6 +204,7 @@ fn kind_manifest(namespace: &str, pv_name: &str) -> TestResult<RenderedManifest>
                 env: Vec::new(),
             },
             termination_grace_period_seconds: None,
+            start_before_service: false,
         },
         sidecar: SidecarTemplate {
             name: "sleepypods-sidecar".to_owned(),

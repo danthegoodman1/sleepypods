@@ -1099,6 +1099,7 @@ fn workload_template(kind: WorkloadKind, name: &str, image: &str) -> WorkloadTem
             env: Vec::new(),
         }),
         termination_grace_period_seconds: None,
+        start_before_service: false,
     }
 }
 
@@ -1243,6 +1244,7 @@ fn unbound_inventory_passes_real_render_validation() -> TestResult<()> {
                 env: Vec::new(),
             },
             termination_grace_period_seconds: None,
+            start_before_service: false,
         },
         sidecar: domain::SidecarTemplate {
             name: "sleepypods-sidecar".into(),

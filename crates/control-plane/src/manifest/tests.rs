@@ -86,6 +86,67 @@ fn manifest_templates_survive_json_round_trips() {
 }
 
 #[test]
+fn stored_classes_without_a_start_order_keep_services_first() {
+    let mut stored = serde_json::to_value(deployment_template()).unwrap();
+    stored["workload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("start_before_service");
+    let template: ManifestTemplate = serde_json::from_value(stored).unwrap();
+    assert!(!template.workload.start_before_service);
+}
+
+#[test]
+fn early_deployment_follows_secrets_and_keeps_the_primary_service_first_for_readiness() {
+    let mut template = deployment_template();
+    template.workload.start_before_service = true;
+    template.raw_objects = vec![
+        raw_manifest("apiVersion: v1\nkind: Service\nmetadata:\n  name: aux-{suffix}"),
+        raw_manifest("apiVersion: v1\nkind: Secret\nmetadata:\n  name: app-{suffix}"),
+    ];
+    let token = BearerToken::new("sidecar_token", "sidecar-secret").unwrap();
+    let rendered = render_manifests_with_options(
+        RenderManifestRequest {
+            template: &template,
+            instance: &instance("instance-a", 7, values([("tenant", "acme")])),
+            sleep_policy: sleep_policy(),
+            namespace: "apps",
+        },
+        RenderManifestOptions {
+            sidecar_control_plane_token: Some(&token),
+            ..Default::default()
+        },
+    )
+    .expect("early Deployment renders");
+    let refs = rendered_object_refs(&rendered).unwrap();
+    assert_eq!(
+        refs.iter()
+            .map(|object| object.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["Secret", "Secret", "Deployment", "Service", "Service"]
+    );
+    assert!(refs[3].name.starts_with("svc-acme-"));
+    assert!(refs[4].name.starts_with("aux-"));
+}
+
+#[test]
+fn raw_storage_also_rules_out_starting_before_services() {
+    let mut template = deployment_template();
+    template.workload.start_before_service = true;
+    template.raw_objects.push(raw_manifest(
+        "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: data-{suffix}\nspec:\n  volumeName: disk-{suffix}"
+    ));
+    let error = render_manifests(RenderManifestRequest {
+        template: &template,
+        instance: &instance("instance-a", 7, values([("tenant", "acme")])),
+        sleep_policy: sleep_policy(),
+        namespace: "apps",
+    })
+    .expect_err("a raw claim requires the normal order");
+    assert_invalid_field(error, "workload.start_before_service", "Deployment");
+}
+
+#[test]
 fn renders_deployment_and_service_without_volumes() {
     let rendered = render_manifests(RenderManifestRequest {
         template: &deployment_template(),
@@ -2434,6 +2495,7 @@ fn deployment_template() -> ManifestTemplate {
                 }],
             },
             termination_grace_period_seconds: None,
+            start_before_service: false,
         },
         service: Some(ServiceTemplate {
             name: composed("svc-", "tenant"),
@@ -2465,6 +2527,7 @@ fn stateful_template() -> ManifestTemplate {
                 env: Vec::new(),
             },
             termination_grace_period_seconds: None,
+            start_before_service: false,
         },
         service: Some(ServiceTemplate {
             name: composed("db-", "tenant"),

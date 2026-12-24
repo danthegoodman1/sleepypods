@@ -284,15 +284,117 @@ async fn postgres_claim_next_takes_the_due_row_of_one_state() -> TestResult {
             .ok_or("the released row is claimable")?;
         assert_eq!(released.id, first.id);
 
+        // A batch respects free capacity even when two replicas race.
         let raced = target("claim-raced");
-        accepted(&store, &class, &raced, "claim-r1").await?;
-        accepted(&store, &class, &raced, "claim-r2").await?;
-        let (left, right) = tokio::join!(
-            claim(MaterializationState::Pending, raced.clone()),
-            claim(MaterializationState::Pending, raced.clone())
-        );
-        let (left, right) = (left?.unwrap(), right?.unwrap());
-        assert_ne!(left.id, right.id, "two claimers took one row");
+        let mut expected = std::collections::BTreeSet::new();
+        for index in 0..5 {
+            let row = accepted(&store, &class, &raced, &format!("claim-r{index}")).await?;
+            schedule_at(&raw, row.id.as_str(), 5 - index).await?;
+            expected.insert(row.id);
+        }
+        let batch = |owner: &str, limit| {
+            store.claim_due_materializations(ClaimMaterializationsRequest::new(
+                MaterializationState::Pending,
+                raced.clone(),
+                owner,
+                LEASE,
+                limit,
+            ))
+        };
+        assert!(batch("none", 0).await?.is_empty());
+        let (left, right) = tokio::join!(batch("left", 2), batch("right", 2));
+        for (owner, claims) in [("left", left?), ("right", right?)] {
+            assert_eq!(claims.len(), 2);
+            let claims = claims.into_iter().collect::<Result<Vec<_>, _>>()?;
+            assert!(claims[0].record.instance_id > claims[1].record.instance_id);
+            for claim in claims {
+                let row = claim.record;
+                let waking = claim.waking_instance.ok_or("missing waking instance")?;
+                assert_eq!(waking.id, row.instance_id);
+                assert_eq!(waking.state, InstanceState::Waking);
+                assert_eq!(waking.generation, row.instance_generation);
+                assert!(!claim.operation_remaining.is_zero());
+                assert!(expected.remove(&row.id), "row claimed twice");
+                let lease = row.reconciliation_lease.unwrap();
+                assert_eq!(lease.owner, owner);
+                assert_eq!(lease.attempt, 1);
+            }
+        }
+        let mut last = batch("last", 2).await?;
+        assert_eq!(last.len(), 1);
+        let last = last.remove(0)?.record;
+        assert_eq!(last.instance_id.as_str(), "claim-r0");
+        assert!(expected.remove(&last.id));
+        assert!(expected.is_empty());
+
+        // An unreadable row fails in its own place and names itself. JSONB
+        // holds numbers, such as 1e400, that the store cannot read.
+        let mixed = target("claim-mixed");
+        for index in 0..6 {
+            let row = accepted(&store, &class, &mixed, &format!("claim-m{index}")).await?;
+            schedule_at(&raw, row.id.as_str(), index).await?;
+        }
+        raw.batch_execute(
+            r#"UPDATE materializations SET backend_uri = 'http://mixed.apps:80', backend_address = 'unreadable' WHERE instance_id = 'claim-m1';
+            UPDATE materializations SET exclusivity_keys = '[{"name":"k","value":"v","x":1e400}]' WHERE instance_id = 'claim-m2';
+            UPDATE materializations SET rendered_objects = '[{"api_version":"v1","kind":"Service","namespace":"apps","name":"n","x":1e400}]' WHERE instance_id = 'claim-m3';
+            UPDATE instances SET values = '{"x":1e400}' WHERE instance_id = 'claim-m4';"#,
+        )
+        .await?;
+        let claims = store
+            .claim_due_materializations(ClaimMaterializationsRequest::new(
+                MaterializationState::Pending,
+                mixed,
+                "mixed",
+                LEASE,
+                8,
+            ))
+            .await?;
+        assert_eq!(claims.len(), 6);
+        for (index, claimed) in claims.into_iter().enumerate() {
+            let id = format!("claim-m{index}");
+            match claimed {
+                Ok(claim) => {
+                    assert!([0, 4, 5].contains(&index), "{id} is unreadable");
+                    assert_eq!(claim.record.instance_id.as_str(), id);
+                    // The job reads an unreadable instance again and fails there.
+                    assert_eq!(claim.waking_instance.is_some(), index != 4);
+                }
+                Err(error) => {
+                    assert!([1, 2, 3].contains(&index), "{id}: {error}");
+                    assert!(error.to_string().contains(&id), "{error}");
+                }
+            }
+        }
+        let unreadable = InstanceId::new("claim-m4")?;
+        assert!(store.get_instance(GetInstanceRequest::new(unreadable)).await.is_err());
+
+        // It then comes due behind the work that was already waiting.
+        let behind = target("claim-behind");
+        for index in 0..2 {
+            let row = accepted(&store, &class, &behind, &format!("claim-b{index}")).await?;
+            schedule_at(&raw, row.id.as_str(), index).await?;
+        }
+        raw.execute(
+            "UPDATE materializations SET backend_uri = 'http://behind.apps:80', backend_address = 'unreadable' WHERE instance_id = 'claim-b0'",
+            &[],
+        )
+        .await?;
+        let next = |ttl| {
+            store.claim_due_materializations(ClaimMaterializationsRequest::new(
+                MaterializationState::Pending,
+                behind.clone(),
+                "behind",
+                ttl,
+                1,
+            ))
+        };
+        let brief = Duration::from_millis(500);
+        assert!(next(brief).await?.remove(0).is_err());
+        tokio::time::sleep(brief * 2).await;
+        let waiting = next(LEASE).await?.remove(0)?.record;
+        assert_eq!(waiting.instance_id.as_str(), "claim-b1");
+        assert!(next(LEASE).await?.remove(0).is_err());
 
         // Wakes and cleanup claim independently: a cleanup backlog of any size
         // leaves a wake claimable.
@@ -474,9 +576,9 @@ async fn postgres_cleanup_retries_until_it_succeeds_and_a_failed_wake_ends() -> 
             async move {
                 Ok::<_, Box<dyn Error + Send + Sync>>(
                     store
-                        .load_materialization_work_status(id)
+                        .load_materialization(LoadMaterializationRequest::new(id))
                         .await?
-                        .ok_or("work status is gone")?,
+                        .ok_or("work status is gone")?.status,
                 )
             }
         };

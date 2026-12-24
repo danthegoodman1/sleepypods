@@ -28,7 +28,7 @@ use crate::{
         KubernetesClientResult,
     },
     projection::{LiveObjectIdentity, LiveObjectMetadata, ProjectionObjectInspection},
-    runtime_work::{MaterializationWorkStatus, RecordMaterializationFailure},
+    runtime_work::RecordMaterializationFailure,
     store::{LifecycleReads, StoreFuture},
     workload::{WorkloadClassVersion, WorkloadClassVersionRef, WorkloadValueSchema},
     WorkloadSleepPolicy,
@@ -69,6 +69,7 @@ fn class() -> WorkloadClassVersion {
                     env: Vec::new(),
                 },
                 termination_grace_period_seconds: None,
+                start_before_service: false,
             },
             service: Some(ServiceTemplate {
                 name: TemplateText::literal("svc"),
@@ -107,7 +108,13 @@ fn instance(id: &str, state: InstanceState, generation: u64) -> InstanceRecord {
 /// The manifest a projection of `instance` at `projection` renders, stamped
 /// with the materialization's ownership.
 fn stamped_manifest(row: &MaterializationRecord) -> RenderedManifest {
-    let class = class();
+    stamped_manifest_for(row, &class())
+}
+
+fn stamped_manifest_for(
+    row: &MaterializationRecord,
+    class: &WorkloadClassVersion,
+) -> RenderedManifest {
     let mut projected = instance(row.instance_id.as_str(), InstanceState::Running, 0);
     projected.generation = row.projection_generation;
     let manifest = render_manifests(RenderManifestRequest {
@@ -128,6 +135,15 @@ fn stamped_manifest(row: &MaterializationRecord) -> RenderedManifest {
 }
 
 fn row(id: &str, state: MaterializationState, stamp: u64) -> MaterializationRecord {
+    row_for(id, state, stamp, &class())
+}
+
+fn row_for(
+    id: &str,
+    state: MaterializationState,
+    stamp: u64,
+    class: &WorkloadClassVersion,
+) -> MaterializationRecord {
     let projection = match state {
         MaterializationState::Pending => stamp + 1,
         _ => stamp,
@@ -145,7 +161,7 @@ fn row(id: &str, state: MaterializationState, stamp: u64) -> MaterializationReco
         reconciliation_lease: None,
     };
     row.rendered_objects =
-        rendered_object_refs(&stamped_manifest(&row)).expect("rendered refs derive");
+        rendered_object_refs(&stamped_manifest_for(&row, class)).expect("rendered refs derive");
     row
 }
 
@@ -181,6 +197,8 @@ struct Row {
     deadline: Option<Instant>,
     failure_count: u32,
     parked: bool,
+    /// Claims lease the row but cannot decode it.
+    unreadable: bool,
 }
 
 #[derive(Default)]
@@ -219,12 +237,24 @@ impl StoreState {
     }
 }
 
-#[derive(Clone, Default)]
-struct FakeStore(Arc<Mutex<StoreState>>);
+#[derive(Clone)]
+struct FakeStore {
+    state: Arc<Mutex<StoreState>>,
+    class: WorkloadClassVersion,
+}
+
+impl Default for FakeStore {
+    fn default() -> Self {
+        Self {
+            state: Arc::default(),
+            class: class(),
+        }
+    }
+}
 
 impl FakeStore {
     fn state(&self) -> std::sync::MutexGuard<'_, StoreState> {
-        self.0.lock().expect("store state")
+        self.state.lock().expect("store state")
     }
 
     /// A Waking instance with its Pending materialization, as `accept_wake`
@@ -234,7 +264,7 @@ impl FakeStore {
     }
 
     fn add_wake_at(&self, id: &str, generation: u64) -> MaterializationRecord {
-        let record = row(id, MaterializationState::Pending, generation);
+        let record = row_for(id, MaterializationState::Pending, generation, &self.class);
         let mut state = self.state();
         state.instances.insert(
             id.to_owned(),
@@ -249,7 +279,7 @@ impl FakeStore {
     /// A Draining instance with its Deleting materialization past its drain
     /// deadline, as `begin_sleep` commits them.
     fn add_sleep(&self, id: &str) -> MaterializationRecord {
-        let record = row(id, MaterializationState::Deleting, 7);
+        let record = row_for(id, MaterializationState::Deleting, 7, &self.class);
         let mut state = self.state();
         state
             .instances
@@ -294,6 +324,7 @@ fn new_row(record: &MaterializationRecord) -> Row {
         deadline: None,
         failure_count: 0,
         parked: false,
+        unreadable: false,
     }
 }
 
@@ -318,23 +349,6 @@ impl LifecycleReads for FakeStore {
         })
     }
 
-    fn load_materialization_work_status(
-        &self,
-        id: MaterializationId,
-    ) -> StoreFuture<'_, StoreResult<Option<MaterializationWorkStatus>>> {
-        Box::pin(async move {
-            let state = self.state();
-            state.reachable()?;
-            Ok(state.rows.get(id.as_str()).and_then(|row| {
-                row.deadline.map(|deadline| MaterializationWorkStatus {
-                    operation_deadline_unix_millis: 1,
-                    operation_remaining: Some(deadline.saturating_duration_since(Instant::now())),
-                    ..Default::default()
-                })
-            }))
-        })
-    }
-
     fn get_instance<'a>(
         &'a self,
         request: GetInstanceRequest,
@@ -350,7 +364,7 @@ impl LifecycleReads for FakeStore {
         &'a self,
         _request: LoadWorkloadClassVersionRequest,
     ) -> StoreFuture<'a, StoreResult<Option<WorkloadClassVersion>>> {
-        Box::pin(async { Ok(Some(class())) })
+        Box::pin(async { Ok(Some(self.class.clone())) })
     }
 }
 
@@ -364,10 +378,10 @@ impl ReconcilerStore for FakeStore {
         })
     }
 
-    fn claim_next_materialization_reconciliation<'a>(
+    fn claim_due_materializations<'a>(
         &'a self,
-        request: ClaimNextMaterializationRequest,
-    ) -> StoreFuture<'a, StoreResult<Option<MaterializationRecord>>> {
+        request: ClaimMaterializationsRequest,
+    ) -> StoreFuture<'a, StoreResult<Vec<StoreResult<MaterializationClaim>>>> {
         Box::pin(async move {
             let delay = self.state().claim_time;
             if let Some(t) = delay {
@@ -380,33 +394,48 @@ impl ReconcilerStore for FakeStore {
                 return Err(StoreError::unavailable("injected store outage"));
             }
             let now = Instant::now();
-            let Some(row) = state
+            let mut due: Vec<_> = state
                 .rows
                 .values_mut()
                 .filter(|row| {
                     row.record.state == request.state
+                        && row.record.target == request.target
                         && !row.parked
                         && row.next_attempt <= now
                         && row.lease_until.is_none_or(|until| until <= now)
                 })
-                .min_by_key(|row| (row.next_attempt, row.record.id.as_str().to_owned()))
-            else {
-                return Ok(None);
-            };
-            let attempt = row
-                .record
-                .reconciliation_lease
-                .as_ref()
-                .map_or(1, |lease| lease.attempt + 1);
-            row.lease_until = Some(now + request.lease_ttl);
-            row.record.reconciliation_lease = Some(MaterializationReconciliationLease {
-                owner: request.owner,
-                expires_at: std::time::SystemTime::now() + request.lease_ttl,
-                attempt,
-            });
-            let claimed = row.record.clone();
-            state.claims += 1;
-            Ok(Some(claimed))
+                .collect();
+            due.sort_by(|a, b| (a.next_attempt, &a.record.id).cmp(&(b.next_attempt, &b.record.id)));
+            let mut claims = Vec::new();
+            for row in due.into_iter().take(request.limit) {
+                let attempt = row
+                    .record
+                    .reconciliation_lease
+                    .as_ref()
+                    .map_or(1, |lease| lease.attempt + 1);
+                row.lease_until = Some(now + request.lease_ttl);
+                row.record.reconciliation_lease = Some(MaterializationReconciliationLease {
+                    owner: request.owner.clone(),
+                    expires_at: std::time::SystemTime::now() + request.lease_ttl,
+                    attempt,
+                });
+                if row.unreadable {
+                    row.next_attempt = now + request.lease_ttl;
+                    claims.push(Err(StoreError::internal("injected unreadable row")));
+                    continue;
+                }
+                claims.push(Ok(MaterializationClaim {
+                    record: row.record.clone(),
+                    operation_remaining: row
+                        .deadline
+                        .map_or(Duration::from_secs(600), |deadline| {
+                            deadline.saturating_duration_since(now)
+                        }),
+                    waking_instance: None,
+                }));
+            }
+            state.claims += claims.len();
+            Ok(claims)
         })
     }
 
@@ -1035,6 +1064,59 @@ async fn wake_creates_the_workload_idle_then_scales_it_up_and_completes() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn early_deployment_starts_during_service_creation_but_cannot_publish_a_route_yet() {
+    let (mut store, cluster) = (FakeStore::default(), FakeCluster::default());
+    store.class.template.workload.start_before_service = true;
+    let wake = store.add_wake("tenant");
+    cluster.fault(Op::Create, "Service", Fault::Slow(POD_START * 2));
+    let harness = start(&store, &cluster);
+
+    harness
+        .until(WAKE_BOUND, "the early Pod", |h| {
+            h.cluster.running(&workload_ref(&wake))
+        })
+        .await;
+    tokio::time::sleep(POD_START + Duration::from_millis(100)).await;
+    assert!(!cluster.present(&service_ref(&wake)));
+    assert_eq!(store.instance_state("tenant"), InstanceState::Waking);
+    assert!(store.state().rows[wake.id.as_str()]
+        .record
+        .backend
+        .is_none());
+
+    harness
+        .until(POD_START + WAKE_BOUND, "route publication", |h| {
+            h.store.instance_state("tenant") == InstanceState::Running
+        })
+        .await;
+    assert!(cluster.present(&service_ref(&wake)));
+    assert_eq!(cluster.mutations(), (2, 1, 0));
+    assert_eq!(harness.failures(), 0);
+    harness.stop().await.expect("clean shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_service_cleans_up_the_early_deployment_without_publishing_a_route() {
+    let (mut store, cluster) = (FakeStore::default(), FakeCluster::default());
+    store.class.template.workload.start_before_service = true;
+    let wake = store.add_wake("tenant");
+    cluster.fault(Op::Create, "Service", Fault::Refused);
+    let harness = start(&store, &cluster);
+
+    harness
+        .until(POD_STOP + WAKE_BOUND, "failed wake cleanup", |h| {
+            h.store.row_state(&wake) == MaterializationState::Deleted
+        })
+        .await;
+    assert_eq!(store.instance_state("tenant"), InstanceState::Failed);
+    assert!(store.state().running_at.is_empty());
+    assert_eq!(cluster.mutations(), (1, 1, 1));
+    assert!(!cluster.present(&workload_ref(&wake)));
+    assert_eq!(harness.failures(), 1);
+    harness.stop().await.expect("clean shutdown");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_normal_sleep_waits_for_the_pod_to_stop_and_records_no_failure() {
     let (store, cluster) = (FakeStore::default(), FakeCluster::default());
     let sleep = store.add_sleep("tenant");
@@ -1072,11 +1154,17 @@ async fn a_normal_sleep_waits_for_the_pod_to_stop_and_records_no_failure() {
 #[tokio::test(start_paused = true)]
 async fn a_hundred_cold_instances_reach_running_within_pod_start_plus_the_bound() {
     let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    store.state().claim_time = Some(Duration::from_millis(8));
     for index in 0..100 {
         store.add_wake(&format!("tenant-{index}"));
     }
     let harness = start(&store, &cluster);
 
+    harness
+        .until(Duration::from_millis(20), "two batches of wakes", |h| {
+            h.store.state().claims == 100
+        })
+        .await;
     harness
         .until(POD_START + WAKE_BOUND, "every wake", |h| {
             h.store.state().running_at.len() == 100
@@ -1087,6 +1175,36 @@ async fn a_hundred_cold_instances_reach_running_within_pod_start_plus_the_bound(
         slowest <= POD_START + WAKE_BOUND,
         "slowest wake took {slowest:?}"
     );
+    harness.stop().await.expect("clean shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_burst_fills_free_slots_and_refills_them_together() {
+    let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    store.state().claim_time = Some(Duration::from_millis(8));
+    store.add_wake("already-busy");
+    let harness = start_with(
+        &store,
+        &cluster,
+        MaterializationReconcilerConfig {
+            wake_limit: 35,
+            ..config()
+        },
+    );
+    harness
+        .until(WAKE_BOUND, "first claim", |h| h.store.state().claims == 1)
+        .await;
+    for index in 1..70 {
+        store.add_wake(&format!("queued-{index}"));
+    }
+    crate::runtime_work::signal_lifecycle_work();
+    tokio::time::sleep(POD_START / 2).await;
+    assert_eq!(store.state().claims, 35);
+    harness
+        .until(POD_START / 2 + Duration::from_millis(100), "refill", |h| {
+            h.store.state().claims == 70
+        })
+        .await;
     harness.stop().await.expect("clean shutdown");
 }
 
@@ -1111,6 +1229,130 @@ async fn never_ready_instances_leave_a_healthy_wake_within_the_bound() {
         .await;
     assert!(store.state().running_at["healthy"] - asked <= POD_START + WAKE_BOUND);
     assert_eq!(store.instance_state("stuck-0"), InstanceState::Waking);
+    harness.stop().await.expect("clean shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_row_leaves_the_rest_of_its_batch_running() {
+    let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    let ids: Vec<_> = (0..5).map(|index| format!("tenant-{index}")).collect();
+    for id in &ids {
+        let record = store.add_wake(id);
+        let mut state = store.state();
+        let row = state.rows.get_mut(record.id.as_str()).expect("added row");
+        row.unreadable = id == "tenant-2";
+    }
+    let harness = start(&store, &cluster);
+
+    harness
+        .until(POD_START + WAKE_BOUND, "the readable wakes", |h| {
+            ids.iter()
+                .filter(|id| h.store.instance_state(id) == InstanceState::Running)
+                .count()
+                == 4
+        })
+        .await;
+    assert_eq!(store.instance_state("tenant-2"), InstanceState::Waking);
+    assert_eq!(
+        harness
+            .metric(RUNTIME_MATERIALIZATION_FAILURES_TOTAL.name())
+            .len(),
+        1,
+        "the unreadable row is reported once per lease"
+    );
+    assert_eq!(
+        harness.metric(RECONCILER_CLAIMS_TOTAL.name()).len(),
+        4,
+        "only started work counts as claimed"
+    );
+    harness.stop().await.expect("clean shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreadable_rows_count_toward_the_scan_limit() {
+    let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    // One lease term covers fewer claims than there are unreadable rows, so
+    // the earliest leases expire before the backlog ends.
+    store.state().claim_time = Some(Duration::from_secs(1));
+    let config = MaterializationReconcilerConfig {
+        wake_limit: 1,
+        ..config()
+    };
+    add_unreadable_backlog(&store, &config);
+    cluster.materialize(&store.add_sleep("idle"));
+    let harness = start_with(&store, &cluster, config);
+
+    harness
+        .until(POD_STOP + WAKE_BOUND, "the sleep", |h| {
+            h.store.state().cold_at.contains_key("idle")
+        })
+        .await;
+    tokio::time::timeout(WAKE_BOUND, harness.stop())
+        .await
+        .expect("shutdown waits for one scan at most")
+        .expect("clean shutdown");
+}
+
+/// One more unreadable wake than a lease has seconds, then a readable one.
+fn add_unreadable_backlog(store: &FakeStore, config: &MaterializationReconcilerConfig) -> u32 {
+    let rows = config.lease_ttl.as_secs() as u32 + 1;
+    for index in 0..rows {
+        let record = store.add_wake(&format!("unreadable-{index}"));
+        let mut state = store.state();
+        let row = state.rows.get_mut(record.id.as_str()).expect("added row");
+        row.unreadable = true;
+    }
+    // Rows of one time claim in ID order.
+    store.add_wake("waiting");
+    rows
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_scan_spent_on_unreadable_rows_repeats_at_once() {
+    let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    let config = MaterializationReconcilerConfig {
+        wake_limit: 1,
+        ..config()
+    };
+    let interval = config.interval;
+    let rows = add_unreadable_backlog(&store, &config) as usize;
+    store.state().pending_deletions = rows * DELETION_BATCH;
+    let harness = start_with(&store, &cluster, config);
+
+    harness
+        .until(POD_START + WAKE_BOUND, "the waiting wake", |h| {
+            h.store.instance_state("waiting") == InstanceState::Running
+        })
+        .await;
+    let elapsed = harness.started.elapsed();
+    let finalized = rows - store.state().pending_deletions / DELETION_BATCH;
+    assert!(
+        finalized <= 1 + (elapsed.as_millis() / interval.as_millis()) as usize,
+        "{finalized} deletion passes in {elapsed:?}"
+    );
+    harness.stop().await.expect("clean shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreadable_rows_let_waiting_work_pass() {
+    let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    // The oldest leases expire before scans of one row reach the last wake.
+    let claim_time = Duration::from_secs(1);
+    store.state().claim_time = Some(claim_time);
+    let config = MaterializationReconcilerConfig {
+        wake_limit: 1,
+        ..config()
+    };
+    let rows = add_unreadable_backlog(&store, &config);
+    let harness = start_with(&store, &cluster, config);
+
+    // Each scan claims wakes and cleanups once.
+    let one_pass = 2 * claim_time * rows;
+    harness
+        .until(one_pass + POD_START + WAKE_BOUND, "the waiting wake", |h| {
+            h.store.instance_state("waiting") == InstanceState::Running
+        })
+        .await;
     harness.stop().await.expect("clean shutdown");
 }
 
@@ -1487,10 +1729,11 @@ async fn shutdown_lets_a_dispatched_mutation_finish_and_releases_the_lease() {
 
 #[tokio::test(start_paused = true)]
 async fn a_wake_recovers_from_a_fault_on_any_mutation() {
-    for (op, kind) in [
-        (Op::Create, "Service"),
-        (Op::Create, "Deployment"),
-        (Op::Patch, "Deployment"),
+    for (op, kind, start_before_service) in [
+        (Op::Create, "Service", false),
+        (Op::Create, "Service", true),
+        (Op::Create, "Deployment", false),
+        (Op::Patch, "Deployment", false),
     ] {
         for fault in [
             Fault::Lost,
@@ -1498,7 +1741,8 @@ async fn a_wake_recovers_from_a_fault_on_any_mutation() {
             Fault::StalledLost,
             Fault::StalledApplied,
         ] {
-            let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+            let (mut store, cluster) = (FakeStore::default(), FakeCluster::default());
+            store.class.template.workload.start_before_service = start_before_service;
             let wake = store.add_wake("tenant");
             cluster.fault(op, kind, fault);
             let harness = start(&store, &cluster);
@@ -1511,6 +1755,8 @@ async fn a_wake_recovers_from_a_fault_on_any_mutation() {
                 )
                 .await;
             assert!(cluster.running(&workload_ref(&wake)));
+            assert!(cluster.present(&service_ref(&wake)));
+            assert_eq!(cluster.mutations().0, 2, "each object is created once");
             assert_eq!(harness.failures(), 0, "{fault:?} on {op:?} {kind}");
             harness.stop().await.expect("clean shutdown");
         }
@@ -1845,35 +2091,28 @@ fn only_an_ownership_conflict_parks_cleanup() {
     assert!(!MaterializationReconcileError::Deadline.permanent(pending));
 }
 
-#[test]
-fn operation_budget_uses_database_duration_and_deducts_request_time() {
-    for absolute in [1, 1_000, i64::MAX] {
-        let status = MaterializationWorkStatus {
-            operation_deadline_unix_millis: absolute,
-            operation_remaining: Some(Duration::from_millis(200)),
-            ..Default::default()
-        };
-        assert_eq!(
-            operation_budget(Some(status.clone()), Duration::from_millis(50)).unwrap(),
-            Duration::from_millis(150)
-        );
-        assert_eq!(
-            operation_budget(Some(status), Duration::from_millis(250)).unwrap(),
-            Duration::ZERO
-        );
-    }
-    assert!(operation_budget(
-        Some(MaterializationWorkStatus {
-            operation_deadline_unix_millis: 1,
-            ..Default::default()
-        }),
-        Duration::ZERO
-    )
-    .is_err());
-    assert_eq!(
-        operation_budget(None, Duration::from_secs(1)).unwrap(),
-        Duration::from_secs(599)
-    );
+#[tokio::test(start_paused = true)]
+async fn a_slow_claim_deducts_its_request_time_before_any_mutation() {
+    let (store, cluster) = (FakeStore::default(), FakeCluster::default());
+    let wake = store.add_wake("tenant");
+    store.state().claim_time = Some(Duration::from_millis(100));
+    store
+        .state()
+        .rows
+        .get_mut(wake.id.as_str())
+        .unwrap()
+        .deadline = Some(Instant::now() + Duration::from_millis(150));
+    let harness = start(&store, &cluster);
+    // The database returned 50ms remaining. The conservative local budget
+    // has already elapsed, but only the store can fail the wake permanently.
+    harness
+        .until(Duration::from_millis(140), "the first failure", |h| {
+            h.failures() == 1
+        })
+        .await;
+    assert_eq!(cluster.mutations(), (0, 0, 0));
+    assert_eq!(store.instance_state("tenant"), InstanceState::Waking);
+    harness.stop().await.expect("clean shutdown");
 }
 
 #[tokio::test(start_paused = true)]

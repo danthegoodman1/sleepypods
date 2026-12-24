@@ -28,6 +28,7 @@ pub enum ApplyOrder {
     PersistentVolume,
     PersistentVolumeClaim,
     Secret,
+    EarlyDeployment,
     Service,
     Workload,
 }

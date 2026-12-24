@@ -1539,6 +1539,7 @@ mod tests {
                     }],
                 },
                 termination_grace_period_seconds: None,
+                start_before_service: false,
             },
             service: Some(ServiceTemplate {
                 name: composed("svc-", "tenant"),
@@ -1570,6 +1571,7 @@ mod tests {
                     env: Vec::new(),
                 },
                 termination_grace_period_seconds: None,
+                start_before_service: false,
             },
             service: Some(ServiceTemplate {
                 name: composed("db-", "tenant"),

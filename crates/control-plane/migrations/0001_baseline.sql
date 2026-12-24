@@ -282,9 +282,8 @@ CREATE INDEX http01_challenges_expires_at_idx ON http01_challenges (expires_at_u
 
 -- A bounded transactional outbox of changes to route rule sets, read by
 -- revision. Every process reads it independently; no reader removes another's
--- records. A transaction numbers its changes as it commits, under the revision
--- row's lock, so revisions become visible in order and the lock is held only
--- while a commit completes.
+-- records. Dispatchers number committed changes in batches under the revision
+-- row's lock, so revisions become visible in order.
 CREATE TABLE route_change_revision (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
     revision bigint NOT NULL CHECK (revision >= 0)
@@ -295,10 +294,15 @@ CREATE TABLE route_change_outbox (
     payload jsonb NOT NULL,
     created_at_unix_millis bigint NOT NULL DEFAULT (extract(epoch from clock_timestamp()) * 1000)::bigint
 );
--- The changes an open transaction has made, in statement order.
+-- Changes no revision covers yet. A writer only appends here, so lifecycle
+-- commits share no lock and PostgreSQL can flush them as a group. A write that
+-- waited for another's row lock draws its change_id after that write commits,
+-- so change_id orders dependent changes.
 CREATE TABLE route_changes_pending (
-    txid xid8 PRIMARY KEY,
-    payloads jsonb NOT NULL
+    change_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    payloads jsonb NOT NULL,
+    -- Sizes a numbering batch without reading the payloads.
+    changes integer NOT NULL GENERATED ALWAYS AS (jsonb_array_length(payloads)) STORED
 );
 CREATE FUNCTION record_route_changes() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
@@ -322,35 +326,60 @@ BEGIN
     END IF;
     EXECUTE 'SELECT jsonb_agg(payload) FROM (' || payload_query || ') p' INTO payloads;
     IF payloads IS NULL THEN RETURN NULL; END IF;
-    INSERT INTO route_changes_pending (txid, payloads) VALUES (pg_current_xact_id(), payloads)
-        ON CONFLICT (txid) DO UPDATE SET payloads = route_changes_pending.payloads || EXCLUDED.payloads;
+    INSERT INTO route_changes_pending (payloads) VALUES (payloads);
     RETURN NULL;
 END $$;
--- Runs once per transaction, as it commits: the pending row is inserted once
--- and later statements append to it.
-CREATE FUNCTION number_route_changes() RETURNS trigger LANGUAGE plpgsql AS $$
+-- Moves the oldest committed pending changes into the outbox under the next
+-- revisions, for a reader about to read `page` changes after `reader_cursor`.
+-- A reader with a full page waiting reads that first, until the pending rows
+-- span `batch` IDs. Numbering then runs ahead of the reader, so one that
+-- writers outpace falls behind retention and resets while the pending rows
+-- drain. The revision row's lock admits one caller; the others return at once,
+-- and the notification that follows the holder's commit brings them back for
+-- anything it left.
+-- A call stops at the first pending row that reaches `batch` changes, so a
+-- backlog of any size drains across short transactions. Rows left behind imply
+-- at least `batch` numbered changes; that exceeds any page, so the caller's
+-- full page brings it back for the rest.
+-- The planner has no statistics for the pending rows and overestimates their
+-- cost enough to compile the query, which takes longer than running it.
+CREATE FUNCTION number_route_changes(reader_cursor bigint, page bigint) RETURNS void
+LANGUAGE plpgsql SET jit = off AS $$
 DECLARE
-    payloads jsonb;
-    changes bigint;
-    next_revision bigint;
+    batch CONSTANT bigint := 10000;
+    last_revision bigint;
+    numbered bigint;
 BEGIN
-    DELETE FROM route_changes_pending WHERE txid = NEW.txid
-        RETURNING route_changes_pending.payloads INTO payloads;
-    changes := jsonb_array_length(payloads);
-    UPDATE route_change_revision SET revision = revision + changes
-        WHERE singleton RETURNING revision INTO next_revision;
+    IF NOT EXISTS (SELECT 1 FROM route_changes_pending) THEN RETURN; END IF;
+    IF EXISTS (SELECT 1 FROM route_change_revision WHERE revision - reader_cursor >= page)
+        AND (SELECT max(change_id) - min(change_id) FROM route_changes_pending) < batch THEN
+        RETURN;
+    END IF;
+    SELECT revision INTO last_revision FROM route_change_revision WHERE singleton
+        FOR UPDATE SKIP LOCKED;
+    IF NOT FOUND THEN RETURN; END IF;
+    WITH oldest AS (
+        SELECT change_id, changes FROM route_changes_pending ORDER BY change_id LIMIT batch
+    ), sized AS (
+        SELECT change_id, sum(changes) OVER (ORDER BY change_id) - changes AS preceding FROM oldest
+    ), taken AS (
+        DELETE FROM route_changes_pending
+        WHERE change_id <= (SELECT max(change_id) FROM sized WHERE preceding < batch)
+        RETURNING change_id, payloads
+    )
     INSERT INTO route_change_outbox (revision, payload)
-        SELECT next_revision - changes + ordinality, value
-        FROM jsonb_array_elements(payloads) WITH ORDINALITY;
-    DELETE FROM route_change_outbox WHERE revision <= next_revision - 100000;
-    -- Delivered at commit; wakes each replica's dispatcher to read the outbox.
-    -- The channel is scoped to this schema, so stores sharing a database wake
-    -- only their own dispatchers.
-    PERFORM pg_notify('sleepypods_routes_' || md5(TG_TABLE_SCHEMA), '');
-    RETURN NULL;
+        SELECT last_revision + row_number() OVER (ORDER BY change_id, ordinality), value
+        FROM taken, jsonb_array_elements(taken.payloads) WITH ORDINALITY;
+    GET DIAGNOSTICS numbered = ROW_COUNT;
+    IF numbered = 0 THEN RETURN; END IF;
+    UPDATE route_change_revision SET revision = last_revision + numbered WHERE singleton;
+    DELETE FROM route_change_outbox WHERE revision <= last_revision + numbered - 100000;
+    -- Wakes every other replica's dispatcher. PostgreSQL holds a database-wide
+    -- lock from a NOTIFY to the end of its commit, so this belongs here, once
+    -- per batch, and stays out of the writers' transactions. The channel is
+    -- scoped to this schema.
+    PERFORM pg_notify('sleepypods_routes_' || md5(current_schema()), '');
 END $$;
-CREATE CONSTRAINT TRIGGER number_route_changes AFTER INSERT ON route_changes_pending
-    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION number_route_changes();
 CREATE TRIGGER route_bindings_route_change_insert AFTER INSERT ON route_bindings
     REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION record_route_changes();
 CREATE TRIGGER route_bindings_route_change_update AFTER UPDATE ON route_bindings

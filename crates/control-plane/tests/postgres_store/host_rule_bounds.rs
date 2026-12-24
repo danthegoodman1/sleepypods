@@ -328,6 +328,8 @@ async fn overlapping_bundles_share_one_limit_and_only_the_winner_reaches_the_out
             store.create_instance(duplicate).await,
             Err(StoreError::AlreadyExists { .. })
         ));
+        // The read numbers the committed changes into the outbox.
+        store.load_route_change_revision().await?;
         let rows = raw
             .query(
                 "SELECT revision, payload->>'instance_id', payload->>'route_binding_id'

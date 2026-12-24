@@ -268,13 +268,6 @@ async fn policy_checks(
     .await?;
     check(
         relay,
-        "load_materialization_work_status",
-        Repeats,
-        store.load_materialization_work_status(materialization.clone()),
-    )
-    .await?;
-    check(
-        relay,
         "load_ready_materialization",
         Repeats,
         store.load_ready_materialization(LoadReadyMaterializationRequest::new(
@@ -305,13 +298,14 @@ async fn policy_checks(
 
     check(
         relay,
-        "claim_next_materialization_reconciliation",
+        "claim_due_materializations",
         Once,
-        store.claim_next_materialization_reconciliation(ClaimNextMaterializationRequest::new(
+        store.claim_due_materializations(ClaimMaterializationsRequest::new(
             MaterializationState::Pending,
             target.clone(),
             "claim-owner",
             Duration::from_secs(30),
+            1,
         )),
     )
     .await?;

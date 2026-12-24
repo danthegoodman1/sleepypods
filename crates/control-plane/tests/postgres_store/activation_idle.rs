@@ -179,6 +179,29 @@ async fn check_activation_floor(
             target.clone(),
         ))
         .await?;
+    // A missing projection must reject an automatic drain even with a zero
+    // floor. A manual drain of the same generation may still proceed.
+    let missing = self::ready(store, &class, &target, "missing").await?;
+    raw.execute(
+        "UPDATE materializations SET state = 'deleted' WHERE materialization_id = $1",
+        &[&missing.materialization.id.as_str()],
+    )
+    .await?;
+    let drain = BeginSleepRequest::new(
+        missing.instance.id,
+        missing.instance.generation,
+        target.clone(),
+    );
+    assert!(matches!(
+        store
+            .begin_sleep(drain.clone().with_minimum_ready_age(Duration::ZERO))
+            .await,
+        Err(StoreError::InvalidArgument { .. })
+    ));
+    let result = store.begin_sleep(drain).await?;
+    assert_eq!(result.instance.state, InstanceState::Draining);
+    assert!(result.materialization.is_none());
+
     let longer = self::ready(store, &class, &target, "long-idle").await?;
     raw.execute("UPDATE materializations SET state_entered_at_unix_millis = (extract(epoch from clock_timestamp()) * 1000)::bigint - 190001 WHERE materialization_id = $1", &[&longer.materialization.id.as_str()]).await?;
     assert!(

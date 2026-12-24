@@ -363,7 +363,7 @@ Scope:
   (`crates/control-plane/src/kube_materializer.rs:222-292,487`;
   `crates/control-plane/src/materializer.rs:302-306`).
 - 4D: Wakes and cleanup have separate capacity and separate claim queries
-  (`claim_next` with `FOR UPDATE SKIP LOCKED` per state). A wake frees its
+  (`claim_due_materializations` with `FOR UPDATE SKIP LOCKED` per state). A wake frees its
   slot while it waits for readiness, or the wake limit rises to hundreds.
   Limits are configurable (`reconciler.rs:77-87,152-154`;
   `crates/control-plane/src/postgres/materialization_ops.rs:261-299`;
@@ -419,6 +419,7 @@ Status ledger:
 | Complete | Test | 4A: Wake-latency gate and baseline | Commits `e7b4fda`, `2d557ad`: per-phase measurement in the stateless and stateful kind gates (`crates/control-plane/tests/support/wake_latency.rs`). Baseline added latency, mean / worst: stateless 2,355 / 2,943 ms, stateful 4,780 / 9,896 ms. |
 | Complete | Work | 4B: Reconciler signalled on new work | Commit `1a2a6bd`: acceptance, finalization, failure recording, deletion, enqueue and finished jobs signal the reconciler; endpoint-to-Running fell from 1,583 ms to 22 ms mean. |
 | Complete | Work | 4C: Readiness by watch; no PVC Bound wait | Commit `1a2a6bd`: an EndpointSlice watch reports readiness; the workload is created without waiting for its claim to bind. |
+| Complete | Work | Overlap stateless Pod startup with Service creation | In a paired kind experiment with batched claims, two bursts of 35 wakes per order, `workload.start_before_service` reduced median request-to-scale time from 358 to 164 ms. The reconciler tests cover a slow Service and cleanup after a refused Service. |
 | Complete | Work | 4D: Separate wake and cleanup capacity | Commit `1a2a6bd`: per-state claims with `FOR UPDATE SKIP LOCKED` under `SLEEPYPODS_RECONCILER_WAKE_LIMIT` (256) and `SLEEPYPODS_RECONCILER_CLEANUP_LIMIT` (64); `a_hundred_cold_instances_reach_running_within_pod_start_plus_the_bound`, `cleanup_beyond_its_limit_waits_without_delaying_wakes`. |
 | Complete | Work | 4E: Dispatcher woken by `NOTIFY` | Commit `5d02303`: `dispatcher_reads_on_the_store_signal_without_waiting_for_its_poll`; the direct in-process notifies are deleted. |
 | Complete | Work | 4F: Parked waiters per instance | Commit `41ce06a`: `sixty_four_hosts_on_waking_instances_leave_an_unrelated_miss_served_and_stop_with_their_clients` (miss answered in zero virtual time; no lookups or wakes for 30 s after clients leave). |
@@ -610,6 +611,7 @@ Status ledger:
 | --- | --- | --- | --- |
 | Complete | Work | 7A: Prepared statements and class cache | Commits `9bd4f2b`, `fc2d3ae`, `217e5e0`, `78be351`, `f0b9481`: every statement goes through `postgres/sql.rs` with `prepare_cached`; class versions are cached in process; lifecycle transitions are conditional single statements. |
 | Complete | Work | 7B: Narrow revision lock | Commit `9babcef`: revisions are numbered by a deferred constraint trigger at commit; an open lifecycle transaction no longer stalls other writers. Transitions per second with 8 writers: 170 → 354 at 0.5 ms per statement, 83 → 333 at 2 ms (`tests/store_throughput.rs`). |
+| Complete | Work | Number route changes in batches | Lifecycle transactions append to `route_changes_pending` and take no shared lock; dispatchers number the committed changes and notify once per batch. Transitions per second at 0.5 ms per statement: 322 → 1,008 with 8 writers, 312 → 7,914 with 64 (`tests/store_throughput.rs`). `postgres_racing_readers_share_one_ordered_history` covers ordering across replicas. |
 | Complete | Work | 7C: Effect barrier on the materialization row | Superseded by 5C: the effect journal is deleted. |
 | Complete | Decision | 7D: One lifecycle row | Declined: the round-trip budgets are met with headroom while instance and materialization stay separate tables. |
 | Complete | Work | 7E: Store surface and baseline migration | Commits `6f77292`, `e4d483f`, `2cef484`: the seven test-only methods are deleted; the trait is split into nine consumer roles; `unexpected_store.rs` and `RetryingControlPlaneStore` are gone, and `replay_policy::postgres_operations_repeat_only_when_a_repeat_is_safe` pins each operation's retry policy; migrations collapse into `0001_baseline.sql`. |

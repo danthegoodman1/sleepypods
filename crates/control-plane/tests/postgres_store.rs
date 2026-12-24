@@ -12,7 +12,7 @@ use control_plane::materialization::{
     LoadActiveMaterializationRequest, LoadMaterializationRequest, LoadReadyMaterializationRequest,
 };
 use control_plane::{
-    render_manifests, BackendEndpoint, BeginSleepRequest, ClaimNextMaterializationRequest,
+    render_manifests, BackendEndpoint, BeginSleepRequest, ClaimMaterializationsRequest,
     CompleteWakeReconciliationRequest, CompleteWakeRequest, ContainerPortTemplate,
     ContainerTemplate, ControlPlaneStore, CreateInstanceRequest, CreateRouteBindingRequest,
     CreateWorkloadClassVersionRequest, DeleteMaterializationReconciliationRequest,
@@ -47,13 +47,17 @@ async fn claim_next(
     lease_ttl: Duration,
 ) -> Result<Option<control_plane::MaterializationRecord>, StoreError> {
     store
-        .claim_next_materialization_reconciliation(ClaimNextMaterializationRequest::new(
+        .claim_due_materializations(ClaimMaterializationsRequest::new(
             state,
             target.clone(),
             owner,
             lease_ttl,
+            1,
         ))
-        .await
+        .await?
+        .pop()
+        .map(|claim| claim.map(|claim| claim.record))
+        .transpose()
 }
 
 /// A wake of the Cold or Failed `instance` into `target`, whose projection
@@ -3162,6 +3166,7 @@ fn workload_manifest_template() -> ManifestTemplate {
                 }],
             },
             termination_grace_period_seconds: None,
+            start_before_service: false,
         },
         sidecar: SidecarTemplate {
             name: "sleepypods-sidecar".to_owned(),
@@ -3725,7 +3730,7 @@ async fn postgres_migrations_apply_atomically_once_and_fail_closed() -> TestResu
         let store = PostgresStore::connect(&config).await?;
         store.run_migrations().await?;
         raw.execute(
-            "UPDATE control_plane_schema_migrations SET name = 'baseline-managed-backends' WHERE version = 1",
+            "UPDATE control_plane_schema_migrations SET name = 'baseline-bounded-keys' WHERE version = 1",
             &[],
         )
         .await?;

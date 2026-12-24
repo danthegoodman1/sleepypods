@@ -28,12 +28,12 @@ use crate::{
         RequestInstanceDeletion,
     },
     materialization::{
-        AcceptWakeRequest, BeginSleepRequest, BeginSleepResult, ClaimNextMaterializationRequest,
+        AcceptWakeRequest, BeginSleepRequest, BeginSleepResult, ClaimMaterializationsRequest,
         CompleteWakeReconciliationRequest, CompleteWakeResult,
         DeleteMaterializationReconciliationRequest, FinalizeSleepReconciliationRequest,
         FinalizeSleepResult, ForceDeleteMaterializationRequest, ForceReleaseExclusivityKeyRequest,
         ForceReleaseExclusivityKeyResult, LoadActiveMaterializationRequest,
-        LoadMaterializationRequest, LoadReadyMaterializationRequest,
+        LoadMaterializationRequest, LoadReadyMaterializationRequest, MaterializationClaim,
         MaterializationOperationalMetrics, MaterializationRecord,
         ReleaseMaterializationReconciliationLeaseRequest,
         RenewMaterializationReconciliationLeaseRequest,
@@ -42,7 +42,7 @@ use crate::{
         CreateRouteBindingRequest, DeleteRouteBindingRequest, GetRouteBindingRequest, HostRules,
         ResolveHostRulesRequest, RouteBindingRecord,
     },
-    runtime_work::{DurableRouteChanges, MaterializationWorkStatus, RecordMaterializationFailure},
+    runtime_work::{DurableRouteChanges, RecordMaterializationFailure},
     workload::{
         CreateWorkloadClassVersionRequest, LoadWorkloadClassVersionRequest, WorkloadClassVersion,
     },
@@ -69,11 +69,6 @@ pub trait LifecycleReads: Send + Sync {
         &self,
         request: LoadActiveMaterializationRequest,
     ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>>;
-
-    fn load_materialization_work_status(
-        &self,
-        id: MaterializationId,
-    ) -> StoreFuture<'_, StoreResult<Option<MaterializationWorkStatus>>>;
 }
 
 /// What a proxy's wake request needs: the Ready backend of a running instance,
@@ -101,10 +96,13 @@ pub trait SleepStore: LifecycleReads {
 /// What the reconciler drives lifecycle work through: claims, leases, and the
 /// fenced completions and failures of claimed work.
 pub trait ReconcilerStore: LifecycleReads {
-    fn claim_next_materialization_reconciliation(
+    /// Lease up to the requested number of eligible rows in schedule order. A
+    /// leased row the store cannot decode is an error in its own place. It comes
+    /// due again when its lease expires, behind the work already waiting.
+    fn claim_due_materializations(
         &self,
-        request: ClaimNextMaterializationRequest,
-    ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>>;
+        request: ClaimMaterializationsRequest,
+    ) -> StoreFuture<'_, StoreResult<Vec<StoreResult<MaterializationClaim>>>>;
 
     fn renew_materialization_reconciliation_lease(
         &self,

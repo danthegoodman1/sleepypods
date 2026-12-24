@@ -7,16 +7,17 @@ use crate::{
     store::{StoreError, StoreResult},
 };
 
-/// Names the channel the route-change trigger notifies at commit for the
-/// schema this connection's store lives in.
+/// Names the channel `number_route_changes` notifies for the schema this
+/// connection's store lives in.
 const ROUTE_CHANGE_CHANNEL: &str = "SELECT 'sleepypods_routes_' || md5(current_schema())";
 const LISTENER_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 const LISTENER_KEEPALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// One dedicated connection that listens for route-change notifications and
-/// wakes the dispatcher. It starts with the first subscriber and stops when
-/// the store is dropped. Notifications are a wake-up only: the dispatcher reads
-/// the outbox by cursor, so a missed notification delays a change by one poll.
+/// Wakes the dispatcher: directly after this store's own writes, and through
+/// one dedicated listening connection after another replica numbers changes.
+/// The connection starts with the first subscriber and stops when the store is
+/// dropped. Both are a wake-up only: the dispatcher reads the outbox by cursor,
+/// so a missed one delays a change by one poll.
 #[derive(Clone)]
 pub(crate) struct RouteChangeListener {
     shared: std::sync::Arc<ListenerShared>,
@@ -50,6 +51,16 @@ impl RouteChangeListener {
             )));
         }
         self.shared.signal.clone()
+    }
+}
+
+/// Signals the dispatcher when dropped, so a write whose caller cancels it
+/// after the commit still publishes at once.
+pub(super) struct PublishOnDrop<'a>(pub(super) &'a RouteChangeListener);
+
+impl Drop for PublishOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.shared.signal.notify_one();
     }
 }
 
@@ -102,8 +113,28 @@ async fn listen_for_route_changes(
     }
 }
 
+/// Gives committed changes their revisions, unless another replica is doing so
+/// or `page` changes already wait after `cursor`. A repeat finds nothing left
+/// to number.
+async fn number_changes(
+    client: &impl deadpool_postgres::GenericClient,
+    cursor: i64,
+    page: i64,
+) -> StoreResult<()> {
+    sql::execute(
+        client,
+        "SELECT number_route_changes($1, $2)",
+        &[&cursor, &page],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The latest revision. Changes committed before the call may still await
+/// theirs, so a reader that starts here can see them again.
 pub(super) async fn revision(store: &PostgresStore) -> StoreResult<u64> {
     let client = store.client().await?;
+    number_changes(&client, 0, i64::MAX).await?;
     let row = sql::query_one(
         &client,
         "SELECT revision FROM route_change_revision WHERE singleton",
@@ -122,14 +153,25 @@ pub(super) async fn changes(
         i64::try_from(cursor).map_err(|_| StoreError::invalid_argument("route cursor overflow"))?;
     let limit = i64::from(limit.clamp(1, 1024));
     let client = store.client().await?;
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&cursor, &limit];
     // One statement/snapshot makes retained range and event records consistent.
-    let row = sql::query_one(&client, "SELECT revision, (SELECT min(revision) FROM route_change_outbox) AS oldest, COALESCE((SELECT jsonb_agg(jsonb_build_object('revision', revision, 'payload', payload) ORDER BY revision) FROM (SELECT revision, payload FROM route_change_outbox WHERE revision > $1 ORDER BY revision LIMIT $2) events), '[]'::jsonb) AS events FROM route_change_revision WHERE singleton", &[&cursor, &limit]).await?;
+    let read = sql::query_one(&client, "SELECT revision, (SELECT min(revision) FROM route_change_outbox) AS oldest, COALESCE((SELECT jsonb_agg(jsonb_build_object('revision', revision, 'payload', payload) ORDER BY revision) FROM (SELECT revision, payload FROM route_change_outbox WHERE revision > $1 ORDER BY revision LIMIT $2) events), '[]'::jsonb) AS events FROM route_change_revision WHERE singleton", &params);
+    // Polled in order on one session, so both travel in one round trip and the
+    // read sees what the first statement numbered.
+    let (numbered, row) =
+        futures_util::future::join(number_changes(&client, cursor, limit), read).await;
+    let row = row?;
     let current: i64 = row.get("revision");
     let oldest: Option<i64> = row.get("oldest");
     let reset =
         cursor > current || (cursor < current && oldest.is_none_or(|oldest| cursor < oldest - 1));
     let values: serde_json::Value = row.get("events");
     let values = values.as_array().expect("jsonb_agg array");
+    // A full page or a reset stands on changes numbered before this call. Past
+    // those, the reader depends on the numbering.
+    if !reset && (values.len() as i64) < limit {
+        numbered?;
+    }
     let last = values
         .last()
         .and_then(|value| value["revision"].as_u64())
@@ -146,28 +188,6 @@ pub(super) async fn changes(
                 .collect()
         },
     })
-}
-
-pub(super) async fn status(
-    store: &PostgresStore,
-    id: MaterializationId,
-) -> StoreResult<Option<MaterializationWorkStatus>> {
-    let client = store.client().await?;
-    let Some(row) = sql::query_opt(&client, "
-            SELECT next_attempt_at_unix_millis,
-                operation_deadline_unix_millis,
-                CASE WHEN operation_deadline_unix_millis > 0
-                    THEN GREATEST(0::bigint, operation_deadline_unix_millis - (extract(epoch from clock_timestamp()) * 1000)::bigint)
-                    ELSE NULL END AS operation_remaining_millis,
-                failure_count, failure_kind, failure_message, wake_failure_message
-            FROM materializations
-            WHERE materialization_id = $1
-            ",
-            &[&id.as_str()],).await?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(status_from_row(&row)))
 }
 
 pub(super) fn status_from_row(row: &tokio_postgres::Row) -> MaterializationWorkStatus {

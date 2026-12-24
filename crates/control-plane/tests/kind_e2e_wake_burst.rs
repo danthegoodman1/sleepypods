@@ -287,6 +287,8 @@ struct Wake {
     /// Request sent to the first object created: route resolution in
     /// frontline, wake acceptance and the reconciler's claim.
     request_to_apply: Duration,
+    /// Request sent to scale-up, including time before the first object.
+    request_to_scale: Duration,
     /// First object created to workload scaled up: the reconciler's apply.
     apply: Duration,
     /// Pod ready to a ready EndpointSlice endpoint: Kubernetes publication.
@@ -309,12 +311,13 @@ impl Wake {
 type Phase = (&'static str, fn(&Wake) -> Duration);
 
 /// The phases a summary reports, in the order it reports them.
-const PHASES: [Phase; 10] = [
+const PHASES: [Phase; 11] = [
     ("added", Wake::added),
     ("pod_ready_to_endpoint", |wake| wake.pod_ready_to_endpoint),
     ("endpoint_to_running", |wake| wake.endpoint_to_running),
     ("request_to_apply", |wake| wake.request_to_apply),
     ("apply", |wake| wake.apply),
+    ("request_to_scale", |wake| wake.request_to_scale),
     ("running_to_first_byte", |wake| wake.running_to_first_byte),
     ("pod_start", |wake| wake.pod_start),
     ("scale_to_pod_created", |wake| wake.scale_to_pod_created),
@@ -527,6 +530,7 @@ impl Platform {
                 pod_created_to_ready: pod_ready.saturating_duration_since(pod_created),
                 request_to_apply: first_object.saturating_duration_since(*sent),
                 apply: workload_scaled.saturating_duration_since(first_object),
+                request_to_scale: workload_scaled.saturating_duration_since(*sent),
                 pod_ready_to_endpoint: endpoint_ready.saturating_duration_since(pod_ready),
                 endpoint_to_running: running.saturating_duration_since(endpoint_ready),
                 running_to_first_byte: first_byte.saturating_duration_since(running),

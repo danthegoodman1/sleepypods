@@ -5,6 +5,7 @@ mod idle_membership;
 
 use std::{
     net::{IpAddr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
@@ -44,6 +45,7 @@ const WATCH_ROUND_PAUSE: Duration = Duration::from_millis(200);
 pub struct KubeMaterializerClient {
     client: Client,
     config: KubeMaterializerClientConfig,
+    last_extra_read: Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,12 +63,16 @@ impl KubeMaterializerClient {
         Self {
             client,
             config: KubeMaterializerClientConfig::default(),
+            last_extra_read: Arc::default(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn with_config(client: Client, config: KubeMaterializerClientConfig) -> Self {
-        Self { client, config }
+        Self {
+            config,
+            ..Self::new(client)
+        }
     }
 
     pub async fn try_default() -> Result<Self, KubernetesClientError> {
@@ -74,6 +80,36 @@ impl KubeMaterializerClient {
             .await
             .map(Self::new)
             .map_err(kube_error)
+    }
+
+    /// A stalled connection can hold up the final ownership check for
+    /// seconds. Race only a slow metadata GET against one more GET, within
+    /// the same inspection deadline. Errors on the extra read cannot turn
+    /// into an early failure or an apparent absence.
+    async fn read_metadata(
+        &self,
+        api: &Api<DynamicObject>,
+        name: &str,
+    ) -> Result<kube::api::PartialObjectMeta<DynamicObject>, KubeError> {
+        let first = api.get_metadata(name);
+        tokio::pin!(first);
+        if let Ok(result) = timeout(Duration::from_millis(500), &mut first).await {
+            return result;
+        }
+        // All jobs share one extra request at a time, at most once a second.
+        let Ok(mut last) = self.last_extra_read.try_lock() else {
+            return first.await;
+        };
+        if last.is_some_and(|start| start.elapsed() < Duration::from_secs(1)) {
+            drop(last);
+            return first.await;
+        }
+        *last = Some(tokio::time::Instant::now());
+        tokio::select! {
+            biased;
+            result = first => result,
+            Ok(metadata) = api.get_metadata(name) => Ok(metadata),
+        }
     }
 
     fn dynamic_api(
@@ -350,31 +386,45 @@ impl KubernetesMaterializerClient for KubeMaterializerClient {
     ) -> KubernetesClientFuture<'a, KubernetesClientResult<ProjectionObjectInspection>> {
         Box::pin(async move {
             let api = self.dynamic_api(object)?;
-            match timeout(self.config.request_timeout, api.get(&object.name))
-                .await
-                .map_err(|_| KubernetesClientError::transient("Kubernetes inspection timed out"))?
-            {
-                Ok(live) => Ok(ProjectionObjectInspection::Present(LiveObjectMetadata {
-                    persistent_volume_reclaim_policy: live
+            // Only a PV needs a field outside metadata. In particular, avoid
+            // fetching Secret data to check ownership and resourceVersion.
+            let inspect = async {
+                if object.kind == "PersistentVolume" {
+                    let live = api.get(&object.name).await?;
+                    let policy = live
                         .data
                         .pointer("/spec/persistentVolumeReclaimPolicy")
                         .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned),
-                    identity: crate::projection::LiveObjectIdentity {
-                        uid: live.metadata.uid.ok_or_else(|| {
-                            KubernetesClientError::new("live Kubernetes object has no UID")
-                        })?,
-                        resource_version: live.metadata.resource_version.ok_or_else(|| {
-                            KubernetesClientError::new(
-                                "live Kubernetes object has no resourceVersion",
-                            )
-                        })?,
-                    },
-                    labels: live.metadata.labels.unwrap_or_default(),
-                    annotations: live.metadata.annotations.unwrap_or_default(),
-                    deleting: live.metadata.deletion_timestamp.is_some(),
-                    finalizers: live.metadata.finalizers.unwrap_or_default(),
-                })),
+                        .map(str::to_owned);
+                    Ok((live.metadata, policy))
+                } else {
+                    let live = self.read_metadata(&api, &object.name).await?;
+                    Ok((live.metadata, None))
+                }
+            };
+            match timeout(self.config.request_timeout, inspect)
+                .await
+                .map_err(|_| KubernetesClientError::transient("Kubernetes inspection timed out"))?
+            {
+                Ok((metadata, persistent_volume_reclaim_policy)) => {
+                    Ok(ProjectionObjectInspection::Present(LiveObjectMetadata {
+                        persistent_volume_reclaim_policy,
+                        identity: crate::projection::LiveObjectIdentity {
+                            uid: metadata.uid.ok_or_else(|| {
+                                KubernetesClientError::new("live Kubernetes object has no UID")
+                            })?,
+                            resource_version: metadata.resource_version.ok_or_else(|| {
+                                KubernetesClientError::new(
+                                    "live Kubernetes object has no resourceVersion",
+                                )
+                            })?,
+                        },
+                        labels: metadata.labels.unwrap_or_default(),
+                        annotations: metadata.annotations.unwrap_or_default(),
+                        deleting: metadata.deletion_timestamp.is_some(),
+                        finalizers: metadata.finalizers.unwrap_or_default(),
+                    }))
+                }
                 Err(error) if is_not_found(&error) => Ok(ProjectionObjectInspection::Missing),
                 Err(error) => Err(kube_error(error)),
             }

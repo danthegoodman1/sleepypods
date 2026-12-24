@@ -140,6 +140,9 @@ pub struct WorkloadTemplate {
     /// Seconds Kubernetes waits between SIGTERM and SIGKILL when the pod stops.
     #[serde(default)]
     pub termination_grace_period_seconds: Option<u32>,
+    /// The application may start before its Services exist.
+    #[serde(default)]
+    pub start_before_service: bool,
 }
 
 impl WorkloadTemplate {

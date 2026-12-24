@@ -28,10 +28,11 @@ use crate::{
     instance::{GetInstanceRequest, InstanceRecord, InstanceState},
     manifest::{render_manifests_with_options, RenderManifestRequest},
     materialization::{
-        BackendEndpoint, ClaimNextMaterializationRequest, CompleteWakeReconciliationRequest,
+        BackendEndpoint, ClaimMaterializationsRequest, CompleteWakeReconciliationRequest,
         CompleteWakeRequest, DeleteMaterializationReconciliationRequest,
-        FinalizeSleepReconciliationRequest, FinalizeSleepRequest, MaterializationRecord,
-        MaterializationState, ReleaseMaterializationReconciliationLeaseRequest,
+        FinalizeSleepReconciliationRequest, FinalizeSleepRequest, MaterializationClaim,
+        MaterializationRecord, MaterializationState,
+        ReleaseMaterializationReconciliationLeaseRequest,
         RenewMaterializationReconciliationLeaseRequest,
     },
     materializer::{KubernetesMaterializer, KubernetesMaterializerClient, MaterializerError},
@@ -46,6 +47,8 @@ pub const CLEANUP_LIMIT_ENV: &str = "SLEEPYPODS_RECONCILER_CLEANUP_LIMIT";
 
 /// Instances finalized per scan once their deletion's cleanup has finished.
 const DELETION_BATCH: usize = 32;
+/// Bound the rows leased by one statement, even with a large concurrency limit.
+const CLAIM_BATCH: usize = 64;
 /// The longest a failing store is left alone before the next scan.
 const STORE_BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// How long cancelled work has to reach its next step and stop.
@@ -299,11 +302,12 @@ where
                 next_scan = now + interval;
             }
             let scan_started = Instant::now();
-            match self
+            let scan = self
                 .start_due_work(&mut jobs, &mut active, &cancelled, periodic)
-                .await
-            {
-                Ok(()) => {
+                .await;
+            let open_slots = matches!(scan, Ok(true));
+            match scan {
+                Ok(_) => {
                     store_failures = 0;
                     self.record_store_available(true);
                     self.record_reconciler_run(Outcome::Success, scan_started.elapsed());
@@ -319,16 +323,22 @@ where
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
-                finished = jobs.join_next_with_id(), if !jobs.is_empty() => {
-                    let id = match finished.expect("a job is running") {
-                        Ok((id, ())) => id,
-                        Err(error) => {
-                            self.record_failed_attempt(&error.to_string());
-                            error.id()
-                        }
-                    };
-                    active.remove(&id);
+                mut finished = jobs.join_next_with_id(), if !jobs.is_empty() => {
+                    // Refill all slots that opened together in the next scan.
+                    while let Some(result) = finished {
+                        let id = match result {
+                            Ok((id, ())) => id,
+                            Err(error) => {
+                                self.record_failed_attempt(&error.to_string());
+                                error.id()
+                            }
+                        };
+                        active.remove(&id);
+                        finished = jobs.try_join_next_with_id();
+                    }
                 }
+                // Unreadable rows used up the scan and left slots to fill.
+                _ = std::future::ready(()), if open_slots => {}
                 // A signal says nothing about a failing store's recovery.
                 _ = tokio::time::sleep(backoff.unwrap_or_default()), if backoff.is_some() => {}
                 _ = work.changed(), if backoff.is_none() => {}
@@ -352,15 +362,18 @@ where
     }
 
     /// Claims due wakes and due cleanups, each up to its own limit, and starts
-    /// a job for every claim. The periodic scan also finalizes instance
-    /// deletions whose cleanup has finished.
+    /// a job for every claim it can read. An unreadable row counts toward the
+    /// limit, so one scan ends however many such rows are due. Returns whether
+    /// such rows used up a limit and left slots open for due work. The periodic
+    /// scan also finalizes instance deletions whose cleanup has finished.
     async fn start_due_work(
         &self,
         jobs: &mut JoinSet<()>,
         active: &mut HashMap<tokio::task::Id, MaterializationState>,
         cancelled: &crate::runtime_work::Cancellation,
         periodic: bool,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
+        let mut open_slots = false;
         if periodic {
             self.store
                 .finalize_instance_deletions(DELETION_BATCH)
@@ -370,52 +383,70 @@ where
             (MaterializationState::Pending, self.config.wake_limit),
             (MaterializationState::Deleting, self.config.cleanup_limit),
         ] {
-            while active.values().filter(|held| **held == state).count() < limit.max(1) {
+            let held = active.values().filter(|held| **held == state).count();
+            let mut available = limit.max(1).saturating_sub(held);
+            let mut unreadable = false;
+            while available > 0 {
+                let batch = available.min(CLAIM_BATCH);
                 let claim_started = tokio::time::Instant::now();
-                let Some(claimed) = self
+                let claims = self
                     .store
-                    .claim_next_materialization_reconciliation(
-                        ClaimNextMaterializationRequest::new(
-                            state,
-                            self.target.clone(),
-                            self.config.owner.clone(),
-                            self.config.lease_ttl,
-                        ),
-                    )
-                    .await?
-                else {
+                    .claim_due_materializations(ClaimMaterializationsRequest::new(
+                        state,
+                        self.target.clone(),
+                        self.config.owner.clone(),
+                        self.config.lease_ttl,
+                        batch,
+                    ))
+                    .await?;
+                let leased = claims.len();
+                available -= leased;
+                for claimed in claims {
+                    let claimed = match claimed {
+                        Ok(claimed) => claimed,
+                        // The store moves the row behind the work already due.
+                        Err(error) => {
+                            self.record_failed_attempt(&error.to_string());
+                            unreadable = true;
+                            continue;
+                        }
+                    };
+                    self.record_claim(state);
+                    let mut job = self.clone();
+                    // Cancellation belongs to this claimed job, never its siblings.
+                    job.cancellation = crate::runtime_work::Cancellation::new();
+                    let cancelled = cancelled.clone();
+                    let handle = jobs.spawn(async move {
+                        job.reconcile_claimed(claimed, claim_started, &cancelled)
+                            .await;
+                    });
+                    active.insert(handle.id(), state);
+                }
+                if leased < batch {
                     break;
-                };
-                self.record_claim(state);
-                let mut job = self.clone();
-                // Cancellation belongs to this claimed job, never its siblings.
-                job.cancellation = crate::runtime_work::Cancellation::new();
-                let cancelled = cancelled.clone();
-                let handle = jobs.spawn(async move {
-                    job.reconcile_claimed(claimed, claim_started, &cancelled)
-                        .await;
-                });
-                active.insert(handle.id(), state);
+                }
             }
+            open_slots |= unreadable && available == 0;
         }
-        Ok(())
+        Ok(open_slots)
     }
 
     async fn reconcile_claimed(
         &self,
-        claimed: MaterializationRecord,
+        claim: MaterializationClaim,
         claim_started: tokio::time::Instant,
         cancelled: &crate::runtime_work::Cancellation,
     ) {
+        let claimed = &claim.record;
         let lease = Arc::new(HeldLease::new(
             self.store.clone(),
-            &claimed,
+            claimed,
             &self.config,
             claim_started,
             self.observability.clone(),
         ));
         match self
-            .reconcile_with_heartbeat(&claimed, &lease, cancelled)
+            .reconcile_with_heartbeat(&claim, claim_started, &lease, cancelled)
             .await
         {
             Ok(()) => {
@@ -468,25 +499,32 @@ where
 
     async fn reconcile_with_heartbeat(
         &self,
-        claimed: &MaterializationRecord,
+        claim: &MaterializationClaim,
+        claim_started: tokio::time::Instant,
         lease: &Arc<HeldLease>,
         cancelled: &crate::runtime_work::Cancellation,
     ) -> Result<(), MaterializationReconcileError> {
         if cancelled.is_cancelled() {
             return Err(MaterializationReconcileError::Cancelled);
         }
-        // A wake ends at its operation deadline. Cleanup has one acceptable
-        // outcome and runs until it reaches it.
-        let budget = match claimed.state {
-            MaterializationState::Pending => Some(self.wake_budget(claimed, lease).await?),
-            _ => None,
-        };
-        let deadline = tokio::time::sleep(budget.unwrap_or_default());
+        // The database measured the remaining operation time during the
+        // claim. Charge pool wait, query and scheduling time conservatively.
+        // Cleanup keeps retrying until it succeeds, even past its deadline.
+        let claimed = &claim.record;
+        let waking = claimed.state == MaterializationState::Pending;
+        let remaining = claim
+            .operation_remaining
+            .saturating_sub(claim_started.elapsed());
+        if waking && remaining.is_zero() {
+            return Err(MaterializationReconcileError::Deadline);
+        }
+        let deadline = tokio::time::sleep(remaining);
         tokio::pin!(deadline);
         let work = async {
             match claimed.state {
                 MaterializationState::Pending => {
-                    self.reconcile_pending(claimed.clone(), lease).await
+                    self.reconcile_pending(claimed.clone(), claim.waking_instance.clone(), lease)
+                        .await
                 }
                 MaterializationState::Deleting => {
                     self.reconcile_deleting(claimed.clone(), lease).await
@@ -510,7 +548,7 @@ where
                 biased;
                 result = &mut work => return result,
                 _ = cancelled.cancelled() => MaterializationReconcileError::Cancelled,
-                _ = &mut deadline, if budget.is_some() => MaterializationReconcileError::Deadline,
+                _ = &mut deadline, if waking => MaterializationReconcileError::Deadline,
                 renewed = &mut renewal => match renewed {
                     Ok(()) => continue,
                     Err(lost) => lost,
@@ -522,26 +560,6 @@ where
             let _ = tokio::time::timeout(WORK_STOP_GRACE, &mut work).await;
             return Err(stopped);
         }
-    }
-
-    async fn wake_budget(
-        &self,
-        claimed: &MaterializationRecord,
-        lease: &HeldLease,
-    ) -> Result<Duration, MaterializationReconcileError> {
-        let requested = tokio::time::Instant::now();
-        let status = lease
-            .retry(|| {
-                self.store
-                    .load_materialization_work_status(claimed.id.clone())
-            })
-            .await
-            .map_err(MaterializationReconcileError::Store)?;
-        let remaining = operation_budget(status, requested.elapsed())?;
-        if remaining.is_zero() {
-            return Err(MaterializationReconcileError::Deadline);
-        }
-        Ok(remaining)
     }
 
     fn fenced_materializer(
@@ -558,12 +576,17 @@ where
     async fn reconcile_pending(
         &self,
         materialization: MaterializationRecord,
+        waking_instance: Option<InstanceRecord>,
         lease: &Arc<HeldLease>,
     ) -> Result<(), MaterializationReconcileError> {
-        let Some(instance) = self
-            .load_instance(materialization.instance_id.clone(), lease)
-            .await?
-        else {
+        let instance = match waking_instance {
+            Some(instance) => Some(instance),
+            None => {
+                self.load_instance(materialization.instance_id.clone(), lease)
+                    .await?
+            }
+        };
+        let Some(instance) = instance else {
             return self
                 .delete_refs_and_mark_deleted(materialization, lease)
                 .await;
@@ -587,7 +610,7 @@ where
             ));
         }
 
-        let mut projected_instance = instance.clone();
+        let mut projected_instance = instance;
         projected_instance.state = InstanceState::Running;
         projected_instance.generation = materialization.projection_generation;
         let manifest = self
@@ -985,26 +1008,6 @@ fn stable_owner_hash(owner: &str) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
-}
-
-fn operation_budget(
-    status: Option<crate::runtime_work::MaterializationWorkStatus>,
-    request_elapsed: Duration,
-) -> Result<Duration, MaterializationReconcileError> {
-    let remaining = match status {
-        Some(status) if status.operation_deadline_unix_millis > 0 => {
-            status.operation_remaining.ok_or_else(|| {
-                MaterializationReconcileError::Store(StoreError::internal(
-                    "persisted operation deadline is missing its database-relative budget",
-                ))
-            })?
-        }
-        _ => Duration::from_secs(600),
-    };
-    // Request-start anchoring deducts pool wait, query/retry and response time.
-    // It can stop conservatively early; only PostgreSQL decides whether failure
-    // is terminal. Work never receives additional lifetime from an RPC delay.
-    Ok(remaining.saturating_sub(request_elapsed))
 }
 
 impl MaterializationReconcileError {

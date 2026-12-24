@@ -33,14 +33,38 @@ object cleanup must still remove before it proves absence. A create leaves an
 object with zero replicas. Neither starts a Pod for a projection that cleanup
 has finished, and neither changes an object a newer incarnation has written.
 
+## Ownership checks
+
+The driver inspects up to three objects at a time and returns observations
+in plan order. Up to 32 plans per process can overlap these reads. Other
+plans read serially. The entire inspection must succeed before conditional
+writes begin, and each write still gets its own lease renewal.
+
+Ownership checks request metadata only, except on PersistentVolumes where
+the driver also needs the reclaim policy. If a metadata GET is still pending
+after 500 ms, the client can issue one more GET within the original timeout.
+Only a successful extra response can replace the original read. In particular,
+a 404 on the extra request cannot establish absence. All jobs using the
+client share a limit of one extra GET in flight and one start per second.
+This applies only to metadata reads.
+
 ## Apply
 
-Each apply round inspects every rendered object, then walks them in order:
-PersistentVolumes, claims, Secrets, Services, workloads. A missing object is
-created; a present, owned object is patched on condition that it is unchanged.
+Each apply round inspects every rendered object. The default order is
+PersistentVolumes, claims, Secrets, Services, then the workload. The driver
+creates missing objects and patches owned objects only if unchanged.
 A present object with another owner's stamps, or a newer generation of this
 instance, is an ownership conflict and stops the wake. A same-instance object
 from an older generation is a leftover: the wake patches it in place.
+
+With `workload.start_before_service` enabled, a Deployment without persistent
+storage follows the Secrets and precedes all Services. This lets Pod startup
+overlap Service IP allocation. The driver still checks ownership of the
+entire inventory first, renews before each write and activates a new Deployment
+using the UID from its create response. The primary Service stays first among
+Services for readiness. A failed Service write can now leave a running Pod
+during retries or cleanup.
+The instance cannot become Running until apply and readiness both succeed.
 
 A mutation whose outcome is unknown (a 5xx, a broken connection, a request
 timeout) or whose precondition went stale (409) starts another round, up to

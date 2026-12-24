@@ -1859,7 +1859,6 @@ pub(crate) mod tests {
                 CreateRouteBindingRequest, DeleteRouteBindingRequest, GetRouteBindingRequest,
                 HostRules, ResolveHostRulesRequest, RouteBindingRecord,
             },
-            runtime_work::MaterializationWorkStatus,
             workload::{
                 CreateWorkloadClassVersionRequest, LoadWorkloadClassVersionRequest,
                 WorkloadClassVersion,
@@ -1883,12 +1882,6 @@ pub(crate) mod tests {
                 &self,
                 _request: LoadActiveMaterializationRequest,
             ) -> StoreFuture<'_, StoreResult<Option<MaterializationRecord>>> {
-                failing()
-            }
-            fn load_materialization_work_status(
-                &self,
-                _id: MaterializationId,
-            ) -> StoreFuture<'_, StoreResult<Option<MaterializationWorkStatus>>> {
                 failing()
             }
         }

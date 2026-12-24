@@ -23,6 +23,257 @@ async fn postgres_runtime_ordered_notifications_and_retention() -> TestResult {
     result
 }
 
+/// Waits until no wake has arrived for 300 ms.
+async fn settle(signal: &tokio::sync::Notify) {
+    while tokio::time::timeout(Duration::from_millis(300), signal.notified())
+        .await
+        .is_ok()
+    {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_racing_readers_share_one_ordered_history() -> TestResult {
+    let Ok(base) = std::env::var("SLEEPYPODS_POSTGRES_URL") else {
+        return Ok(());
+    };
+    let schema = unique_schema_name();
+    let (admin, connection) = tokio_postgres::connect(&base, NoTls).await?;
+    let admin_task = tokio::spawn(connection);
+    admin
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await?;
+    let config = PostgresStoreConfig::new(connection_url_with_search_path(&base, &schema))?;
+    let result = racing_readers(&config).await;
+    admin
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await?;
+    admin_task.abort();
+    result
+}
+
+/// Every writer creates and deletes its own binding while three replicas race
+/// to number and read the changes in small pages.
+async fn racing_readers(config: &PostgresStoreConfig) -> TestResult {
+    const WRITERS: usize = 8;
+    const CYCLES: usize = 30;
+    const EVENTS: usize = WRITERS * CYCLES * 2;
+    let store = Arc::new(PostgresStore::connect(config).await?);
+    let class = workload_class("racing-readers", 1);
+    store
+        .create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone()))
+        .await?;
+    store
+        .create_instance(create_instance_request(
+            "racing",
+            class.reference.clone(),
+            vec![],
+        ))
+        .await?;
+    let start = store.load_route_change_revision().await?;
+
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let replica = PostgresStore::connect(config).await?;
+        readers.push(tokio::spawn(async move {
+            let (mut cursor, mut seen) = (start, Vec::new());
+            while seen.len() < EVENTS {
+                let batch = replica.load_route_changes(cursor, 7).await.unwrap();
+                assert!(!batch.reset, "a reader inside retention never resets");
+                assert_eq!(
+                    batch.cursor - cursor,
+                    batch.events.len() as u64,
+                    "revisions have no gaps"
+                );
+                cursor = batch.cursor;
+                seen.extend(batch.events);
+            }
+            seen
+        }));
+    }
+    let mut writers = tokio::task::JoinSet::new();
+    for writer in 0..WRITERS {
+        let store = store.clone();
+        writers.spawn(async move {
+            let id = format!("racing-{writer}");
+            for _ in 0..CYCLES {
+                store
+                    .create_route_binding(create_route_binding_request(
+                        &id,
+                        "racing",
+                        http_identity(&format!("{id}.example.test"), None),
+                    ))
+                    .await
+                    .unwrap();
+                assert!(store
+                    .delete_route_binding(DeleteRouteBindingRequest::new(
+                        RouteBindingId::new(id.clone()).unwrap(),
+                    ))
+                    .await
+                    .unwrap());
+            }
+        });
+    }
+    while let Some(writer) = writers.join_next().await {
+        writer?;
+    }
+    let mut histories = Vec::new();
+    for reader in readers {
+        histories.push(tokio::time::timeout(Duration::from_secs(20), reader).await??);
+    }
+    assert_eq!(histories[0].len(), EVENTS);
+    assert!(
+        histories.iter().all(|history| *history == histories[0]),
+        "every replica reads the same history"
+    );
+    for writer in 0..WRITERS {
+        let removed: Vec<bool> = histories[0]
+            .iter()
+            .filter(|event| event["route_binding_id"] == format!("racing-{writer}"))
+            .map(|event| event["removed"].as_bool().unwrap())
+            .collect();
+        assert_eq!(removed, [false, true].repeat(CYCLES), "writer {writer}");
+    }
+    Ok(())
+}
+
+/// A backlog drains in bounded transactions, in order and without gaps. One
+/// statement's changes stay together however many there are.
+#[tokio::test]
+async fn postgres_a_backlog_is_numbered_in_bounded_batches() -> TestResult {
+    super::lifecycle_recovery::with_store(|store, raw| async move {
+        const BATCH: i64 = 10_000;
+        let start = store.load_route_change_revision().await?;
+        // 12,000 statements of one change, one of 15,000, then 3,000 of one.
+        raw.batch_execute(
+            "INSERT INTO route_changes_pending (payloads)
+                SELECT jsonb_build_array(jsonb_build_object('n', n)) FROM generate_series(1, 12000) n ORDER BY n;
+             INSERT INTO route_changes_pending (payloads)
+                SELECT jsonb_agg(jsonb_build_object('n', n) ORDER BY n) FROM generate_series(12001, 27000) n;
+             INSERT INTO route_changes_pending (payloads)
+                SELECT jsonb_build_array(jsonb_build_object('n', n)) FROM generate_series(27001, 30000) n ORDER BY n;",
+        )
+        .await?;
+        let mut cursor = start;
+        let mut seen = Vec::new();
+        let mut batches = Vec::new();
+        loop {
+            let batch = store.load_route_changes(cursor, 1024).await?;
+            assert!(!batch.reset);
+            assert_eq!(batch.cursor - cursor, batch.events.len() as u64);
+            cursor = batch.cursor;
+            seen.extend(batch.events.iter().map(|event| event["n"].as_i64().unwrap()));
+            let numbered = raw
+                .query_one("SELECT revision FROM route_change_revision", &[])
+                .await?
+                .get::<_, i64>(0)
+                - start as i64;
+            if batches.last() != Some(&numbered) {
+                batches.push(numbered);
+            }
+            // The dispatcher stops here, so nothing may be left behind.
+            if batch.events.len() < 1024 {
+                break;
+            }
+        }
+        assert!(seen.into_iter().eq(1..=30_000), "order survives batching");
+        assert_eq!(batches, [BATCH, 27_000, 30_000]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn postgres_numbering_outruns_a_reader_that_writers_outpace() -> TestResult {
+    super::lifecycle_recovery::with_store(|store, raw| async move {
+        const BATCH: i64 = 10_000;
+        const WRITTEN_PER_READ: i64 = 5_000;
+        let mut cursor = store.load_route_change_revision().await?;
+        for read in 1.. {
+            raw.execute(
+                "INSERT INTO route_changes_pending (payloads)
+                 SELECT jsonb_build_array(jsonb_build_object('n', n)) FROM generate_series(1, $1::bigint) n",
+                &[&WRITTEN_PER_READ],
+            )
+            .await?;
+            let batch = store.load_route_changes(cursor, 1024).await?;
+            let pending: i64 = raw
+                .query_one("SELECT count(*) FROM route_changes_pending", &[])
+                .await?
+                .get(0);
+            assert!(pending <= BATCH + WRITTEN_PER_READ, "{pending} rows pending");
+            cursor = batch.cursor;
+            if batch.reset {
+                break;
+            }
+            assert!(read < 40, "the reader fell behind without a reset");
+        }
+        // The reader resumes at the head, within one batch of the last write.
+        let resumed = store.load_route_changes(cursor, 1024).await?;
+        assert!(!resumed.reset);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn postgres_a_backlog_within_retention_drains_without_a_reset() -> TestResult {
+    super::lifecycle_recovery::with_store(|store, raw| async move {
+        const RETAINED: usize = 100_000;
+        let mut cursors = [store.load_route_change_revision().await?; 3];
+        raw.execute(
+            "INSERT INTO route_changes_pending (payloads)
+             SELECT jsonb_build_array(jsonb_build_object('n', n)) FROM generate_series(1, $1::bigint) n",
+            &[&(RETAINED as i64)],
+        )
+        .await?;
+        // Each replica's read may number a batch.
+        let mut read = [0; 3];
+        for _ in 0..RETAINED.div_ceil(1024) {
+            for (cursor, read) in cursors.iter_mut().zip(&mut read) {
+                let batch = store.load_route_changes(*cursor, 1024).await?;
+                assert!(!batch.reset, "reset after {read} changes");
+                *cursor = batch.cursor;
+                *read += batch.events.len();
+            }
+        }
+        assert_eq!(read, [RETAINED; 3]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn postgres_a_numbered_page_survives_a_failed_numbering() -> TestResult {
+    super::lifecycle_recovery::with_store(|store, raw| async move {
+        let start = store.load_route_change_revision().await?;
+        raw.batch_execute(
+            "INSERT INTO route_changes_pending (payloads)
+                SELECT jsonb_build_array(jsonb_build_object('n', n)) FROM generate_series(1, 2048) n ORDER BY n",
+        )
+        .await?;
+        let first = store.load_route_changes(start, 1024).await?;
+        // A backlog that runs ahead of the reader, headed by a change the
+        // outbox refuses.
+        raw.batch_execute(
+            "ALTER TABLE route_change_outbox ADD CONSTRAINT refused CHECK (payload->>'n' <> '0');
+             INSERT INTO route_changes_pending (payloads)
+                SELECT jsonb_build_array(jsonb_build_object('n', n)) FROM generate_series(0, 10000) n ORDER BY n",
+        )
+        .await?;
+        let second = store.load_route_changes(first.cursor, 1024).await?;
+        assert_eq!(second.events.len(), 1024);
+        assert_eq!(second.events[0]["n"], 1025);
+        assert!(store.load_route_changes(second.cursor, 1024).await.is_err());
+
+        raw.batch_execute("ALTER TABLE route_change_outbox DROP CONSTRAINT refused")
+            .await?;
+        let third = store.load_route_changes(second.cursor, 1024).await?;
+        assert_eq!(third.events[0]["n"], 0);
+        Ok(())
+    })
+    .await
+}
+
 async fn ordered_notifications(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResult {
     let class = workload_class("runtime-events", 1);
     pg.create_workload_class_version(CreateWorkloadClassVersionRequest::new(class.clone()))
@@ -54,7 +305,7 @@ async fn ordered_notifications(pg: PostgresStore, config: &PostgresStoreConfig) 
     };
     // A transaction that has written and not committed holds nothing another
     // writer waits on. The later writer commits first and takes the earlier
-    // revision; the open transaction numbers its change when it commits.
+    // revision; the open transaction's change is numbered after it commits.
     let (mut first, connection) = tokio_postgres::connect(config.connection_url(), NoTls).await?;
     let first_task = tokio::spawn(connection);
     let tx = first.transaction().await?;
@@ -94,12 +345,26 @@ async fn ordered_notifications(pg: PostgresStore, config: &PostgresStoreConfig) 
         "rollback removes both state and intent"
     );
 
-    // The store pushes: a commit wakes the signal with no poll involved. The
-    // first wake is the listener reporting that its connection is ready.
-    let changed = store.route_change_signal();
+    // Delivery needs no poll: a store's own write wakes its dispatcher, and
+    // numbering that write wakes every other replica's. The first wake is the
+    // listener reporting that its connection is ready.
+    let replica = PostgresStore::connect(config).await?;
+    let (changed, remote) = (store.route_change_signal(), replica.route_change_signal());
+    for signal in [&changed, &remote] {
+        tokio::time::timeout(Duration::from_secs(5), signal.notified()).await?;
+        settle(signal).await;
+    }
+    store
+        .create_route_binding(create_route_binding_request(
+            "order-push",
+            "order-b",
+            http_identity("order-push.example.test", None),
+        ))
+        .await?;
     tokio::time::timeout(Duration::from_secs(5), changed.notified()).await?;
-    first.execute("UPDATE instances SET state = 'waking', generation = generation + 1 WHERE instance_id = 'order-b'", &[]).await?;
-    tokio::time::timeout(Duration::from_secs(5), changed.notified()).await?;
+    store.load_route_changes(committed.cursor, 1024).await?;
+    tokio::time::timeout(Duration::from_secs(5), remote.notified()).await?;
+    settle(&changed).await;
     let tx = first.transaction().await?;
     tx.execute("UPDATE instances SET state = 'failed', generation = generation + 1 WHERE instance_id = 'order-b'", &[]).await?;
     tx.rollback().await?;
@@ -158,6 +423,7 @@ async fn ordered_notifications(pg: PostgresStore, config: &PostgresStoreConfig) 
     for state in ["failed", "cold", "waking"] {
         first.execute("UPDATE instances SET state = $1, generation = generation + 1 WHERE instance_id = 'order-b'", &[&state]).await?;
     }
+    assert_eq!(store.load_route_change_revision().await?, before + 3);
     first
         .execute(
             "UPDATE route_change_outbox SET created_at_unix_millis = 0 WHERE revision <> $1",
@@ -517,26 +783,22 @@ async fn scheduling(pg: PostgresStore, config: &PostgresStoreConfig) -> TestResu
         // The failed wake's cleanup runs at once, with no operator and no
         // rescheduling by the test.
         transport_support::reconcile_until(driver(isolated.clone()), || async {
-            let Ok(Some(status)) = store
-                .load_materialization_work_status(pending.id.clone())
+            let Ok(Some(inspection)) = store
+                .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
                 .await
             else {
                 return false;
             };
-            let state = store
-                .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
-                .await
-                .ok()
-                .flatten()
-                .map(|inspection| inspection.record.state);
-            status.failure_kind.as_deref() == Some(kind)
-                && (behavior != "permanent" || state == Some(MaterializationState::Deleted))
+            inspection.status.failure_kind.as_deref() == Some(kind)
+                && (behavior != "permanent"
+                    || inspection.record.state == MaterializationState::Deleted)
         })
         .await;
         let status = store
-            .load_materialization_work_status(pending.id.clone())
+            .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
             .await?
-            .unwrap();
+            .unwrap()
+            .status;
         let diagnostics = control_plane::api::StoreBackedOperatorApi::new(
             store.clone(),
             materializer.clone(),
@@ -1161,9 +1423,10 @@ async fn deletion_and_failure_use_one_lock_order(
     })
     .await??;
     let status = store
-        .load_materialization_work_status(pending.id.clone())
+        .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
         .await?
-        .unwrap();
+        .unwrap()
+        .status;
     if status.failure_count != 0 || status.failure_kind.is_some() {
         return Err("queued stale failure poisoned accepted deletion".into());
     }
@@ -1307,9 +1570,10 @@ async fn failure_deadline_lock_boundary(
         .await?
         .get(0);
     let initial_status = store
-        .load_materialization_work_status(pending.id.clone())
+        .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
         .await?
-        .unwrap();
+        .unwrap()
+        .status;
     assert_eq!(
         initial_status.operation_deadline_unix_millis,
         original_deadline
@@ -1372,9 +1636,10 @@ async fn failure_deadline_lock_boundary(
     })
     .await?;
     let expired_status = store
-        .load_materialization_work_status(pending.id.clone())
+        .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
         .await?
-        .unwrap();
+        .unwrap()
+        .status;
     assert_eq!(
         expired_status.operation_deadline_unix_millis,
         original_deadline
@@ -1387,9 +1652,10 @@ async fn failure_deadline_lock_boundary(
     transaction.rollback().await?;
     assert!(writers.join_next().await.unwrap()??);
     let status = store
-        .load_materialization_work_status(pending.id.clone())
+        .load_materialization(LoadMaterializationRequest::new(pending.id.clone()))
         .await?
-        .unwrap();
+        .unwrap()
+        .status;
     eprintln!("deadline lock boundary: queued_at={queued_at} original_deadline={original_deadline} released_at={released_at} persisted_kind={:?} persisted_message={:?}",status.failure_kind,status.failure_message);
     assert_eq!(status.failure_kind.as_deref(), Some("deadline"));
     connections.abort_all();

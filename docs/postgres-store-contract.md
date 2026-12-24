@@ -23,12 +23,15 @@ the rule set is empty. This is snapshot consistency, with no promise
 that a returned backend stays live after the query completes. The rule sets the
 control plane pushes to subscribed proxies carry every later change.
 
-Every write that can change a rule set records its changes in the route-change
-outbox as its transaction commits and calls `pg_notify` on a channel named for
-the store's schema. PostgreSQL delivers the notification at commit, so a
-rolled-back write wakes nobody. Each control-plane process holds one dedicated listening
-connection beside its pool and reads the outbox when notified; the outbox, read
-by revision, stays the record of what changed. `LISTEN` needs a session
+Every write that can change a rule set appends its changes to
+`route_changes_pending` in its own transaction, and the process that ran it
+wakes its dispatcher when the write returns. The dispatcher numbers the
+committed changes into the route-change outbox and calls `pg_notify` once per
+batch, on a channel named for the store's schema, which wakes every other
+replica. Each control-plane process holds one dedicated listening connection
+beside its pool and reads the outbox when notified; the outbox, read by
+revision, stays the record of what changed. Another replica's 250ms poll numbers
+the changes of a process that dies between its commit and its dispatch. `LISTEN` needs a session
 connection: behind a transaction-pooling proxy the listener hears nothing, and
 the 250ms outbox poll alone carries delivery.
 
@@ -43,14 +46,14 @@ The lifecycle driver remains responsible for proving cleanup before it commits
 Deleted or clears refs/keys. Reservation constraints do not establish Kubernetes
 absence on their own.
 
-The `baseline-bounded-keys` schema indexes the SHA-256 digest of each
+The schema indexes the SHA-256 digest of each
 canonical route identity and four consecutive SHA-256 digests for the
 cluster, namespace, key name and value of each logical reservation.
 Their index sizes are independent of text compression. The original fields
 remain authoritative for repeated creates, conflict attribution and release.
 A digest collision between distinct values refuses the second write without
-identifying it as a repeat or reporting an unrelated owner. The migration
-check rejects previous baselines. See the [input limits](operator-guide.md).
+identifying it as a repeat or reporting an unrelated owner. See the
+[input limits](operator-guide.md).
 
 ## Clock ownership
 
@@ -129,13 +132,75 @@ before it that the write repeats. `begin_sleep` checks the Ready age in its
 write, so an idle report reads no work status first.
 
 `round_trips.rs` counts round trips at a relay in front of the database once a
-session has served each operation, and holds each to half its earlier count:
+session has served each operation.
 
 | Operation | Round trips | Budget |
 | --- | --- | --- |
-| Proxy wake of a Cold instance | 5 | 8 |
-| Accepted idle report | 6 | 10 |
+| Proxy wake of a Cold instance | 2 | 2 |
+| Complete a claimed wake | 1 | 1 |
+| Accepted idle report | 3 | 3 |
 | Lease check around one Kubernetes mutation | 1 | 7 |
+| Claim 35 due wakes with 35 or more free slots | 1 | 1 |
+
+A Cold wake reads the instance and then accepts it in a single statement.
+Only the winning generation change supplies a row to the Pending insert.
+A reservation conflict rolls back both changes. Completion locks the Waking
+instance and then its claimed projection in one statement. It checks the
+lease and operation deadline against the database clock after both locks,
+and only the resulting Ready row can move the instance to Running.
+A drain takes those locks in the same order. Its statement checks the Ready
+age, starts the drain and returns both records or the reason for deferral.
+Manual drains can still proceed without an active projection.
+
+The reconciler claims up to 64 rows in one statement. It selects the oldest
+eligible rows for one state and target with `FOR UPDATE SKIP LOCKED`, assigns
+each a lease, increments its attempt and returns the records in schedule order.
+For each Pending row the same statement supplies the remaining operation
+time and the matching Waking instance. A full batch of 35 wakes avoids 70
+individual reads. If the statement snapshot lacks the matching generation,
+the worker reads that instance again before deciding whether to clean up.
+Jobs start as soon as the statement returns, even for a partial batch.
+A leased row the store cannot decode is reported as a failed attempt under its
+own ID, and the rest of the batch starts. It counts toward the scan's limit and
+comes due again when its lease expires, behind the work already waiting.
+
+On a local PostgreSQL 17 instance, claiming 35 already accepted wakes took
+the following median times in release builds. Each cell covers 39 warm
+samples across three paired runs on one pooled connection. The relay added
+the stated delay per round trip. The timer covered acquiring all 35 leases
+and decoding the returned records, excluding wake acceptance and Kubernetes.
+
+| Claim strategy | No added delay | 0.5 ms | 2 ms |
+| --- | ---: | ---: | ---: |
+| One statement per wake (`c5a476c`) | 85.83 ms | 105.29 ms | 159.88 ms |
+| One statement for the batch | 3.20 ms | 3.71 ms | 5.16 ms |
+
+Starting the reconciler with 35 wakes already queued exposed a trade-off.
+With 16 database connections, a 2 ms relay delay and an in-memory Kubernetes
+client, the first wake reached its first mutation in 27 ms, up from 21 ms.
+The last wake reached its first mutation in 42 ms, down from 235 ms. These
+are medians across 16 starts per build with a warm connection pool.
+
+In the deployed burst test, wakes become eligible as their transactions
+commit. On one kind node running Kubernetes 1.36.1, three bursts of 35
+wakes per build gave these medians across 105 requests per build. Both
+builds logged the time when wake acceptance returned and when the driver
+received each claim. The other measurements came from
+`scripts/test-kind-e2e-wake-burst.sh`.
+
+| Interval | One row per claim | Batched |
+| --- | ---: | ---: |
+| Acceptance to claim | 97.6 ms | 12.2 ms |
+| Request to first Kubernetes object | 216 ms | 111 ms |
+| First object to workload scale-up | 174 ms | 249 ms |
+| Request to first byte | 3,501 ms | 3,576 ms |
+
+The shorter queue brought forward the first object. Applying the remaining
+objects took longer and Pod startup still dominated the request. These
+runs used the default Service-first order and showed no end-to-end speedup.
+The stateless burst fixture now opts into
+[`start_before_service`](projection-safety.md#apply) and reports the
+cumulative request-to-scale interval for each wake.
 
 `store_throughput.rs` drives wake, completion, sleep and cleanup cycles
 through a relay that delays every round trip, counting four instance
@@ -148,8 +213,41 @@ seconds per point:
 | Revision numbered at commit | 68 | 332 | 27 | 214 |
 | Prepared statements and folded guards | 142 | 354 | 67 | 333 |
 
-Numbering at commit lets concurrent writers overlap; prepared statements and
-folded guards shorten each writer's cycle.
+Numbering at commit lets concurrent writers overlap up to their commits, which
+then flush one at a time. Prepared statements and folded guards shorten each
+writer's cycle.
+
+A separate before-and-after run compared `831204d` with `9499ea6` on
+PostgreSQL 17. Each value is the mean of two eight-second release runs,
+in transitions per second. The runs alternated in baseline, candidate,
+candidate, baseline order. This driver exercises the store directly.
+It excludes Kubernetes and the reconciler's instance and work-status reads.
+
+| Store | 1 writer, 0.5 ms | 8 writers, 0.5 ms | 1 writer, 2 ms | 8 writers, 2 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Batched claims | 124.5 | 341.5 | 61 | 333 |
+| Batched claims with wake and drain statements | 170 | 341.5 | 95.5 | 329 |
+
+Fewer round trips helped a single writer. With eight concurrent writers,
+throughput changed by at most 1.3% in these runs.
+
+Numbering changes in batches, outside the lifecycle transactions, lets
+throughput grow with the number of writers. The table gives medians of three
+alternating eight-second release runs per build, at 0.5 ms per round trip, on a
+disk that completes about 505 `fdatasync` calls per second. A local and a remote
+dispatcher read the history throughout. Push time runs from the start of a route
+creation to its delivery at the remote replica.
+
+| Store | 1 writer | 8 writers | 16 writers | 32 writers | 64 writers |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Transitions per second, numbered at commit | 114 | 322 | 320 | 319 | 312 |
+| Transitions per second, numbered in batches | 104 | 1,008 | 2,065 | 3,923 | 7,914 |
+| Median push time, numbered at commit | 12.5 ms | 25.7 ms | 54.7 ms | 135.2 ms | 184.6 ms |
+| Median push time, numbered in batches | 16.1 ms | 16.4 ms | 16.2 ms | 17.4 ms | 20.3 ms |
+
+An idle store pays about 4 ms more per push, for the numbering transaction's own
+flush. Each writer holds one connection, so `SLEEPYPODS_POSTGRES_MAX_CONNECTIONS`
+(default 16) bounds the concurrent writers of one replica.
 
 ## Store roles and automatic retries
 
@@ -278,18 +376,35 @@ and the documented liveness limitation.
 ## Runtime work and ordered notifications
 
 The store keeps durable next-attempt, failure and deadline diagnostics and a
-targeted route/lifecycle change history. Statement triggers collect bundled
-route creation, state transitions, completion, failure and deletion into one
-pending row per transaction. Lease-only changes produce no route events. A
-deferred constraint trigger runs once as the transaction commits: it takes the
-singleton revision row's lock, numbers the transaction's changes, writes them to
-the outbox and sends the notification. PostgreSQL makes a commit visible before
-it releases the commit's locks, so revisions become visible in commit order and
-a reader caught up to a cursor never misses a later revision. The lock is held
-only from the numbering to the end of the commit, so an open lifecycle
-transaction never stalls another writer; synchronous replication lengthens that
-window by the standby's acknowledgement. PostgreSQL sequences alone are
-insufficient because allocation is not commit order.
+targeted route/lifecycle change history. Statement triggers append bundled
+route creation, state transitions, completion, failure and deletion to
+`route_changes_pending`. Lease-only changes produce no route events.
+
+Lifecycle transactions take no shared lock, so PostgreSQL flushes concurrent
+commits as a group. A lock or a `NOTIFY` inside them would hold until the WAL
+flush finishes, or until the standby acknowledges under synchronous
+replication, and limit the whole store to one commit per flush.
+
+`number_route_changes` moves committed pending rows into the outbox in batches.
+It holds the singleton revision row's lock through its own commit, so revisions
+become visible in order and a reader caught up to a cursor never misses a later
+one. Within a batch, `change_id` sets the order: a write that waited for
+another's row lock draws its ID after that write commits, so dependent changes
+stay in order. Independent changes in one batch may be numbered in either order.
+A replica that finds the lock held reads what the outbox already has, and the
+holder's notification brings it back.
+
+One transaction numbers the oldest pending rows up to the first that brings it
+to 10,000 changes, so a backlog of any size drains in steps far shorter than
+the statement timeout. A row holds one statement's changes and is numbered
+whole. The dispatcher continues until it reads a partial page, which means that
+no backlog remains.
+
+A dispatcher with a full page waiting reads it before it numbers more. Once
+pending rows span 10,000 IDs, every read also numbers a batch. A backlog within
+retention still drains without a reset. A dispatcher that writers outpace falls
+behind retention and resets, and the pending rows stay few. If that numbering
+fails, the dispatcher still receives the full page.
 
 All CP processes read independently; no single consumer deletes acknowledged
 records. Reads use one snapshot for revision, retained prefix and event page.
@@ -305,11 +420,11 @@ state and grace rules. The operation deadline is persisted at
 phase entry using the connection's validated `SLEEPYPODS_OPERATION_TIMEOUT_MS`
 (default 600000); restarting or renewing a lease does not extend it.
 
-Status reads sample the remaining operation duration with the database clock.
-The worker deducts monotonic elapsed time from the start of that status request,
-including pool wait, retries and response delivery. It does not subtract a
-process wall clock from a database timestamp. This can cancel work conservatively
-early; local cancellation may remain a transient failure until database time
+Claims and status reads sample the remaining duration with the database clock.
+The worker deducts monotonic elapsed time since it requested the claim,
+including pool wait, response delivery and scheduling. This avoids comparing
+wall clocks on different hosts. The worker can stop conservatively early.
+Local cancellation may remain a transient failure until database time
 reaches the persisted deadline. Failure publication compares the deadline and
 lease against fresh database time after acquiring its row locks, so a lock wait
 cannot preserve an obsolete pre-deadline classification.
